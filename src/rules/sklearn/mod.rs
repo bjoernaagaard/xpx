@@ -122,22 +122,22 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "sklearn/deprecated-in-sklearn",
         FixSafety::Mixed,
-        "Replacements introduced in scikit-learn 1.8/1.9 (such as `C=np.inf`, `MDS(metric=/metric_mds=/init=)`, and integer `alphas=`) require newer releases and stay unsafe until a declared floor satisfies them; dropping default `SVC`/`NuSVC(probability=False)` remains safe.",
+        "Replacements introduced in scikit-learn 1.8/1.9 (such as `C=np.inf`, `MDS(metric=/metric_mds=/init=)`, and integer `alphas=`) require newer releases and are unsafe; dropping default `SVC`/`NuSVC(probability=False)` remains safe.",
     ),
     (
         "sklearn/removed-metric-api",
         FixSafety::Mixed,
-        "response_method and the ROC display keywords require scikit-learn 1.4 or 1.7 and stay unsafe until a declared floor satisfies them; only version-independent default removals are always safe.",
+        "response_method and the ROC display keywords require scikit-learn 1.4 or 1.7 and are unsafe; only version-independent default removals are always safe.",
     ),
     (
         "sklearn/removed-in-sklearn",
         FixSafety::Mixed,
-        "Renamed keywords, integer alphas, C=np.inf, squared_error/absolute_error (1.0), log_loss (1.1), and AdaBoostClassifier(algorithm='SAMME') removal (1.6) require newer scikit-learn versions and default to unsafe alongside version-independent safe edits until a declared floor satisfies them.",
+        "Renamed keywords, integer alphas, C=np.inf, squared_error/absolute_error (1.0), log_loss (1.1), and AdaBoostClassifier(algorithm='SAMME') removal (1.6) require newer scikit-learn versions and are unsafe; version-independent edits remain safe.",
     ),
     (
         "sklearn/deprecated-metric-api",
         FixSafety::Unsafe,
-        "The replacement metric and display keywords require scikit-learn 1.8 or 1.9 and stay unsafe until a declared floor satisfies them.",
+        "The replacement metric and display keywords require scikit-learn 1.8 or 1.9 and are unsafe.",
     ),
 ];
 

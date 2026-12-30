@@ -14,7 +14,7 @@ use xpx::diagnostic::{
     FormatOptions, OutputFormat, format_diagnostics_with_options, format_fix_summary,
     format_statistics,
 };
-use xpx::registry::{FixSafety, META_RULES, Pack, RuleMeta, RuleTier, Severity, all_rules};
+use xpx::registry::{FixSafety, META_RULES, Pack, RuleMeta, Severity, all_rules};
 use xpx::{CheckOptions, CheckSummary, FileIoError};
 
 pub const EXIT_OK: u8 = 0;
@@ -158,9 +158,6 @@ struct RuleInfo {
     severity: Severity,
     fix_safety: FixSafety,
     fixable: bool,
-    opt_in: bool,
-    tier: RuleTier,
-    requires_types: bool,
     summary: &'static str,
 }
 
@@ -169,13 +166,10 @@ impl RuleInfo {
         Self {
             id: rule.id,
             pack: rule.pack,
-            opt_in: rule.pack.meta().opt_in,
             name: rule.name,
             severity: rule.severity,
             fix_safety: rule.fix_safety,
             fixable: !matches!(rule.fix_safety, FixSafety::None),
-            tier: RuleTier::Pure,
-            requires_types: false,
             summary: rule.summary,
         }
     }
@@ -630,15 +624,10 @@ fn run_rules(args: &RulesArgs) -> Result<ExitCode> {
             for rule in filtered {
                 let _ = writeln!(
                     buf,
-                    "{:<40} {:<7} {:<6} {}{}",
+                    "{:<40} {:<7} {:<6} {}",
                     rule.id,
                     rule.severity.as_str(),
                     fix_safety_str(rule.fix_safety),
-                    if rule.pack.meta().opt_in {
-                        "[opt-in] "
-                    } else {
-                        ""
-                    },
                     rule.summary
                 );
             }

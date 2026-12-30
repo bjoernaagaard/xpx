@@ -140,7 +140,7 @@ def control_flow_stop(flag):
 }
 
 #[test]
-fn reshape_order_promotes_only_with_a_declared_cvxpy_floor() {
+fn reshape_order_offers_only_unsafe_fixes() {
     use ruff_diagnostics::Applicability;
     use xpx::config::Config;
     let src = "import cvxpy as cp

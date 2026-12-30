@@ -74,8 +74,7 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "pymoo/deprecated-in-pymoo",
         FixSafety::Unsafe,
-        "Without a declared minimum pymoo floor, pymoo.parallelization (0.6.1.6+) and FEAS \
-         (0.6.0+) break older releases, so those variants default to unsafe until a floor is declared.",
+        "pymoo.parallelization (0.6.1.6+) and FEAS (0.6.0+) break older releases, so those variants are unsafe.",
     ),
     (
         "pymoo/n-constr-keyword",

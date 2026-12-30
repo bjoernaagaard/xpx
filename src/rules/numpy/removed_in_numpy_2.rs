@@ -175,8 +175,7 @@ fn is_moved_lib_name(name: &str) -> bool {
     MOVED_LIB_NAMES.binary_search(&name).is_ok()
 }
 
-// The curated 1.25 bound marks availability of numpy.exceptions.
-// Top-level exception names were removed in 2.0, independently of that floor.
+// NumPy added `numpy.exceptions` in 1.25 and removed the top-level names in 2.0.
 fn is_moved_exception(name: &str) -> bool {
     matches!(
         name,

@@ -61,7 +61,6 @@ impl Serialize for Pack {
 #[derive(Debug, Clone, Copy)]
 pub struct PackMeta {
     pub name: &'static str,
-    pub opt_in: bool,
     pub every_file: bool,
     pub import_roots: &'static [&'static str],
 }
@@ -69,259 +68,216 @@ pub struct PackMeta {
 const PACK_META: [PackMeta; 43] = [
     PackMeta {
         name: "arch",
-        opt_in: false,
         every_file: false,
         import_roots: &["arch"],
     },
     PackMeta {
         name: "category_encoders",
-        opt_in: false,
         every_file: false,
         import_roots: &["category_encoders"],
     },
     PackMeta {
         name: "cvxpy",
-        opt_in: false,
         every_file: false,
         import_roots: &["cvxpy"],
     },
     PackMeta {
         name: "dspy",
-        opt_in: false,
         every_file: false,
         import_roots: &["dspy"],
     },
     PackMeta {
         name: "effector",
-        opt_in: false,
         every_file: false,
         import_roots: &["effector"],
     },
     PackMeta {
         name: "feature_engine",
-        opt_in: false,
         every_file: false,
         import_roots: &["feature_engine"],
     },
     PackMeta {
         name: "fippy",
-        opt_in: false,
         every_file: false,
         import_roots: &["fippy"],
     },
     PackMeta {
         name: "glum",
-        opt_in: false,
         every_file: false,
         import_roots: &["glum"],
     },
     PackMeta {
         name: "hamilton",
-        opt_in: false,
         every_file: false,
         import_roots: &["hamilton"],
     },
     PackMeta {
         name: "interpret",
-        opt_in: false,
         every_file: false,
         import_roots: &["interpret"],
     },
     PackMeta {
         name: "lightgbm",
-        opt_in: false,
         every_file: false,
         import_roots: &["lightgbm"],
     },
     PackMeta {
         name: "linearmodels",
-        opt_in: false,
         every_file: false,
         import_roots: &["linearmodels"],
     },
     PackMeta {
         name: "mapie",
-        opt_in: false,
         every_file: false,
         import_roots: &["mapie"],
     },
     PackMeta {
         name: "model_diagnostics",
-        opt_in: false,
         every_file: false,
         import_roots: &["model_diagnostics"],
     },
     PackMeta {
         name: "numpy",
-        opt_in: false,
         every_file: false,
         import_roots: &["numpy"],
     },
     PackMeta {
         name: "optbinning",
-        opt_in: false,
         every_file: false,
         import_roots: &["optbinning"],
     },
     PackMeta {
         name: "optuna",
-        opt_in: false,
         every_file: false,
         import_roots: &["optuna"],
     },
     PackMeta {
         name: "optuna_integration",
-        opt_in: false,
         every_file: false,
         import_roots: &["optuna_integration", "optuna"],
     },
     PackMeta {
         name: "pandas",
-        opt_in: false,
         every_file: false,
         import_roots: &["pandas"],
     },
     PackMeta {
         name: "plotly",
-        opt_in: false,
         every_file: false,
         import_roots: &["plotly", "pandas"],
     },
     PackMeta {
         name: "polars",
-        opt_in: false,
         every_file: false,
         import_roots: &["polars"],
     },
     PackMeta {
         name: "pymc",
-        opt_in: false,
         every_file: false,
         import_roots: &["pymc"],
     },
     PackMeta {
         name: "pymoo",
-        opt_in: false,
         every_file: false,
         import_roots: &["pymoo"],
     },
     PackMeta {
         name: "python",
-        opt_in: false,
         every_file: true,
         import_roots: &[],
     },
     PackMeta {
         name: "quantile_forest",
-        opt_in: false,
         every_file: false,
         import_roots: &["quantile_forest"],
     },
     PackMeta {
         name: "scipy",
-        opt_in: false,
         every_file: false,
         import_roots: &["scipy"],
     },
     PackMeta {
         name: "shap",
-        opt_in: false,
         every_file: false,
         import_roots: &["shap"],
     },
     PackMeta {
         name: "skfolio",
-        opt_in: false,
         every_file: false,
         import_roots: &["skfolio"],
     },
     PackMeta {
         name: "sklearn",
-        opt_in: false,
         every_file: false,
         import_roots: &["sklearn", "xgboost", "lightgbm", "catboost"],
     },
     PackMeta {
         name: "sklego",
-        opt_in: false,
         every_file: false,
         import_roots: &["sklego"],
     },
     PackMeta {
         name: "skore",
-        opt_in: false,
         every_file: false,
         import_roots: &["skore"],
     },
     PackMeta {
         name: "skrub",
-        opt_in: false,
         every_file: false,
         import_roots: &["skrub"],
     },
     PackMeta {
         name: "tslearn",
-        opt_in: false,
         every_file: false,
         import_roots: &["tslearn"],
     },
     PackMeta {
         name: "venn_abers",
-        opt_in: false,
         every_file: false,
         import_roots: &["venn_abers"],
     },
     PackMeta {
         name: "xgboost",
-        opt_in: false,
         every_file: false,
         import_roots: &["xgboost"],
     },
     PackMeta {
         name: "xpx",
-        opt_in: false,
         every_file: true,
         import_roots: &[],
     },
     PackMeta {
         name: "coreforecast",
-        opt_in: false,
         every_file: false,
         import_roots: &["coreforecast"],
     },
     PackMeta {
         name: "hierarchicalforecast",
-        opt_in: false,
         every_file: false,
         import_roots: &["hierarchicalforecast"],
     },
     PackMeta {
         name: "mlforecast",
-        opt_in: false,
         every_file: false,
         import_roots: &["mlforecast"],
     },
     PackMeta {
         name: "statsforecast",
-        opt_in: false,
         every_file: false,
         import_roots: &["statsforecast"],
     },
     PackMeta {
         name: "statsmodels",
-        opt_in: false,
         every_file: false,
         import_roots: &["statsmodels"],
     },
     PackMeta {
         name: "utilsforecast",
-        opt_in: false,
         every_file: false,
         import_roots: &["utilsforecast"],
     },
     PackMeta {
         name: "optimize",
-        opt_in: false,
         every_file: true,
         import_roots: &[],
     },
@@ -474,12 +430,6 @@ pub enum FixSafety {
     Unsafe,
     Mixed,
     None,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RuleTier {
-    Pure,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

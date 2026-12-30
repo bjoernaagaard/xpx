@@ -61,7 +61,7 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "linearmodels/deprecated-in-linearmodels",
     FixSafety::Unsafe,
-    "`lsmr_options` -> `absorb_options` + `method=\"lsmr\"` changes `method=\"auto\"` solver selection and stays unconditionally unsafe; removing unused `from linearmodels.__future__ import ordering` requires linearmodels >= 5.0 and stays unsafe until a floor is declared.",
+    "`lsmr_options` -> `absorb_options` + `method=\"lsmr\"` changes `method=\"auto\"` solver selection and stays unconditionally unsafe; removing unused `from linearmodels.__future__ import ordering` requires linearmodels >= 5.0 and is unsafe.",
 )];
 
 #[inline]

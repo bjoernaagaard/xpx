@@ -1223,17 +1223,17 @@ fn cli_rules_discovery_filters_determinism_and_single_rule_lookup() {
         "rules JSON must be strictly sorted by rule ID"
     );
     let first = &arr[0];
-    for key in [
+    let keys = [
         "id",
         "pack",
         "name",
         "severity",
         "fix_safety",
         "fixable",
-        "tier",
-        "requires_types",
         "summary",
-    ] {
+    ];
+    assert_eq!(first.as_object().expect("rule metadata").len(), keys.len());
+    for key in keys {
         assert!(first.get(key).is_some(), "missing key `{key}` in {first}");
     }
 
@@ -1261,7 +1261,6 @@ fn cli_rules_discovery_filters_determinism_and_single_rule_lookup() {
         assert_eq!(item["severity"], "warning");
         assert_eq!(item["fixable"], true);
         assert_ne!(item["fix_safety"], "none");
-        assert_eq!(item["requires_types"], false);
     }
 
     // Unknown `--pack` exits 2.

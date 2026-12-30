@@ -222,7 +222,7 @@ for p in grid:
 }
 
 #[test]
-fn quantile_batch_limit_requires_a_declared_floor_for_safe_removal() {
+fn quantile_batch_limit_offers_unsafe_removals_for_eligible_calls() {
     use xpx::config::Config;
 
     let source = "import xgboost as x

@@ -237,7 +237,7 @@ pub fn collect_python_files_with_config(
 }
 
 pub fn check_source(source: &str, path: &Path, rule_set: &RuleSet) -> FileCheckResult {
-    check_source_with_resolved_rules(source, path, rule_set, Config::shared_default())
+    check_python_source(source, path, rule_set, Config::shared_default())
 }
 
 pub fn check_source_with_config(
@@ -247,7 +247,7 @@ pub fn check_source_with_config(
     config: &Config,
 ) -> FileCheckResult {
     let effective_rules = config.rule_set_for_path(rule_set, path);
-    check_source_with_resolved_rules(source, path, effective_rules.as_ref(), config)
+    check_python_source(source, path, effective_rules.as_ref(), config)
 }
 
 /// Checks an in-memory source buffer using `options`, honoring `min_severity`, `config`,
@@ -257,13 +257,7 @@ pub fn check_source_with_options(
     path: &Path,
     options: &CheckOptions,
 ) -> FileCheckResult {
-    check_cached_source(
-        path,
-        Cow::Borrowed(source),
-        options,
-        FixExecution::InMemory,
-        &Session::new(options),
-    )
+    check_cached_source(path, Cow::Borrowed(source), options, FixExecution::InMemory)
 }
 
 pub(crate) fn io_failure(path: &Path, message: String) -> FileCheckResult {
@@ -285,43 +279,11 @@ pub(crate) fn oversized_source(source: &str, path: &Path) -> Option<FileCheckRes
     })
 }
 
-/// Shared by all files in one check.
-struct Session<'a> {
-    config: &'a Config,
-}
-
-impl<'a> Session<'a> {
-    fn new(options: &'a CheckOptions) -> Self {
-        Self {
-            config: &options.config,
-        }
-    }
-
-    fn for_edits(&self) -> Self {
-        Self {
-            config: self.config,
-        }
-    }
-
-    fn source(config: &'a Config) -> Self {
-        Self { config }
-    }
-}
-
-fn check_source_with_resolved_rules(
-    source: &str,
-    path: &Path,
-    rule_set: &RuleSet,
-    config: &Config,
-) -> FileCheckResult {
-    check_python_source(source, path, rule_set, &Session::source(config))
-}
-
 fn check_python_source(
     source: &str,
     path: &Path,
     rule_set: &RuleSet,
-    session: &Session<'_>,
+    config: &Config,
 ) -> FileCheckResult {
     if let Some(failure) = oversized_source(source, path) {
         return failure;
@@ -352,7 +314,7 @@ fn check_python_source(
         source,
         path,
         rule_set,
-        session.config,
+        config,
     )
 }
 
@@ -395,7 +357,7 @@ enum FixExecution {
     InMemory,
 }
 
-fn check_file_once(path: &Path, options: &CheckOptions, session: &Session<'_>) -> FileCheckResult {
+pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
     let initial_source = match fs::read_to_string(path) {
         Ok(src) => src,
         Err(err) => return io_failure(path, err.to_string()),
@@ -405,12 +367,7 @@ fn check_file_once(path: &Path, options: &CheckOptions, session: &Session<'_>) -
         Cow::Owned(initial_source),
         options,
         FixExecution::AllowDiskWrite,
-        session,
     )
-}
-
-pub fn check_file(path: &Path, options: &CheckOptions) -> FileCheckResult {
-    check_file_once(path, options, &Session::new(options))
 }
 
 fn merge_severity(current: &mut Option<Severity>, candidate: Severity) {
@@ -707,10 +664,9 @@ fn isolate_valid_fixes(
 
 pub fn check_paths(paths: &[PathBuf], options: &CheckOptions) -> Result<CheckSummary> {
     let (files, io_errors) = collect_python_files_with_config(paths, &options.config)?;
-    let session = Session::new(options);
     let results: Vec<(PathBuf, FileCheckResult)> = files
         .par_iter()
-        .map(|path| (path.clone(), check_file_once(path, options, &session)))
+        .map(|path| (path.clone(), check_file(path, options)))
         .collect();
     Ok(summarize(results, io_errors))
 }
@@ -776,17 +732,11 @@ fn write_file_if_unchanged(
     path: &Path,
     contents: &str,
     original: Option<&str>,
-    expected_path: Option<&Path>,
 ) -> std::io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     // Replace the target in its own directory, leaving any symlinks intact.
     let path = fs::canonicalize(path)?;
-    if expected_path.is_some_and(|expected| expected != path) {
-        return Err(std::io::Error::other(
-            "file changed during analysis, refusing to overwrite a different target",
-        ));
-    }
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -869,11 +819,10 @@ fn check_cached_source(
     source: Cow<'_, str>,
     options: &CheckOptions,
     execution: FixExecution,
-    session: &Session<'_>,
 ) -> FileCheckResult {
     let effective_rules = options.config.rule_set_for_path(&options.rule_set, path);
     let initial = filter_min_severity(
-        check_python_source(&source, path, effective_rules.as_ref(), session),
+        check_python_source(&source, path, effective_rules.as_ref(), &options.config),
         options.min_severity,
     );
 
@@ -894,7 +843,6 @@ fn check_cached_source(
     let in_memory = execution == FixExecution::InMemory;
     let original = source.as_ref().to_owned();
 
-    let edits = session.for_edits();
     let (final_source, mut res) = run_fix_loop_with_initial(
         source.into_owned(),
         initial,
@@ -902,7 +850,7 @@ fn check_cached_source(
         options.unsafe_fixes,
         |src| {
             filter_min_severity(
-                check_python_source(src, path, effective_rules.as_ref(), &edits),
+                check_python_source(src, path, effective_rules.as_ref(), &options.config),
                 options.min_severity,
             )
         },
@@ -924,7 +872,7 @@ fn check_cached_source(
         }
     } else {
         if res.fixes_applied > 0
-            && let Err(err) = write_file_if_unchanged(path, &final_source, Some(&original), None)
+            && let Err(err) = write_file_if_unchanged(path, &final_source, Some(&original))
         {
             return io_failure(path, format!("failed to write fixed file: {err}"));
         }
@@ -967,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn pure_fact_uses_the_matched_argument_without_another_parse() {
+    fn evidence_uses_the_matched_argument_without_another_parse() {
         let source = "import polars as pl\npl.DataFrame([[1, 2]], schema=['x', 'y'])\n";
         let rules = RuleSet::from_selectors(&["polars/polars-dataframe-orient".into()], &[])
             .expect("pure rule");
@@ -981,14 +929,11 @@ mod tests {
             panic!("{diagnostic:?}")
         };
         assert_eq!(&source[evidence.range], "[[1, 2]]");
-        assert_eq!(
-            evidence.fact.to_string(),
-            "Data is a nonempty list of lists"
-        );
+        assert_eq!(evidence.note, "Data is a nonempty list of lists");
     }
 
     #[test]
-    fn pure_fact_cites_the_receiver_constructor() {
+    fn evidence_cites_the_receiver_constructor() {
         let source = "import cvxpy as cp\np = cp.Problem(objective)\nif p.solve(): pass\n";
         let rules = RuleSet::from_selectors(&["cvxpy/solve-result-as-status".into()], &[]).unwrap();
         let result = check_source(source, Path::new("one.py"), &rules);

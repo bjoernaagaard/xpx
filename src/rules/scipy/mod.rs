@@ -103,12 +103,12 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
     (
         "scipy/default-that-warns",
         FixSafety::Mixed,
-        "`hb_read`/`mmread` `spmatrix=` requires SciPy 1.15+ and raises TypeError on older releases, so those edits default to unsafe until a declared SciPy floor satisfies >= 1.15 while `gmres(..., callback_type='legacy')` remains safe.",
+        "`hb_read`/`mmread` `spmatrix=` requires SciPy 1.15+ and raises TypeError on older releases, so those edits are unsafe, while `gmres(..., callback_type='legacy')` remains safe.",
     ),
     (
         "scipy/legacy-signal",
         FixSafety::Unsafe,
-        "freqz_sos requires SciPy 1.15+, so the fix defaults to unsafe unless a declared SciPy floor satisfies >= 1.15.",
+        "freqz_sos requires SciPy 1.15+, so the fix is unsafe.",
     ),
 ];
 

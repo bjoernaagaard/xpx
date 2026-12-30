@@ -1,3 +1,0 @@
-[project]
-name = "upgrade-example"
-dependencies = ["pandas==2.2.3", "numpy==1.26.4", "arch==6.1", "scipy==1.14", "pymc==5.15.0", "pymoo==0.5.0"]

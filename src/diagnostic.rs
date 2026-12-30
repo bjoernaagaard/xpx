@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 
@@ -32,25 +32,19 @@ pub struct Diagnostic {
     pub evidence: Vec<Evidence>,
 }
 
-/// Source provenance fact attached to a byte range in the checked file.
+/// Source provenance note attached to a byte range in the checked file.
 #[derive(Debug, Clone)]
 pub struct Evidence {
     pub range: TextRange,
-    pub fact: Fact,
-}
-
-#[derive(Debug, Clone)]
-pub enum Fact {
-    Note(String),
+    pub note: String,
 }
 
 impl Evidence {
     pub fn note(range: TextRange, note: &str) -> Self {
-        Self::new(range, Fact::Note(note.into()))
-    }
-
-    pub fn new(range: TextRange, fact: Fact) -> Self {
-        Self { range, fact }
+        Self {
+            range,
+            note: note.into(),
+        }
     }
 }
 
@@ -222,20 +216,6 @@ struct JsonFix<'a> {
 }
 
 #[derive(Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum JsonFact<'a> {
-    Note { note: &'a str },
-}
-
-impl<'a> From<&'a Fact> for JsonFact<'a> {
-    fn from(fact: &'a Fact) -> Self {
-        match fact {
-            Fact::Note(note) => Self::Note { note },
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
 struct JsonEvidence<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<u32>,
@@ -245,8 +225,8 @@ struct JsonEvidence<'a> {
     location: Option<JsonLocation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     end_location: Option<JsonLocation>,
-    #[serde(flatten)]
-    fact: JsonFact<'a>,
+    kind: &'static str,
+    note: &'a str,
 }
 
 #[derive(Debug, Serialize)]
@@ -359,7 +339,8 @@ impl Evidence {
             end: has_range.then(|| self.range.end().to_u32()),
             location: resolved.map(|(start, _)| JsonLocation::from(start)),
             end_location: resolved.map(|(_, end)| JsonLocation::from(end)),
-            fact: JsonFact::from(&self.fact),
+            kind: "note",
+            note: &self.note,
         }
     }
 }
@@ -670,14 +651,6 @@ fn build_fix_suggestion_group<'a>(
     Some(Level::HELP.secondary_title(title).element(snippet))
 }
 
-impl fmt::Display for Fact {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Note(note) => f.write_str(note),
-        }
-    }
-}
-
 fn evidence_notes<'a>(
     diag: &'a Diagnostic,
     summary: &'a CheckSummary,
@@ -692,7 +665,7 @@ fn evidence_notes<'a>(
             {
                 let _ = write!(text, "{}:{}: ", start.line, start.column);
             }
-            let _ = write!(text, "{}", evidence.fact);
+            text.push_str(&evidence.note);
             Level::NOTE.message(normalize_untrusted_str(&text.replace(['\n', '\r'], " ")))
         })
         .collect()
@@ -1204,12 +1177,8 @@ mod tests {
 ]
 "#
         );
-        let note = |start: u32, text: &str| {
-            Evidence::new(
-                TextRange::at(start.into(), 1.into()),
-                Fact::Note(text.into()),
-            )
-        };
+        let note =
+            |start: u32, text: &str| Evidence::note(TextRange::at(start.into(), 1.into()), text);
         summary.diagnostics[0].evidence = vec![
             note(11, "assignment"),
             note(7, "inside UTF-8"),

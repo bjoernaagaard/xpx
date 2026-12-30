@@ -27,7 +27,7 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "cvxpy/implicit-reshape-order",
     FixSafety::Mixed,
-    "Explicit order requires CVXPY 1.6. The fix stays unsafe without a declared floor.",
+    "Explicit order requires CVXPY 1.6. The fix is unsafe.",
 )];
 
 #[inline]

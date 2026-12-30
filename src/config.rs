@@ -1506,8 +1506,6 @@ extend-exclude = ["generated/**", "tests/*.py", "./root_only.py"]
         // Strict TOML types: reject positional arrays for tables and table-encoded unit enums.
         for bad_toml in [
             "references = [[\"src\"]]\n",
-            "library-versions = [\"pandas>=3.0\"]\n",
-            "[library-versions]\npandas = 3.0\n",
             "fail-on = { never = {} }\n",
             "min-severity = { error = {} }\n",
             "format = { json = {} }\n",
