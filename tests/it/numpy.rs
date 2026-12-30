@@ -1438,6 +1438,20 @@ fn dense_identity_row() {
 }
 
 #[test]
+fn dense_identity_row_subarray_dtype_advice() {
+    let source = "import numpy as np\ndt = (np.float64, (2,))\na = np.eye(n, dtype=dt)[0]\nb = np.identity(n, dtype=dt)[0]\n";
+    let diagnostics = check("dense-identity-row", source);
+    assert_eq!(diagnostics.len(), 2);
+    for diagnostic in diagnostics {
+        assert_eq!(
+            diagnostic.message,
+            "This row keeps an entire identity matrix alive. For large widths, consider whether the allocation is necessary."
+        );
+        assert!(diagnostic.fix.is_none());
+    }
+}
+
+#[test]
 fn reduce_last() {
     let rule = "reduce-last";
     rewrite(

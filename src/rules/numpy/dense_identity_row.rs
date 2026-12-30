@@ -52,5 +52,9 @@ pub fn check(checker: &mut Checker<'_>, sub: &ExprSubscript) {
     {
         return;
     }
-    checker.report(&RULE, sub.range(), "This row keeps an entire identity matrix alive. For large widths, allocate a zero vector of the same dtype and set the indexed entry to 1.");
+    checker.report(
+        &RULE,
+        sub.range(),
+        "This row keeps an entire identity matrix alive. For large widths, consider whether the allocation is necessary.",
+    );
 }
