@@ -6,6 +6,8 @@ use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
+use super::is_polars;
+
 pub static RULE: RuleMeta = RuleMeta {
     id: "polars/polars-silent-dtype-coercion",
     name: "polars-silent-dtype-coercion",
@@ -32,6 +34,15 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         return;
     };
     if !matches!(strict_kw.value, Expr::BooleanLiteral(ref lit) if !lit.value) {
+        return;
+    }
+    let is_polars_receiver = |expr: &Expr| {
+        matches!(expr, Expr::Call(receiver) if ["col", "Series", "DataFrame", "LazyFrame"]
+            .iter().any(|member| is_polars(checker, &receiver.func, member)))
+    };
+    if !is_polars_receiver(&attr.value)
+        && !checker.all_assignments_match(&attr.value, is_polars_receiver)
+    {
         return;
     }
 

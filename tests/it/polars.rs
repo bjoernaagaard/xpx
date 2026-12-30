@@ -39,6 +39,82 @@ ok = frame.with_columns(pl.col('amount').cast(pl.Float64, strict=True))
 }
 
 #[test]
+fn polars_cast_only_fixes_proven_origins() {
+    let source = r#"import polars as pl
+from polars import Series as S
+class Serializer:
+    def cast(self, value, *, strict=True):
+        return value, strict
+s = S(["bad"])
+print(Serializer().cast("ok", strict=False))
+print(s.cast(pl.Int64, strict=False).to_list())
+print(pl.Series(["bad"]).cast(pl.Int64, strict=False).to_list())
+pl.DataFrame({"n": ["bad"]}).cast(pl.Int64, strict=False)
+pl.LazyFrame({"n": ["bad"]}).cast(pl.Int64, strict=False)
+pl.col("x").cast(pl.Int64, strict=True)
+pl.Series(["1"]).cast(pl.Int64, strict=flag)
+x = pl.Series(["1"]) if ready else other
+x.cast(int, strict=False)
+y = pl.Series(["1"])
+y = Serializer()
+y.cast(int, strict=False)
+pl.Series(["1"]).head().cast(int, strict=False)
+def f(pl, unknown):
+    pl.col("x").cast(int, strict=False)
+    unknown.cast(int, strict=False)
+"#;
+    let rules = polars_rules("polars/polars-silent-dtype-coercion");
+    let path = Path::new("sample.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[d.range])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "s.cast(pl.Int64, strict=False)",
+            "pl.Series([\"bad\"]).cast(pl.Int64, strict=False)",
+            "pl.DataFrame({\"n\": [\"bad\"]}).cast(pl.Int64, strict=False)",
+            "pl.LazyFrame({\"n\": [\"bad\"]}).cast(pl.Int64, strict=False)",
+        ]
+    );
+    assert!(result.diagnostics.iter().all(|d| {
+        d.fix
+            .as_ref()
+            .is_some_and(|f| f.applicability().is_unsafe())
+    }));
+    let (safe, count) = apply_fixes(source, &result.diagnostics, false);
+    assert_eq!((safe.as_str(), count), (source, 0));
+    let (fixed, count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(count, 4);
+    assert!(fixed.contains("Serializer().cast(\"ok\", strict=False)"));
+    assert!(fixed.contains("s.cast(pl.Int64).to_list()"));
+    assert!(fixed.contains("pl.Series([\"bad\"]).cast(pl.Int64).to_list()"));
+    let after = xpx::check_source(&fixed, path, &rules);
+    assert!(after.syntax_error.is_none() && after.diagnostics.is_empty());
+}
+
+#[test]
+fn polars_cast_rejects_rebound_imports() {
+    let source = "import polars as pl\nfrom polars import Series as S\npl = other\nS = factory\npl.Series([]).cast(int, strict=False)\nS([]).cast(int, strict=False)\n";
+    let rules = polars_rules("polars/polars-silent-dtype-coercion");
+    let result = xpx::check_source(source, Path::new("sample.py"), &rules);
+    assert!(result.syntax_error.is_none() && result.diagnostics.is_empty());
+}
+
+#[test]
+fn polars_cast_with_comment_reports_without_fix() {
+    let source = "import polars as pl\npl.Series(['1']).cast(pl.Int64, strict=(\n    # preserve comment\n    False\n))\n";
+    let rules = polars_rules("polars/polars-silent-dtype-coercion");
+    let result = xpx::check_source(source, Path::new("sample.py"), &rules);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].fix.is_none());
+}
+
+#[test]
 fn polars_row_lag_on_time_series_variants_and_evidence() {
     let source = "\
 import polars as pl
