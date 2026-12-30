@@ -59,6 +59,13 @@
           "fix_safety": null
         }
       ]
+    },
+    {
+      "full_id": "sklearn/target-encoder-fit-then-transform",
+      "id": "target-encoder-fit-then-transform",
+      "pack": "sklearn",
+      "severity": "warning",
+      "variants": [{"fix_safety": null}]
     }
   ]
 }

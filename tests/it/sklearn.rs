@@ -2085,3 +2085,57 @@ f"{Pipeline([('svc', SVC())])}"
     assert_eq!(marked(rule, src), ["('svc', SVC())"]);
     assert_eq!(fixed(rule, src), src);
 }
+
+#[test]
+fn target_encoder_cross_fit_only_direct_same_name_chains() {
+    let source = r"from sklearn.preprocessing import TargetEncoder as TE
+import sklearn.preprocessing as pre
+TE().fit(X, y).transform(X)
+TE(smooth=0).fit(X=keys, y=target).transform(X=keys)
+pre.TargetEncoder().fit(X, y=y).transform(X=X)
+TE().fit(X, y).transform(test)
+TE().fit_transform(X, y)
+enc.fit(X, y).transform(X)
+TE().fit(load_X(), y).transform(load_X())
+TE().fit(X[:], y).transform(X[:])
+TE().fit(obj.X, y).transform(obj.X)
+TE().fit(X, get_y()).transform(X)
+TE(*opts).fit(X, y).transform(X)
+TE(**opts).fit(X, y).transform(X)
+TE().fit(*args).transform(X)
+TE().fit(X, y, **opts).transform(X)
+TE().fit(X, y).transform(*args)
+TE().fit(X, y).transform(X, **opts)
+TE().fit(X, y, extra).transform(X)
+TE().fit(X, y).transform(X, extra)
+TE().fit(X, other=y).transform(X)
+def shadow(TE):
+    TE().fit(X, y).transform(X)
+def shadow_module(pre):
+    pre.TargetEncoder().fit(X, y).transform(X)
+";
+    let rule = "target-encoder-fit-then-transform";
+    assert_eq!(
+        marked(rule, source),
+        ["transform", "transform", "transform"]
+    );
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.message.contains("fit_transform"))
+    );
+}
+
+#[test]
+fn target_encoder_cross_fit_ignores_other_imports_and_rebinding() {
+    let rule = "target-encoder-fit-then-transform";
+    for source in [
+        "from category_encoders import TargetEncoder\nTargetEncoder().fit(X, y).transform(X)\n",
+        "from sklearn.preprocessing import TargetEncoder as TE\nTE = other\nTE().fit(X, y).transform(X)\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}

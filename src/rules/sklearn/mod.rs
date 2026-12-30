@@ -39,6 +39,7 @@ mod scaler_fit_before_split;
 mod score_after_predict;
 mod score_on_training_rows;
 mod stateful_function_transformer;
+mod target_encoder_fit_then_transform;
 mod transformed_target_pair;
 mod tsne_exact;
 mod tuned_threshold_prefit_refit;
@@ -104,6 +105,7 @@ pub const RULES: &[&RuleMeta] = &[
     &score_after_predict::RULE,
     &score_on_training_rows::RULE,
     &stateful_function_transformer::RULE,
+    &target_encoder_fit_then_transform::RULE,
     &transformed_target_pair::RULE,
     &tsne_exact::RULE,
     &tuned_threshold_prefit_refit::RULE,
@@ -389,6 +391,12 @@ fn check_estimator_method<'a>(
         && matches!(method.attr.as_str(), "fit" | "fit_transform")
     {
         scaler_fit_before_split::check(checker, call, method);
+    }
+
+    if method.attr.as_str() == "transform"
+        && checker.is_rule_enabled(&target_encoder_fit_then_transform::RULE)
+    {
+        target_encoder_fit_then_transform::check(checker, call, method);
     }
 
     if checker.is_rule_enabled(&vectorizer_fit_then_transform::RULE)
