@@ -968,6 +968,7 @@ pub(crate) fn is_conventional_import_alias(from: Option<&str>, name: &str, old: 
         matches!(
             (module, name, old),
             ("matplotlib", "pyplot", "plt")
+                | ("numpy", "typing", "npt")
                 | ("plotly", "express", "px")
                 | ("plotly", "graph_objects", "go")
                 | ("plotly", "io", "pio")
@@ -987,6 +988,12 @@ pub(crate) fn is_conventional_import_alias(from: Option<&str>, name: &str, old: 
                 (name, old),
                 ("pandas", "pd")
                     | ("polars", "pl")
+                    | ("pyarrow", "pa")
+                    | ("numpy.typing", "npt")
+                    | ("altair", "alt")
+                    | ("holoviews", "hv")
+                    | ("panel", "pn")
+                    | ("tkinter", "tk")
                     | ("polars.selectors", "cs")
                     | ("scipy", "sp")
                     | ("scipy.special", "sc")

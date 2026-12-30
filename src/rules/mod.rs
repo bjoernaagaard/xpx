@@ -170,6 +170,18 @@ fn lists_every_argument(arguments: &Arguments) -> bool {
     !arguments.iter_source_order().any(ArgOrKeyword::is_variadic)
 }
 
+/// `{1, 2}`, a set comprehension, `set(values)` or `frozenset(values)`.
+fn is_set(checker: &Checker<'_>, expr: &Expr) -> bool {
+    match expr {
+        Expr::Set(_) | Expr::SetComp(_) => true,
+        Expr::Call(call) => matches!(
+            checker.semantic().resolve_builtin_symbol(&call.func),
+            Some("set" | "frozenset")
+        ),
+        _ => false,
+    }
+}
+
 /// Returns `true` for `<`, `<=`, `>`, `>=`, `==` and `!=`.
 fn is_value_comparison(op: CmpOp) -> bool {
     !matches!(op, CmpOp::In | CmpOp::NotIn | CmpOp::Is | CmpOp::IsNot)
