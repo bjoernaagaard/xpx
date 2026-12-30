@@ -1769,6 +1769,55 @@ def f(method):
         source.replace("random_state =", "rng =")
     );
     assert!(hits[1].fix.is_none());
+
+    let source = "\
+from scipy import sparse as s
+from scipy.stats import qmc
+s.random_array((rows, cols), density=.05, random_state=rng, format='csc')
+s.random_array((3, 3), random_state=42)
+qmc.Sobol(d=2, seed = 0)
+qmc.Halton(d=2, seed=0, rng=r)
+s.random_array((3, 3), rng=rng)
+qmc.Halton(d=2, random_state=0)
+if sp_base_version < minimum:
+    qmc.Sobol(d=2, seed=0)
+def shadow(s, qmc):
+    s.random_array((3, 3), random_state=0)
+    qmc.Sobol(d=2, seed=0)
+";
+    let hits = scipy_rule("rng-keyword", source);
+    assert_eq!(hits.len(), 4);
+    for (hit, highlighted) in
+        hits.iter()
+            .zip(["random_state=rng", "random_state=42", "seed = 0", "seed=0"])
+    {
+        assert_eq!(&source[hit.range], highlighted);
+        assert!(hit.message.contains(
+            "Switching to rng= can change the random stream, especially with an integer seed."
+        ));
+    }
+    assert!(
+        hits[0]
+            .message
+            .contains("s.random_array takes rng= since SciPy 1.15")
+    );
+    assert!(
+        hits[0]
+            .message
+            .contains("Keep random_state= for compatibility")
+    );
+    assert!(hits[2].message.contains("Keep seed= for compatibility"));
+    assert!(hits[3].fix.is_none());
+    assert_eq!(apply_fixes(source, &hits, false), (source.to_string(), 0));
+    let (fixed, count) = apply_fixes(source, &hits, true);
+    assert_eq!(count, 3);
+    assert_eq!(
+        fixed,
+        source
+            .replace("random_state=rng", "rng=rng")
+            .replace("random_state=42", "rng=42")
+            .replace("seed = 0", "rng = 0")
+    );
 }
 
 #[test]

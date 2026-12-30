@@ -56,7 +56,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
         .filter(|_| call.arguments.find_keyword("rng").is_none())
         .map(|arg| Fix::unsafe_edit(Edit::range_replacement("rng".into(), arg.range())));
     let function = checker.slice(&*call.func);
-    checker.report_full(&RULE,RULE.severity,kw.range(),format!("{function} takes rng= since SciPy 1.15. Use rng= instead of {key}= for new code. The same seed gives different numbers. Keep {key}= for compatibility with older SciPy versions."),fix);
+    checker.report_full(&RULE,RULE.severity,kw.range(),format!("{function} takes rng= since SciPy 1.15. Use rng= instead of {key}= for new code. Switching to rng= can change the random stream, especially with an integer seed. Keep {key}= for compatibility with older SciPy versions."),fix);
 }
 
 fn version_guard(checker: &Checker<'_>) -> bool {
