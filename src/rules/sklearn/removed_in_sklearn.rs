@@ -468,21 +468,21 @@ fn check_renamed_keyword(
     name: &str,
     key: &Identifier,
     kw: &Keyword,
-    info: &RenamedKeyword,
+    new: &str,
 ) {
     let args = &call.arguments;
-    if info.new == "alphas"
+    if new == "alphas"
         && let Some(alphas) = args.find_keyword("alphas")
     {
         paired_alphas(checker, call, kw, alphas, key);
-    } else if args.find_keyword(info.new).is_none()
-        && (info.new != "n_splits" || (args.args.is_empty() && !data_keyword(call)))
+    } else if args.find_keyword(new).is_none()
+        && (new != "n_splits" || (args.args.is_empty() && !data_keyword(call)))
     {
         checker.report_with_fix(
             &RULE,
             key.range(),
-            format!("{name} no longer takes {key}=. Write {}=.", info.new),
-            replace(key.range(), info.new, Applicability::Unsafe),
+            format!("{name} no longer takes {key}=. Write {new}=."),
+            replace(key.range(), new, Applicability::Unsafe),
         );
     }
 }
@@ -495,8 +495,8 @@ fn check_keyword(
     kw: &Keyword,
 ) {
     let args = &call.arguments;
-    if let Some(info) = renamed(name, key) {
-        check_renamed_keyword(checker, call, name, key, kw, &info);
+    if let Some(new) = renamed(name, key) {
+        check_renamed_keyword(checker, call, name, key, kw, new);
         return;
     }
     let value = string(kw);
@@ -781,12 +781,8 @@ fn wrap(
     ))
 }
 
-struct RenamedKeyword {
-    new: &'static str,
-}
-
-fn renamed(name: &str, key: &str) -> Option<RenamedKeyword> {
-    let new = match (name, key) {
+fn renamed(name: &str, key: &str) -> Option<&'static str> {
+    Some(match (name, key) {
         ("OneHotEncoder", "sparse") => "sparse_output",
         (
             "BaggingClassifier"
@@ -806,8 +802,7 @@ fn renamed(name: &str, key: &str) -> Option<RenamedKeyword> {
         ("KFold" | "StratifiedKFold" | "GroupKFold", "n_folds") => "n_splits",
         ("ShuffleSplit" | "StratifiedShuffleSplit" | "GroupShuffleSplit", "n_iter") => "n_splits",
         _ => return None,
-    };
-    Some(RenamedKeyword { new })
+    })
 }
 
 fn replacement(name: &str, key: &str, value: &str) -> Option<(&'static str, Applicability)> {

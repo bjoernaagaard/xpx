@@ -20,7 +20,11 @@ pub const RULES: &[&RuleMeta] = &[
     &early_stop_on_test::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
+    "xgboost/ineffective-max-quantile-batches",
+    FixSafety::Unsafe,
+    "The fix is unsafe without a declared XGBoost version floor.",
+)];
 
 const XGB_ESTIMATORS: &[&str] = &[
     "XGBClassifier",

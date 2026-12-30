@@ -14,7 +14,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "implicit-reshape-order",
     pack: Pack::Cvxpy,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Mixed,
+    fix_safety: FixSafety::Unsafe,
     summary: "Specify column-major or row-major order for CVXPY reshape, vec and flatten.",
 };
 

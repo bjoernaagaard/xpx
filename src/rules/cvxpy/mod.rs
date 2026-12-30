@@ -26,7 +26,7 @@ pub const RULES: &[&RuleMeta] = &[
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
     "cvxpy/implicit-reshape-order",
-    FixSafety::Mixed,
+    FixSafety::Unsafe,
     "Explicit order requires CVXPY 1.6. The fix is unsafe.",
 )];
 

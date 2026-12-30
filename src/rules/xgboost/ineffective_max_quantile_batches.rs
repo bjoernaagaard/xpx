@@ -13,7 +13,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "ineffective-max-quantile-batches",
     pack: Pack::Xgboost,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Mixed,
+    fix_safety: FixSafety::Unsafe,
     summary: "XGBoost 3.3 deprecated max_quantile_batches. It no longer limits GPU quantile batches.",
 };
 
