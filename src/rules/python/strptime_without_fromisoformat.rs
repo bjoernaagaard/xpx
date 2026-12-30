@@ -129,7 +129,11 @@ fn check_date_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttrib
         }
     };
     let message = format_message(checker.slice(matched.text));
-    let fix = (!checker.indexer().comment_ranges().intersects(call.range()))
+    let fix = checker
+        .indexer()
+        .comment_ranges()
+        .comments_in_range(call.range())
+        .is_empty()
         .then(|| Fix::unsafe_edit(Edit::range_replacement(replacement, call.range())));
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }
@@ -156,7 +160,11 @@ fn check_strptime_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAt
         StrptimeTarget::Bare => format!("datetime.fromisoformat({arg_src})"),
     };
     let message = format_message(checker.slice(matched.text));
-    let fix = (!checker.indexer().comment_ranges().intersects(call.range()))
+    let fix = checker
+        .indexer()
+        .comment_ranges()
+        .comments_in_range(call.range())
+        .is_empty()
         .then(|| Fix::unsafe_edit(Edit::range_replacement(replacement, call.range())));
     checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
 }

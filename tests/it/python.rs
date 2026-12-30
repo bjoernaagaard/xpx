@@ -1396,6 +1396,19 @@ fn strptime_preserves_comments_in_replacement_ranges() {
         fixed(rule, source),
         "from datetime import datetime\nvalue = datetime.fromisoformat(text)  # outside\n"
     );
+    for (source, expected) in [
+        (
+            "from datetime import datetime\nvalue = datetime.strptime(text, \"%Y-%m-%d\")#outside\n",
+            "from datetime import datetime\nvalue = datetime.fromisoformat(text)#outside\n",
+        ),
+        (
+            "import datetime as dt\nvalue = dt.datetime.strptime(text, \"%Y-%m-%d\").date()#outside\n",
+            "import datetime as dt\nvalue = dt.date.fromisoformat(text)#outside\n",
+        ),
+    ] {
+        assert_eq!(marked(rule, source).len(), 1);
+        assert_eq!(fixed(rule, source), expected);
+    }
     let source = "from datetime import datetime\nvalue = datetime.strptime(\"# not a comment\", \"%Y-%m-%d\")\n";
     assert_eq!(
         fixed(rule, source),
