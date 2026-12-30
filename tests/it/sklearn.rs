@@ -611,7 +611,76 @@ for p in grid:
     assert!(hits[0].starts_with("for tr, te in splitter"));
     assert!(hits[1].starts_with("while active"));
     assert!(hits[2].contains("set_params"));
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set("manual-cv-loop"));
+    assert_eq!(
+        result.diagnostics[1].message,
+        "Use a time-aware splitter with cross_validate for these training and validation windows."
+    );
+    assert_eq!(
+        result.diagnostics[2].message,
+        "This loop runs cross-validation for each parameter value. Use GridSearchCV or RandomizedSearchCV."
+    );
     assert_eq!(fixed("manual-cv-loop", source), source);
+}
+
+#[test]
+fn manual_cv_fold_advice_distinguishes_scores_and_predictions() {
+    let source = r"from sklearn.model_selection import TimeSeriesSplit as Rolling, KFold, cross_val_predict
+for tr, te in Rolling(3).split(X):
+    model.fit(X[tr], y[tr])
+    scores.append(model.score(X[te], y[te]))
+for tr, te in KFold(3).split(X):
+    model.fit(X[tr], y[tr])
+    scores.append(model.score(X[te], y[te]))
+for tr, te in folds:
+    model.fit(X[tr], y[tr])
+    scores.append(model.score(X[te], y[te]))
+for tr, te in Rolling(3).split(X):
+    scores.append(model.score(X[te], y[te]))
+for tr, te in WalkForward(expand_train=True).split(X):
+    model.fit(X[tr], y[tr])
+for tr, te in folds:
+    model.fit(X[tr], y[tr])
+    trial.should_prune()
+for tr, te in folds:
+    model.fit(X[tr], y[tr])
+    model.partial_fit(X[tr], y[tr])
+for tr, te in folds:
+    model.fit(X[tr], y[tr])
+    model.conformalize(X[te], y[te])
+for tr, te in folds:
+    model.fit(X[tr], y[tr])
+    model.fit_conformalize(X[te], y[te])
+cross_val_predict(model, X, y)
+";
+    let rules = rule_set("manual-cv-loop");
+    let result = xpx::check_source(source, Path::new("sample.py"), &rules);
+    assert!(result.syntax_error.is_none());
+    assert_eq!(result.diagnostics.len(), 3);
+    let expected = [
+        "for tr, te in Rolling(3).split(X):",
+        "for tr, te in KFold(3).split(X):",
+        "for tr, te in folds:",
+    ];
+    for (diagnostic, header) in result.diagnostics.iter().zip(expected) {
+        let marked =
+            &source[usize::from(diagnostic.range.start())..usize::from(diagnostic.range.end())];
+        assert_eq!(
+            marked,
+            format!(
+                "{header}\n    model.fit(X[tr], y[tr])\n    scores.append(model.score(X[te], y[te]))"
+            )
+        );
+        assert_eq!(
+            diagnostic.message,
+            "Use cross_validate for fold scores. Use cross_val_predict for out-of-fold predictions only when every row is tested exactly once."
+        );
+        assert!(diagnostic.fix.is_none());
+    }
+    for unsafe_fixes in [false, true] {
+        let (output, _) = xpx::diagnostic::apply_fixes(source, &result.diagnostics, unsafe_fixes);
+        assert_eq!(output, source);
+    }
 }
 
 #[test]

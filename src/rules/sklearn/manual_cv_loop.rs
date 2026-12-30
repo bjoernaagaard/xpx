@@ -41,7 +41,7 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
     } else if !has_call(body, fits) {
         return;
     } else if for_loop.is_some_and(|f| folds(checker, f)) {
-        "Use cross_validate or cross_val_predict with these folds to clone the estimator for each fit."
+        "Use cross_validate for fold scores. Use cross_val_predict for out-of-fold predictions only when every row is tested exactly once."
     } else if has_call(body, evaluates)
         && ((!range && date_windows(body))
             || index.is_some_and(|name| cutoffs(body, name) || (range && expanding(body, name))))
