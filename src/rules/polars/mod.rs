@@ -1,6 +1,7 @@
 pub mod polars_categorical_vs_enum;
 pub mod polars_dataframe_orient;
 pub mod polars_eager_read_before_query;
+pub mod polars_list_to_struct_explicit_fields;
 pub mod polars_non_scalar_expr_argument;
 pub mod polars_row_lag_on_time_series;
 pub mod polars_search_sorted_list_target;
@@ -25,6 +26,7 @@ pub const RULES: &[&RuleMeta] = &[
     &polars_eager_read_before_query::RULE,
     &single_row_materialization::RULE,
     &polars_non_scalar_expr_argument::RULE,
+    &polars_list_to_struct_explicit_fields::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -59,6 +61,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             && checker.is_rule_enabled(&single_row_materialization::RULE)
         {
             single_row_materialization::check(checker, call, &attr.value, name);
+        }
+        if name == "to_struct"
+            && checker.is_rule_enabled(&polars_list_to_struct_explicit_fields::RULE)
+        {
+            polars_list_to_struct_explicit_fields::check(checker, attr, &call.arguments);
         }
         if name == "search_sorted"
             && checker.is_rule_enabled(&polars_search_sorted_list_target::RULE)

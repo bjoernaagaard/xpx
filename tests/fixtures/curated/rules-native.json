@@ -1,6 +1,13 @@
 {
   "rules": [
     {
+      "full_id": "polars/polars-list-to-struct-explicit-fields",
+      "id": "polars-list-to-struct-explicit-fields",
+      "pack": "polars",
+      "severity": "warning",
+      "variants": [{"fix_safety": null}]
+    },
+    {
       "full_id": "python/sqlite-connect-keyword-arguments",
       "id": "sqlite-connect-keyword-arguments",
       "pack": "python",

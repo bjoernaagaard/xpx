@@ -3,6 +3,77 @@ use std::path::Path;
 use xpx::diagnostic::apply_fixes;
 use xpx::registry::RuleSet;
 
+#[test]
+fn list_to_struct_requires_explicit_fields_on_direct_polars_receivers() {
+    let source = r"import polars as pl
+from polars import Series as S, col as column
+column('x').list.to_struct(upper_bound=3)
+pl.col('x').list.to_struct(n_field_strategy='max_width', upper_bound=3)
+S([[1]]).list.to_struct()
+S([[1]]).list.to_struct(fields=lambda i: f'f{i}')
+column('x').list.to_struct(lambda i: str(i))
+column('x').list.to_struct(lambda i: str(i), upper_bound=4)
+column('x').list.to_struct(['a'])
+S([[1]]).list.to_struct(fields=names)
+column('x').list.to_struct(**opts)
+column('x').list.to_struct(*args, upper_bound=3)
+column('x').arr.to_struct()
+pl.DataFrame(data).to_struct()
+other.list.to_struct()
+expr = column('x')
+expr.list.to_struct()
+column('x').alias('y').list.to_struct()
+def shadowed(pl, S, column):
+    pl.col('x').list.to_struct()
+    S([]).list.to_struct()
+    column('x').list.to_struct()
+";
+    let rules = polars_rules("polars/polars-list-to-struct-explicit-fields");
+    let path = Path::new("struct.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[d.range])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "upper_bound=3",
+            "n_field_strategy='max_width'",
+            "to_struct",
+            "lambda i: f'f{i}'",
+            "lambda i: str(i)",
+            "upper_bound=4"
+        ]
+    );
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none() && d.severity == xpx::registry::Severity::Warning && d.message == "Polars 2.x list.to_struct needs a sequence of field names. The number of names sets the output width."));
+    for include_unsafe in [false, true] {
+        let (output, count) = apply_fixes(source, &result.diagnostics, include_unsafe);
+        assert_eq!((output.as_str(), count), (source, 0));
+        assert!(
+            xpx::check_source(&output, path, &rules)
+                .syntax_error
+                .is_none()
+        );
+    }
+    let disabled = polars_rules("polars/polars-dataframe-orient");
+    assert!(
+        xpx::check_source(source, path, &disabled)
+            .diagnostics
+            .is_empty()
+    );
+    for source in [
+        "pl.col('x').list.to_struct()",
+        "import polars as pl\nfrom polars import Series as S\npl = other\nS = other\npl.col('x').list.to_struct()\nS([]).list.to_struct()",
+        "import polars as pl\nif condition:\n    import other as pl\npl.col('x').list.to_struct()",
+    ] {
+        let result = xpx::check_source(source, path, &rules);
+        assert!(result.syntax_error.is_none() && result.diagnostics.is_empty());
+    }
+}
+
 fn polars_rules(id: &str) -> RuleSet {
     RuleSet::from_selectors(&[id.to_string()], &[]).expect("valid polars rule selector")
 }
