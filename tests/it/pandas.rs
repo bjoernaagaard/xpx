@@ -48,6 +48,55 @@ fn assert_clean(rule: &str, line: &str) {
 }
 
 #[test]
+fn to_datetime_numeric_format() {
+    let rule = "to-datetime-numeric-format";
+    for (call, expected) in [
+        ("pd.to_datetime([20261230], format='%Y%m%d')", "[20261230]"),
+        ("parse(arg=20261230, format='%Y%m%d')", "20261230"),
+        (
+            "parse((20261230, 20261231), format='%Y%m%d')",
+            "(20261230, 20261231)",
+        ),
+    ] {
+        let source = format!("{IMPORTS}from pandas import to_datetime as parse\n{call}\n");
+        let diagnostics = check(rule, &source);
+        assert_eq!(diagnostics.len(), 1, "{call}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.rule.severity, Severity::Warning);
+        assert!(diagnostic.fix.is_none());
+        assert_eq!(
+            &source[usize::from(diagnostic.range.start())..usize::from(diagnostic.range.end())],
+            expected
+        );
+    }
+    for call in [
+        "pd.to_datetime(['20261230'], format='%Y%m%d')",
+        "pd.to_datetime(1, unit='s', format='%Y')",
+        "pd.to_datetime(1, format=None)",
+        "pd.to_datetime(1, format='ISO8601')",
+        "pd.to_datetime(1, format='mixed')",
+        "pd.to_datetime([], format='%Y')",
+        "pd.to_datetime((), format='%Y')",
+        "pd.to_datetime([1, '2'], format='%Y')",
+        "pd.to_datetime([1, True], format='%Y')",
+        "pd.to_datetime(True, format='%Y')",
+        "pd.to_datetime(-1, format='%Y')",
+        "pd.to_datetime(1.0, format='%Y')",
+        "pd.to_datetime(pd.Series([2026]), format='%Y')",
+        "pd.to_datetime(1, format=fmt)",
+        "pd.to_datetime(*[1], format='%Y')",
+        "pd.to_datetime(1, format='%Y', **kwargs)",
+        "pd.to_datetime(1, 'raise', format='%Y')",
+        "pd.to_datetime(1, arg=2, format='%Y')",
+        "other.to_datetime(1, format='%Y')",
+        "def f(pd):\n    pd.to_datetime(1, format='%Y')",
+        "from pandas import to_datetime as parse\ndef f(parse):\n    parse(1, format='%Y')",
+    ] {
+        assert_clean(rule, call);
+    }
+}
+
+#[test]
 fn eager_series_default_in_loop() {
     let rule = "eager-series-default-in-loop";
     let source = format!(

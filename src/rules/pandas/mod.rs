@@ -120,6 +120,7 @@ pub mod text_time_key;
 pub mod timedelta_per_value;
 pub mod to_csv_append_header;
 pub mod to_csv_index;
+pub mod to_datetime_numeric_format;
 pub mod to_datetime_then_localize;
 pub mod tuple_slice_on_levels;
 pub mod tz_localize_without_dst;
@@ -280,6 +281,7 @@ pub const RULES: &[&RuleMeta] = &[
     &timedelta_per_value::RULE,
     &to_csv_append_header::RULE,
     &to_csv_index::RULE,
+    &to_datetime_numeric_format::RULE,
     &to_datetime_then_localize::RULE,
     &tuple_slice_on_levels::RULE,
     &tz_localize_without_dst::RULE,
@@ -619,6 +621,7 @@ fn check_pandas_function<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     silent_dtype_coercion::check(checker, call);
     strftime_round_trip::check(checker, call);
     timedelta_per_value::check_text(checker, call);
+    to_datetime_numeric_format::check(checker, call);
 }
 
 /// Dispatch the rules that read a single callback given to `apply` or `map`.

@@ -24,6 +24,17 @@
       "severity": "info"
     },
     {
+      "full_id": "pandas/to-datetime-numeric-format",
+      "id": "to-datetime-numeric-format",
+      "pack": "pandas",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "sklearn/cross-val-predict-time-series-split",
       "id": "cross-val-predict-time-series-split",
       "pack": "sklearn",
