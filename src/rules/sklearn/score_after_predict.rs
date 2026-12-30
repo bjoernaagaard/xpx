@@ -3,7 +3,7 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 use crate::rules::{current_suite, previous_siblings};
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, Stmt, token::parenthesized_range};
+use ruff_python_ast::{Expr, ExprCall, Stmt, helpers::any_over_expr, token::parenthesized_range};
 use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -79,22 +79,27 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 fn previous_prediction<'a>(checker: &Checker<'a>, model: &Expr, rows: &Expr) -> Option<&'a str> {
     let suite = current_suite(checker)?;
     for stmt in previous_siblings(&suite).iter().rev() {
-        let Stmt::Assign(a) = stmt else { continue };
-        let ([Expr::Name(saved)], Expr::Call(call)) = (a.targets.as_slice(), &*a.value) else {
-            continue;
-        };
-        let Expr::Attribute(m) = &*call.func else {
-            continue;
-        };
-        if m.attr.as_str() != "predict" || !single_arg(call).is_some_and(|x| same(rows, x)) {
-            continue;
+        let Stmt::Assign(a) = stmt else { break };
+        if let ([Expr::Name(saved)], Expr::Call(call)) = (a.targets.as_slice(), &*a.value)
+            && let Expr::Attribute(m) = &*call.func
+            && m.attr.as_str() == "predict"
+            && single_arg(call).is_some_and(|x| same(rows, x))
+        {
+            let receiver = match &*m.value {
+                Expr::Call(fit) if method(fit) == Some("fit") => {
+                    &*fit.func.as_attribute_expr()?.value
+                }
+                value => value,
+            };
+            if same(receiver, model) {
+                return Some(checker.slice(saved));
+            }
         }
-        let receiver = match &*m.value {
-            Expr::Call(fit) if method(fit) == Some("fit") => &*fit.func.as_attribute_expr()?.value,
-            value => value,
-        };
-        if same(receiver, model) {
-            return Some(checker.slice(saved));
+        if any_over_expr(
+            &a.value,
+            |expr| matches!(expr, Expr::Call(call) if matches!(method(call), Some("fit" | "partial_fit" | "set_params"))),
+        ) {
+            break;
         }
     }
     None

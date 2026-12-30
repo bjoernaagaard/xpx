@@ -1561,6 +1561,38 @@ s2 = reg.score(other, actual)
 }
 
 #[test]
+fn score_reuse_stops_at_refits_and_other_statements() {
+    let prefix = "from sklearn.ensemble import RandomForestClassifier\nfrom sklearn.metrics import f1_score\nm = RandomForestClassifier().fit(train, labels)\np = m.predict(X)\n";
+    let rule = "score-after-predict";
+    for barrier in [
+        "m.fit(X, other_y)",
+        "alias.fit(X, other_y)",
+        "fitted = m.fit(X, other_y)",
+        "z = m.fit(X, other_y).score(X, y)",
+        "z = wrap(alias.partial_fit(X, other_y))",
+        "z = alias.set_params(n_estimators=2)",
+        "if condition:\n    m.fit(X, other_y)",
+        "print('intervening statement')",
+    ] {
+        let source =
+            format!("{prefix}{barrier}\na = m.score(X, y)\nf = f1_score(y, m.predict(X))\n");
+        assert_eq!(marked(rule, &source), [""; 0], "{barrier}");
+        assert_eq!(fixed(rule, &source), source, "{barrier}");
+        let fresh = format!(
+            "{prefix}{barrier}\np2 = m.predict(X)\na = m.score(X, y)\nf = f1_score(y, m.predict(X))\n"
+        );
+        assert_eq!(
+            marked(rule, &fresh),
+            ["m.score(X, y)", "f1_score(y, m.predict(X))"],
+            "{barrier}"
+        );
+        let out = fixed(rule, &fresh);
+        assert!(out.contains("accuracy_score(y, p2)"), "{barrier}: {out}");
+        assert!(out.contains("f1_score(y, p2)"), "{barrier}: {out}");
+    }
+}
+
+#[test]
 fn ambiguous_estimator_scores_have_no_automatic_metric() {
     let source = "
 from sklearn.svm import SVC, SVR
