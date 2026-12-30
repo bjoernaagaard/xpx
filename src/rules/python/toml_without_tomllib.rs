@@ -29,7 +29,11 @@ pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
             if inside_try_or_if(checker) {
                 return;
             }
-            let fix = (name == "tomli").then(|| {
+            let fix = (name == "tomli"
+                && import_from.names.iter().all(|alias| {
+                    matches!(alias.name.as_str(), "load" | "loads" | "TOMLDecodeError")
+                }))
+            .then(|| {
                 Fix::unsafe_edit(Edit::range_replacement(
                     "tomllib".to_owned(),
                     module.range(),

@@ -1257,8 +1257,29 @@ fn toml_without_tomllib() {
         "import tomllib as tomllib\n"
     );
 
-    // Bare `import tomli`, submodule imports, and `toml.load`/`loads` are diagnostic-only.
+    let multiline =
+        "from tomli import (\n    load,  # file\n    loads as parse,\n    TOMLDecodeError,\n)\n";
+    assert_eq!(marked(rule, multiline), [multiline.trim_end()]);
+    let result = xpx::check_source(multiline, Path::new("example.py"), &rules(rule));
+    assert!(
+        result.diagnostics[0]
+            .fix
+            .as_ref()
+            .unwrap()
+            .applicability()
+            .is_unsafe()
+    );
+    assert_eq!(
+        fixed(rule, multiline),
+        multiline.replacen("tomli", "tomllib", 1)
+    );
+
+    // Unsupported exports, bare imports, submodules, and toml calls are diagnostic-only.
     for src in [
+        "from tomli import __version__, loads\n",
+        "from tomli import __version__ as loads\n",
+        "from tomli import load as __version__, missing\n",
+        "from tomli import *\n",
         "import tomli\n",
         "from tomli._parser import load\n",
         "import toml\ntoml.load(path)\n",
@@ -1267,12 +1288,17 @@ fn toml_without_tomllib() {
         let res = xpx::check_source(src, Path::new("example.py"), &rules(rule));
         assert_eq!(res.diagnostics.len(), 1, "{src}");
         assert!(res.diagnostics[0].fix.is_none(), "{src}");
+        if src.starts_with("from tomli") {
+            assert_eq!(marked(rule, src), [src.trim_end()], "{src}");
+        }
     }
 
     // Fallback imports inside try/if and toml.dump/dumps are ignored.
     for ok in [
         "try:\n    import tomllib\nexcept ModuleNotFoundError:\n    import tomli as tomllib\n",
         "if sys.version_info < (3, 11):\n    from tomli import loads\n",
+        "try:\n    from tomli import __version__\nexcept ImportError:\n    pass\n",
+        "from .tomli import loads\n",
         "import toml\ntoml.dumps({'a': 1})\ntoml.dump({'a': 1}, f)\n",
     ] {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
