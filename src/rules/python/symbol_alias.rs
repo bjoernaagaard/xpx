@@ -1,9 +1,10 @@
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::map_subscript;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{
     Expr, Stmt, StmtAnnAssign, StmtAssign, StmtClassDef, StmtFunctionDef, StmtTypeAlias,
 };
-use ruff_python_semantic::ScopeKind;
+use ruff_python_semantic::{ScopeId, ScopeKind, SemanticModel};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
 
@@ -143,12 +144,9 @@ fn check_empty_subclass(checker: &mut Checker<'_>, stmt: &Stmt, cls: &StmtClassD
 }
 
 fn check_property_alias(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
-    if !matches!(
-        checker.semantic().current_statement_parent(),
-        Some(Stmt::ClassDef(_))
-    ) {
+    let Some(Stmt::ClassDef(owner)) = checker.semantic().current_statement_parent() else {
         return;
-    }
+    };
     let [dec] = func.decorator_list.as_slice() else {
         return;
     };
@@ -179,10 +177,73 @@ fn check_property_alias(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
     let Some(attr_name) = returned_attr else {
         return;
     };
+    if is_redefined_in_hierarchy(checker, owner, func.name.as_str()) {
+        return;
+    }
     let message = format!(
-        "This property only aliases self.{attr_name} under a second name. Read self.{attr_name} directly, and delete this property."
+        "This property only aliases self.{attr_name} under a second name. Read self.{attr_name} directly, and delete this property unless a class in another file overrides it."
     );
     checker.report(&RULE, func.range(), message);
+}
+
+/// Another class in the same inheritance chain defines `name`, so callers rely on dispatch.
+fn is_redefined_in_hierarchy(checker: &Checker<'_>, owner: &StmtClassDef, name: &str) -> bool {
+    let semantic = checker.semantic();
+    let Some(owner) = checker.scope_id_for_range(owner.range()) else {
+        return false;
+    };
+    let ancestors = class_ancestors(semantic, owner);
+    semantic.scopes.iter_enumerated().any(|(id, scope)| {
+        id != owner
+            && scope.kind.is_class()
+            && scope.has(name)
+            && (ancestors.contains(&id) || class_ancestors(semantic, id).contains(&owner))
+    })
+}
+
+/// The classes in this file that `class` inherits from. Each base resolves where it is written,
+/// unlike in `ruff_python_semantic::analyze::class`, which looks names up from the current scope.
+fn class_ancestors(semantic: &SemanticModel<'_>, class: ScopeId) -> Vec<ScopeId> {
+    let mut ancestors = Vec::new();
+    let mut unvisited = vec![class];
+    while let Some(id) = unvisited.pop() {
+        let ScopeKind::Class(class_def) = semantic.scopes[id].kind else {
+            continue;
+        };
+        for base in class_def.bases() {
+            if let Some(base) = resolve_local_class(semantic, map_subscript(base))
+                && base != class
+                && !ancestors.contains(&base)
+            {
+                ancestors.push(base);
+                unvisited.push(base);
+            }
+        }
+    }
+    ancestors
+}
+
+fn resolve_local_class(semantic: &SemanticModel<'_>, expr: &Expr) -> Option<ScopeId> {
+    match expr {
+        Expr::Name(name) => {
+            let binding = semantic.resolve_name(name)?;
+            semantic
+                .binding(binding)
+                .kind
+                .as_class_definition()
+                .copied()
+        }
+        Expr::Attribute(attr) => {
+            let parent = resolve_local_class(semantic, &attr.value)?;
+            let binding = semantic.scopes[parent].get(attr.attr.as_str())?;
+            semantic
+                .binding(binding)
+                .kind
+                .as_class_definition()
+                .copied()
+        }
+        _ => None,
+    }
 }
 
 fn is_discard_or_dunder(name: &str) -> bool {

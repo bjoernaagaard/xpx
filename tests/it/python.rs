@@ -659,6 +659,18 @@ fn hasattr_probe() {
         assert_eq!(result.diagnostics.len(), 1);
         assert!(result.diagnostics[0].fix.is_some());
     }
+    let probe = xpx::check_source(
+        "if hasattr(est, 'predict_proba'):\n    pass\n",
+        Path::new("src/model.py"),
+        &rules(rule),
+    );
+    assert_eq!(probe.diagnostics.len(), 1);
+    assert!(probe.diagnostics[0].fix.is_none());
+    let msg = &probe.diagnostics[0].message;
+    assert!(msg.contains("typing.Protocol"), "{msg}");
+    assert!(msg.contains("@runtime_checkable Protocol"), "{msg}");
+    assert!(msg.contains("Keep hasattr"), "{msg}");
+    assert!(!msg.contains("getattr("), "{msg}");
 }
 
 #[test]
@@ -697,9 +709,17 @@ fn import_alias() {
     assert_eq!(
         marked(
             rule,
-            "import pandas as pd, numpy as n\nfrom scipy import special as sc\nfrom array_api_compat import numpy as xp"
+            "import pandas as pd, numpy as n\nimport pyarrow as pa\nimport numpy.typing as npt\nfrom numpy import typing as npt\nimport altair as alt\nimport holoviews as hv\nimport panel as pn\nimport tkinter as tk\nfrom scipy import special as sc\nfrom array_api_compat import numpy as xp"
         ),
         [""; 0]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "import numpy.testing as npt\nimport pyarrow.parquet as pq\nimport pyarrow as arrow"
+        )
+        .len(),
+        3
     );
     let result = xpx::check_source(
         "from .a import B as B",
@@ -1599,7 +1619,8 @@ fn symbol_alias() {
     assert_eq!(marked(rule, extra).len(), 3);
 
     // Exemptions: uppercase constants, discard, dunder, script var from earlier non-name assign,
-    // compound type alias, exception/protocol/ABC/BaseModel/Enum subclasses, private @property.
+    // compound type alias, exception/protocol/ABC/BaseModel/Enum subclasses, private @property,
+    // and properties overridden in a same-module inheritance chain (downward or upward).
     for ok in [
         "DEFAULT_TIMEOUT = 30\nTIMEOUT = DEFAULT_TIMEOUT\n",
         "_ = OrderClient\n__all__ = ['OrderClient']\n",
@@ -1608,8 +1629,31 @@ fn symbol_alias() {
         "class MyError(Exception):\n    pass\n",
         "class MyProto(Protocol):\n    pass\n",
         "class Holder:\n    @property\n    def price(self):\n        return self._price\n",
+        "class MarketModel:\n    @property\n    def energy_network(self):\n        return self.network\n\nclass CoupledMarket(MarketModel):\n    @property\n    def energy_network(self):\n        return self.network.in_energy()\n",
+        "class MarketModel:\n    @property\n    def energy_network(self):\n        return self.network\n\nclass Market(MarketModel[ZonalNetwork]):\n    pass\n\nclass CoupledMarket(Market):\n    @property\n    def energy_network(self):\n        return self.network.in_energy()\n",
+        "class BaseUser:\n    @property\n    def display_name(self):\n        raise NotImplementedError\n\nclass SimpleUser(BaseUser):\n    @property\n    def display_name(self):\n        return self.username\n",
+        "class Outer:\n    class Base:\n        @property\n        def energy_network(self):\n            return self.network\n\nclass Sub(Outer.Base):\n    @property\n    def energy_network(self):\n        return self.network.in_energy()\n",
+        "def make():\n    class Base:\n        @property\n        def value(self):\n            return self.raw\n    class Sub(Base):\n        @property\n        def value(self):\n            return self.raw + 1\n    return Sub\n",
     ] {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
+
+    // Sibling classes, unrelated classes, shadowed nested classes, and same-class setter/deleter
+    // aliases must still be flagged.
+    for flagged in [
+        "class Base:\n    pass\n\nclass SiblingA(Base):\n    @property\n    def price(self):\n        return self.amount\n\nclass SiblingB(Base):\n    @property\n    def price(self):\n        return self.amount * 2\n",
+        "class Target:\n    @property\n    def price(self):\n        return self.amount\n\ndef f():\n    class Target:\n        pass\n    class Sub(Target):\n        @property\n        def price(self):\n            return 1\n    return Sub\n",
+        "class Holder:\n    @property\n    def price(self):\n        return self.amount\n\n    @price.setter\n    def price(self, value):\n        self.amount = value\n",
+    ] {
+        let res = xpx::check_source(flagged, Path::new("example.py"), &rules(rule));
+        assert_eq!(res.diagnostics.len(), 1, "{flagged}");
+        assert!(
+            res.diagnostics[0]
+                .message
+                .contains("unless a class in another file overrides it."),
+            "{}",
+            res.diagnostics[0].message
+        );
     }
 }
 

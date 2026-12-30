@@ -1,6 +1,7 @@
 use super::numpy_attr;
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::is_set;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall};
 use ruff_text_size::Ranged;
@@ -76,7 +77,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         Expr::Generator(g) if !g.parenthesized => ("", "generator"),
         Expr::Generator(_) => ("list", "generator"),
         Expr::Call(c) if iterator(checker, c) => ("list", "iterator"),
-        _ if constructor(name) && set(checker, first) => ("sorted", "set"),
+        _ if constructor(name) && is_set(checker, first) => ("sorted", "set"),
         _ => return,
     };
     let fix = if wrapper.is_empty() || checker.semantic().has_builtin_binding(wrapper) {
@@ -126,12 +127,12 @@ pub(super) fn check_isin(checker: &mut Checker<'_>, call: &ExprCall) {
     let unambiguous_set =
         match value {
             Expr::Call(factory) => {
-                set(checker, value)
+                is_set(checker, value)
                     && (factory.func.as_name_expr().is_some_and(|name| {
                         checker.semantic().has_builtin_binding(name.id.as_str())
                     }) || checker.resolves_unambiguously_to_module(&factory.func, "builtins"))
             }
-            _ => set(checker, value),
+            _ => is_set(checker, value),
         };
     if unambiguous_set
         && checker.resolves_unambiguously_to_module(&call.func, "numpy")
@@ -149,9 +150,4 @@ fn iterator(checker: &Checker<'_>, call: &ExprCall) -> bool {
         Some("map" | "zip" | "filter" | "reversed" | "enumerate" | "iter")
     ) || call.arguments.is_empty()
         && matches!(&*call.func, Expr::Attribute(a) if matches!(a.attr.as_str(), "values" | "items"))
-}
-
-fn set(checker: &Checker<'_>, expr: &Expr) -> bool {
-    matches!(expr, Expr::Set(_) | Expr::SetComp(_))
-        || matches!(expr, Expr::Call(c) if matches!(checker.semantic().resolve_builtin_symbol(&c.func), Some("set" | "frozenset")))
 }

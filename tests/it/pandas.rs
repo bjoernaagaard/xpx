@@ -4175,15 +4175,60 @@ fn mask_precedence() {
             "x = df[\n    a > 1\n    & b < 3\n]",
             "x = df[\n    (a > 1) & (b < 3)\n]",
         ),
+        (
+            r#"x = df["a"] > 1 & (df["b"] < 3)"#,
+            r#"x = (df["a"] > 1) & (df["b"] < 3)"#,
+        ),
+        (
+            r#"x = (df["a"] > 1) & df["b"] < 3"#,
+            r#"x = (df["a"] > 1) & (df["b"] < 3)"#,
+        ),
+        (
+            r#"x = df["a"] > 1 & df["b"].isna()"#,
+            r#"x = (df["a"] > 1) & (df["b"].isna())"#,
+        ),
+        (
+            r#"x = df["a"] > 1 & ~df["b"].isna()"#,
+            r#"x = (df["a"] > 1) & (~df["b"].isna())"#,
+        ),
+        (
+            r#"x = df["a"] > 1 & df["b"].isin({1, 2})"#,
+            r#"x = (df["a"] > 1) & (df["b"].isin({1, 2}))"#,
+        ),
+        (
+            r#"x = df["a"].notna() & df["b"] < 3"#,
+            r#"x = (df["a"].notna()) & (df["b"] < 3)"#,
+        ),
+        (
+            r#"x = df["a"] > 1 & ((df["b"] < 3) | (df["c"] > 2))"#,
+            r#"x = (df["a"] > 1) & ((df["b"] < 3) | (df["c"] > 2))"#,
+        ),
     ] {
         assert_fix(rule, before, after, "bind tighter than comparisons");
         assert_clean(rule, after);
     }
-    assert_manual(rule, "x = df[\n    a > 1  # open\n    & b < 3\n]");
+    for manual in [
+        "x = df[\n    a > 1  # open\n    & b < 3\n]",
+        r#"x = flags & 4 == 0 & df["b"] < 3"#,
+        r#"x = flags & 4 == 0 & (df["b"] < 3)"#,
+    ] {
+        assert_manual(rule, manual);
+    }
     for line in [
         "(a > 1) & (b < 3)",
         "flags & 4 == 0",
         "flags == (wanted & 4)",
+        "flags == READ | WRITE",
+        "mode & 0o777 == 0o666 & ~umask",
+        "kinds <= REAL_KINDS | {MISSING}",
+        r#"kinds <= REAL_KINDS | {"O"}"#,
+        "kinds <= REAL_KINDS | other_kinds",
+        r#"need <= have | {"x"} <= allowed"#,
+        "set(a) == set(b) | set(c)",
+        "frozenset(a) <= frozenset(b) | {x}",
+        "kinds <= {k for k in items} | extra",
+        "expected == (a > 1) & (b < 3)",
+        "(a > 1) & (b < 3) == expected",
         "a > 1 ^ b",
         "a in b & c",
         "a not in b | c",
