@@ -4,6 +4,32 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- 16 new rules across `polars`, `python`, `sklearn`, `numpy`, and `pandas`, bringing the catalog to **623 domain rules across 42 active packs** plus 2 inline suppression checks (625 total):
+  - `polars`: `polars/polars-eager-read-before-query`, `polars/single-row-materialization`, `polars/polars-search-sorted-list-target`, `polars/polars-non-scalar-expr-argument`, `polars/polars-list-to-struct-explicit-fields`.
+  - `python`: `python/front-pop-in-loop`, `python/tuple-concat-in-loop`, `python/sqlite-connect-keyword-arguments`, `python/temporary-directory-discarded-owner`.
+  - `sklearn`: `sklearn/cross-val-predict-time-series-split`, `sklearn/target-encoder-fit-then-transform`, `sklearn/pairwise-distance-reduction`.
+  - `numpy`: `numpy/dense-identity-row`, `numpy/ufunc-where-without-out`.
+  - `pandas`: `pandas/eager-series-default-in-loop`, `pandas/to-datetime-numeric-format`.
+- Support for first-party native rules in `tests/fixtures/curated/rules-native.json` under the existing golden test contract.
+
+### Changed
+
+- Unified pack registration and hook dispatch via `define_packs!`, shared common keyword/identifier edit guards across packs, removed unused Python version configuration and v0.4.0 leftovers, and covered macro-declared pack modules in formatting checks.
+
+### Fixed
+
+- Tightened 17 existing rules and autofixes across `pandas`, `sklearn`, `scipy`, `polars`, `numpy`, and `python`:
+  - `pandas`: skip `pandas/object-dtype-check` on proven `pd.Index` control-flow guards, skip `pandas/filter-items` rewrites on boolean label lists, and flag ineffective chained-assignment options in `pandas/deprecated-in-pandas-3`.
+  - `sklearn`: stop `sklearn/score-after-predict` from reusing predictions across refits, drop `use_legacy_attributes=True` from `sklearn/deprecated-in-sklearn` `LogisticRegressionCV` edits, and clarify fold scores vs out-of-fold predictions in `sklearn/manual-cv-loop`.
+  - `scipy`: skip starred `zoom` calls and fix `anderson`/`gmres` handling in `scipy/default-that-warns`, stop recommending unsupported `atol` for MINRES in `scipy/removed-keyword`, qualify `scipy/rng-keyword` stream warnings, and point `scipy/legacy-signal` COLA advice to the dual-window test.
+  - `polars`: restrict `polars/polars-silent-dtype-coercion` to proven Polars receivers and clarify local scope lookup in `polars/polars-sql-frame-globals`.
+  - `numpy`: preserve supported `MaskedArray.ptp` calls in `numpy/removed-in-numpy-2` and flag direct sets passed to `np.isin` in `numpy/iterator-to-array`.
+  - `python`: guard `python/toml-without-tomllib` rewrites to `tomllib`-supported names, preserve comments in `python/strptime-without-fromisoformat` edits, and clarify `python/monotone-product-filter` combination advice.
+
 ## [0.4.0] - 2026-12-30
 
 ### Changed
@@ -106,7 +132,9 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 - `feature-engineering` (3 rules) and `time-series` (5 rules) workflow packs remain empty stubs pending a decision on import gating.
 - `python/source-derived-name` requires project-level `[tool.xpd.references]` configuration and remains unregistered in `0.1.0`.
 
-[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/bjoernaagaard/xpx/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/bjoernaagaard/xpx/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/bjoernaagaard/xpx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/bjoernaagaard/xpx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/bjoernaagaard/xpx/compare/v0.1.1...v0.2.0

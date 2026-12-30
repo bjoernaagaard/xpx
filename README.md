@@ -1,6 +1,6 @@
 # xpx
 
-`xpx` analyzes Python files with **607 domain rules across 42 active packs**, plus `xpx/invalid-suppression` and `xpx/unused-suppression` for inline ignores. `xpx` ships as a standalone Rust binary built directly on Astral's Python parser and semantic model. Library packs activate only when a file imports a matching module, so unrelated packs skip the file.
+`xpx` analyzes Python files with **623 domain rules across 42 active packs**, plus `xpx/invalid-suppression` and `xpx/unused-suppression` for inline ignores. `xpx` ships as a standalone Rust binary built directly on Astral's Python parser and semantic model. Library packs activate only when a file imports a matching module, so unrelated packs skip the file.
 
 ## Installation
 
@@ -136,23 +136,23 @@ import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 
 ## Rule packs
 
-`xpx rules --format json` lists 609 entries: 607 domain rules across 42 active packs plus 2 inline suppression checks (`xpx`). The `optimize`, `python`, and `xpx` packs run without imports.
+`xpx rules --format json` lists 625 entries: 623 domain rules across 42 active packs plus 2 inline suppression checks (`xpx`). The `optimize`, `python`, and `xpx` packs run without imports.
 
 | Pack | Rules | Pack | Rules | Pack | Rules |
 |---|---:|---|---:|---|---:|
 | `arch` | 13 | `mlforecast` | 4 | `skfolio` | 7 |
-| `category_encoders` | 16 | `model_diagnostics` | 5 | `sklearn` | 46 |
-| `coreforecast` | 3 | `numpy` | 63 | `sklego` | 24 |
+| `category_encoders` | 16 | `model_diagnostics` | 5 | `sklearn` | 49 |
+| `coreforecast` | 3 | `numpy` | 65 | `sklego` | 24 |
 | `cvxpy` | 8 | `optbinning` | 6 | `skore` | 5 |
 | `dspy` | 11 | `optimize` | 1 | `skrub` | 6 |
 | `effector` | 8 | `optuna` | 5 | `statsforecast` | 1 |
 | `feature_engine` | 6 | `optuna_integration` | 7 | `statsmodels` | 6 |
-| `fippy` | 7 | `pandas` | 127 | `tslearn` | 8 |
+| `fippy` | 7 | `pandas` | 129 | `tslearn` | 8 |
 | `glum` | 6 | `plotly` | 11 | `utilsforecast` | 2 |
-| `hamilton` | 1 | `polars` | 6 | `venn_abers` | 5 |
+| `hamilton` | 1 | `polars` | 11 | `venn_abers` | 5 |
 | `hierarchicalforecast` | 1 | `pymc` | 7 | `xgboost` | 6 |
 | `interpret` | 5 | `pymoo` | 23 | `xpx` | 2 |
-| `lightgbm` | 5 | `python` | 43 |  |  |
+| `lightgbm` | 5 | `python` | 47 |  |  |
 | `linearmodels` | 24 | `quantile_forest` | 4 |  |  |
 | `mapie` | 14 | `scipy` | 41 |  |  |
 | `shap` | 10 |  |  |  |  |
