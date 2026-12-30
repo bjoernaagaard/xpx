@@ -20,6 +20,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
     match path {
         ["sparse", "linalg", "gmres"] => {
             if let Some(callback) = args.find_keyword("callback")
+                && !matches!(callback.value, Expr::NoneLiteral(_))
                 && args.find_keyword("callback_type").is_none()
                 && !has_keyword_unpacking(args)
             {
@@ -39,18 +40,21 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
                 );
             }
         }
-        ["stats", "anderson"] if args.find_keyword("method").is_none() => {
+        ["stats", "anderson"]
+            if args.find_keyword("method").is_none() && !has_keyword_unpacking(args) =>
+        {
             checker.report(
                 &RULE,
                 call.range(),
-                "stats.anderson without method= warns FutureWarning. Pass \
-                method='interpolate' or method='monte_carlo', and read the p-value from the \
-                result instead of comparing with critical_values.",
+                "stats.anderson without method= emits FutureWarning. Pass method='interpolate' \
+                or a scipy.stats.MonteCarloMethod instance and read result.pvalue instead of \
+                critical_values.",
             );
         }
         ["stats", "anderson_ksamp"]
             if args.find_keyword("variant").is_none()
                 && args.find_keyword("midrank").is_none()
+                && !has_keyword_unpacking(args)
                 && !has_positional(args, 2) =>
         {
             checker.report(
@@ -105,6 +109,8 @@ fn check_zoom(checker: &mut Checker<'_>, args: &Arguments) {
         {
             return;
         }
+    } else if args.args.iter().any(Expr::is_starred_expr) {
+        return;
     } else if !has_keyword_unpacking(args) {
         checker.report_with_fix(
             &RULE,

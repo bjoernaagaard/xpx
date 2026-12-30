@@ -1987,6 +1987,10 @@ ndimage.zoom(image, 2, mode='wrap', grid_mode=True)
             ("grid_mode=True", None),
         ]
     );
+    assert_eq!(
+        diagnostics[2].message,
+        "stats.anderson without method= emits FutureWarning. Pass method='interpolate' or a scipy.stats.MonteCarloMethod instance and read result.pvalue instead of critical_values."
+    );
     let (fixed, count) = apply_fixes(source, &diagnostics, false);
     assert_eq!(count, 1);
     assert_eq!(
@@ -2059,6 +2063,63 @@ def shadow(resize, read, solve):
         "solve(A, b, callback=(log), atol=tol)",
         "solve(A, b, callback=(log), callback_type='legacy', atol=tol)",
     );
+}
+
+#[test]
+fn default_that_warns_unpacking_and_none_callback() {
+    let source = r"from scipy import stats as st, ndimage as ndi
+from scipy.sparse.linalg import gmres as solve
+ndi.zoom(*(img, 2, None, 3, 'grid-constant'), grid_mode=True)
+ndi.zoom(*args, grid_mode=True)
+ndi.zoom(*args, grid_mode=True, **opts)
+ndi.zoom(img, 2, None, 3, 'wrap', grid_mode=True)
+ndi.zoom(*(img, 2), mode='wrap', grid_mode=True)
+ndi.zoom(*(img, 2), mode='constant', grid_mode=True)
+ndi.zoom(img, 2, grid_mode=True)
+st.anderson(x, **{'method': 'interpolate'})
+st.anderson_ksamp([x, y], **opts)
+st.anderson(x)
+st.anderson_ksamp([x, y])
+solve(A, b, callback=None)
+solve(A, b, callback=log, **opts)
+solve(A, b, callback=log)
+def shadow(st, ndi, solve):
+    st.anderson(x)
+    ndi.zoom(img, 2, grid_mode=True)
+    solve(A, b, callback=log)
+";
+    let diagnostics = scipy_rule("default-that-warns", source);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|d| (
+                &source[d.range],
+                d.fix.as_ref().map(ruff_diagnostics::Fix::applicability)
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("grid_mode=True", None),
+            ("grid_mode=True", None),
+            ("grid_mode=True", Some(Unsafe)),
+            ("st.anderson(x)", None),
+            ("st.anderson_ksamp([x, y])", None),
+            ("callback=log", Some(Safe))
+        ]
+    );
+    let (safe, count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(count, 1);
+    assert_eq!(
+        safe,
+        source.replacen(
+            "callback=log)\n",
+            "callback=log, callback_type='legacy')\n",
+            1
+        )
+    );
+    let (all, count) = apply_fixes(source, &diagnostics, true);
+    assert_eq!(count, 2);
+    assert!(all.contains("ndi.zoom(img, 2, grid_mode=True, mode='grid-constant')"));
+    assert!(all.contains("ndi.zoom(*args, grid_mode=True)"));
 }
 
 #[test]
