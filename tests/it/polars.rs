@@ -251,3 +251,177 @@ other.when(p).then(x)
     let after = xpx::check_source(&fixed, path, &rules);
     assert!(after.syntax_error.is_none() && after.diagnostics.is_empty());
 }
+
+const EAGER_READ_BEFORE_QUERY: &str = "polars/polars-eager-read-before-query";
+
+#[test]
+fn eager_read_before_query_fixes_only_the_read_and_lazy_prefix() {
+    let source = r#"import polars as pl
+from polars import col as column
+
+expr = pl.col("x")
+pl.read_parquet("data.parquet").lazy().filter(expr > 1).select("x")
+pl.read_csv('data.csv').lazy().filter(column('active') == True)
+(
+    pl.read_ipc(
+        'events' ".arrow",
+    ).lazy()
+    .select('id', 'value')
+)
+pl.read_ndjson('events.ndjson').lazy().filter(pl.col('status') != 'closed')
+"#;
+    let cases = [
+        (
+            r#"pl.read_parquet("data.parquet").lazy()"#,
+            "pl.read_parquet",
+            "scan_parquet",
+            r#"pl.scan_parquet("data.parquet")"#,
+        ),
+        (
+            "pl.read_csv('data.csv').lazy()",
+            "pl.read_csv",
+            "scan_csv",
+            "pl.scan_csv('data.csv')",
+        ),
+        (
+            "pl.read_ipc(\n        'events' \".arrow\",\n    ).lazy()",
+            "pl.read_ipc",
+            "scan_ipc",
+            "pl.scan_ipc(\n        'events' \".arrow\",\n    )",
+        ),
+        (
+            "pl.read_ndjson('events.ndjson').lazy()",
+            "pl.read_ndjson",
+            "scan_ndjson",
+            "pl.scan_ndjson('events.ndjson')",
+        ),
+    ];
+    let rules = polars_rules(EAGER_READ_BEFORE_QUERY);
+    let path = Path::new("queries.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    assert_eq!(result.diagnostics.len(), cases.len());
+    let mut expected = source.to_string();
+    for (diagnostic, (highlight, reader, scanner, replacement)) in
+        result.diagnostics.iter().zip(cases)
+    {
+        assert_eq!(&source[diagnostic.range], highlight);
+        assert_eq!(diagnostic.evidence.len(), 1);
+        assert_eq!(&source[diagnostic.evidence[0].range], reader);
+        assert!(diagnostic.message.contains(scanner));
+        assert_eq!(
+            diagnostic.fix.as_ref().unwrap().applicability(),
+            ruff_diagnostics::Applicability::Unsafe
+        );
+        expected = expected.replace(highlight, replacement);
+    }
+
+    let (unchanged, safe_count) = apply_fixes(source, &result.diagnostics, false);
+    assert_eq!(safe_count, 0);
+    assert_eq!(unchanged, source);
+    let (fixed, unsafe_count) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(unsafe_count, cases.len());
+    assert_eq!(fixed, expected);
+    let after = xpx::check_source(&fixed, path, &rules);
+    assert!(after.syntax_error.is_none() && after.diagnostics.is_empty());
+}
+
+#[test]
+fn eager_read_before_query_warns_without_rewriting_aliases_or_trivia() {
+    let source = r"import polars as pl
+from polars import read_csv as load
+from polars import read_ipc
+load(source=path).lazy().select('id')
+read_ipc('events.arrow').lazy().select('id')
+pl.read_ndjson(path).lazy().filter(pl.col('id') > 10)
+pl.read_parquet(source='data.parquet').lazy().select('id')
+pl.read_ipc('').lazy().select('id')
+pl.read_csv(
+    'data.csv',  # explain the path
+).lazy().select('id')
+pl.read_csv('data.csv') \
+    .lazy().select('id')
+(pl.read_csv('data.csv')).lazy().select('id')
+(pl).read_csv('data.csv').lazy().select('id')
+";
+    let rules = polars_rules(EAGER_READ_BEFORE_QUERY);
+    let result = xpx::check_source(source, Path::new("queries.py"), &rules);
+    assert!(result.syntax_error.is_none());
+    let lines: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert!(diagnostic.fix.is_none(), "{diagnostic:?}");
+            diagnostic.location.line.get()
+        })
+        .collect();
+    assert_eq!(lines, [4, 5, 6, 7, 8, 9, 12, 14, 15]);
+}
+
+#[test]
+fn eager_read_before_query_rejects_dynamic_queries_and_unproven_origins() {
+    let source = r"import polars as pl
+from polars import read_csv as load
+import other
+
+pl.scan_parquet(path).select('x')
+pl.read_csv(path, use_pyarrow=True).lazy().select('x')
+pl.read_csv(*paths).lazy().select('x')
+pl.read_csv(**options).lazy().select('x')
+pl.read_csv(path=None).lazy().select('x')
+pl.read_csv(get_path()).lazy().select('x')
+pl.read_csv(path).lazy(**options).select('x')
+pl.read_csv(path).lazy().collect()
+frame = pl.read_csv(path)
+frame.lazy().select('x')
+pl.read_csv(path).lazy().select()
+pl.read_csv(path).lazy().select('')
+pl.read_csv(path).lazy().select('x', '\x2a')
+pl.read_csv(path).lazy().select('^x' '.*$')
+pl.read_csv(path).lazy().select(x='x')
+pl.read_csv(path).lazy().select(*columns)
+pl.read_csv(path).lazy().filter(mask)
+pl.read_csv(path).lazy().filter(*(pl.col('x') > 1,))
+pl.read_csv(path).lazy().filter(pl.col('x') > 1, x=2)
+pl.read_csv(path).lazy().filter(pl.col('x') > threshold)
+pl.read_csv(path).lazy().filter(pl.col('x') < 1 < 2)
+pl.read_csv(path).lazy().filter(pl.col('x') is True)
+pl.read_csv(path).lazy().filter(pl.col('x') == None)
+pl.read_csv(path).lazy().filter(pl.col('^x$') > 0)
+pl.read_csv(path).lazy().filter(other.col('x') > 0)
+pl.read_csv(path).lazy().filter(pl.col('x', 'y') > 0)
+expr = pl.col('x')
+if condition:
+    expr = other.col('x')
+pl.read_csv(path).lazy().filter(expr > 1)
+
+other.read_csv(path).lazy().select('x')
+
+def shadowed_module(pl):
+    return pl.read_csv(path).lazy().select('x')
+
+def shadowed_import(load):
+    return load(path).lazy().select('x')
+
+from polars import read_ipc as open_file
+if condition:
+    from other import read_ipc as open_file
+open_file(path).lazy().select('x')
+";
+    let rules = polars_rules(EAGER_READ_BEFORE_QUERY);
+    let path = Path::new("queries.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+    let eager_query = "pl.read_csv(path).lazy().select('x')";
+    let without_import = xpx::check_source(eager_query, path, &rules);
+    assert!(without_import.diagnostics.is_empty());
+    let disabled = polars_rules("polars/polars-dataframe-orient");
+    let with_import = format!("import polars as pl\n{eager_query}");
+    assert!(
+        xpx::check_source(&with_import, path, &disabled)
+            .diagnostics
+            .is_empty()
+    );
+}

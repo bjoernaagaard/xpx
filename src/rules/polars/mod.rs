@@ -1,5 +1,6 @@
 pub mod polars_categorical_vs_enum;
 pub mod polars_dataframe_orient;
+pub mod polars_eager_read_before_query;
 pub mod polars_row_lag_on_time_series;
 pub mod polars_silent_dtype_coercion;
 pub mod polars_sql_frame_globals;
@@ -17,6 +18,7 @@ pub const RULES: &[&RuleMeta] = &[
     &polars_categorical_vs_enum::RULE,
     &polars_row_lag_on_time_series::RULE,
     &polars_silent_dtype_coercion::RULE,
+    &polars_eager_read_before_query::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -41,6 +43,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         let name = attr.attr.as_str();
         if name == "then" && checker.is_rule_enabled(&polars_when_without_otherwise::RULE) {
             polars_when_without_otherwise::check(checker, call, &attr.value);
+        }
+        if matches!(name, "select" | "filter")
+            && checker.is_rule_enabled(&polars_eager_read_before_query::RULE)
+        {
+            polars_eager_read_before_query::check(checker, attr, &call.arguments);
         }
         if name == "cast" {
             polars_silent_dtype_coercion::check(checker, call);
