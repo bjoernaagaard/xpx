@@ -79,6 +79,13 @@
       ]
     },
     {
+      "full_id": "sklearn/pairwise-distance-reduction",
+      "id": "pairwise-distance-reduction",
+      "pack": "sklearn",
+      "severity": "info",
+      "variants": [{"fix_safety": null}]
+    },
+    {
       "full_id": "sklearn/target-encoder-fit-then-transform",
       "id": "target-encoder-fit-then-transform",
       "pack": "sklearn",

@@ -19,6 +19,61 @@ fn marked<'s>(rule: &str, source: &'s str) -> Vec<&'s str> {
         .collect()
 }
 #[test]
+fn pairwise_distance_reduction_is_narrow_and_never_fixes() {
+    let source = r#"from sklearn.metrics import pairwise_distances as dist
+from sklearn.metrics.pairwise import euclidean_distances as euclid
+import sklearn.metrics.pairwise as pair
+import numpy as np
+a = dist(X, Y).argmin(axis=1)
+b = dist(X, Y, metric="euclidean").argmin(0)
+c = euclid(X, Y).min(axis=0)
+d = pair.euclidean_distances(X, Y).min(1)
+dist(X).min(1)
+dist(X, None).min(1)
+dist(*args).min(1)
+dist(X, Y, **kw).min(1)
+dist(X, Y, metric=metric).min(1)
+dist(X, Y, metric="euclidean", **kw).min(1)
+dist(X, Y, metric="euclidean", n_jobs=1).min(1)
+dist(X, Y, metric="cosine").min(1)
+dist(X, Y, n_jobs=1).min(1)
+euclid(X, Y, metric="euclidean").min(1)
+euclid(X, Y, squared=True).min(1)
+dist(X, Y).min()
+dist(X, Y).min(-1)
+dist(X, Y).min(True)
+dist(X, Y).min(axis=axis)
+dist(X, Y).min(axis=1, keepdims=True)
+dist(X, Y).min(*args)
+dist(X, Y).min(**kw)
+dist(X, Y).max(1)
+np.min(dist(X, Y), axis=1)
+abs(dist(X, Y)).min(1)
+"#;
+    let rule = "pairwise-distance-reduction";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "dist(X, Y).argmin(axis=1)",
+            "dist(X, Y, metric=\"euclidean\").argmin(0)",
+            "euclid(X, Y).min(axis=0)",
+            "pair.euclidean_distances(X, Y).min(1)",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    for diagnostic in &result.diagnostics[2..] {
+        assert!(diagnostic.message.contains("Minimum values can differ"));
+        assert!(diagnostic.message.contains("exact zeros"));
+        assert!(diagnostic.message.contains("dtype"));
+    }
+    assert_eq!(fixed(rule, source), source);
+    let shadowed =
+        "from sklearn.metrics import pairwise_distances as dist\ndist = other\ndist(X, Y).min(1)\n";
+    assert_eq!(marked(rule, shadowed), [] as [&str; 0]);
+}
+
+#[test]
 fn cross_val_predict_rejects_direct_rolling_splits() {
     let source = r"from sklearn.model_selection import TimeSeriesSplit as Rolling, cross_val_predict as oof, KFold, cross_validate
 import sklearn.model_selection as ms

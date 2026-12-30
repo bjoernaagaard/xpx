@@ -23,6 +23,7 @@ mod metadata_routing;
 mod metric_arguments_swapped;
 mod missing_groups;
 mod missing_random_state;
+mod pairwise_distance_reduction;
 mod pandas_output_sparse;
 mod pinball_linprog;
 mod pipeline_fit_params;
@@ -89,6 +90,7 @@ pub const RULES: &[&RuleMeta] = &[
     &metric_arguments_swapped::RULE,
     &missing_groups::RULE,
     &missing_random_state::RULE,
+    &pairwise_distance_reduction::RULE,
     &pandas_output_sparse::RULE,
     &pinball_linprog::RULE,
     &pipeline_fit_params::RULE,
@@ -387,6 +389,12 @@ fn check_estimator_method<'a>(
     call: &'a ExprCall,
     method: &'a ExprAttribute,
 ) {
+    if matches!(method.attr.as_str(), "min" | "argmin")
+        && checker.is_rule_enabled(&pairwise_distance_reduction::RULE)
+    {
+        pairwise_distance_reduction::check(checker, call, method);
+    }
+
     if checker.is_rule_enabled(&scaler_fit_before_split::RULE)
         && matches!(method.attr.as_str(), "fit" | "fit_transform")
     {
