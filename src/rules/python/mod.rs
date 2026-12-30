@@ -12,6 +12,7 @@ pub mod error_message_prefix;
 pub mod fallback_on_exception;
 pub mod fraction_to_float;
 pub mod front_insert_in_loop;
+pub mod front_pop_in_loop;
 pub mod generic_verb_name;
 pub mod hasattr_probe;
 pub mod id_without_newtype;
@@ -68,6 +69,7 @@ pub const RULES: &[&RuleMeta] = &[
     &fallback_on_exception::RULE,
     &fraction_to_float::RULE,
     &front_insert_in_loop::RULE,
+    &front_pop_in_loop::RULE,
     &generic_verb_name::RULE,
     &hasattr_probe::RULE,
     &id_without_newtype::RULE,
@@ -240,6 +242,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             if checker.is_rule_enabled(&monotone_product_filter::RULE) {
                 monotone_product_filter::check(checker, loop_stmt);
             }
+        }
+        Stmt::While(loop_stmt) if checker.is_rule_enabled(&front_pop_in_loop::RULE) => {
+            front_pop_in_loop::check(checker, loop_stmt);
         }
         Stmt::Raise(raise) if checker.is_rule_enabled(&error_message_prefix::RULE) => {
             error_message_prefix::check(checker, raise);

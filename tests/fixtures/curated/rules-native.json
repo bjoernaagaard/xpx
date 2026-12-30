@@ -1,6 +1,17 @@
 {
   "rules": [
     {
+      "full_id": "python/front-pop-in-loop",
+      "id": "front-pop-in-loop",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "numpy/dense-identity-row",
       "id": "dense-identity-row",
       "pack": "numpy",

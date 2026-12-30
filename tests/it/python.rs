@@ -2010,3 +2010,40 @@ def helper() -> None:
         );
     }
 }
+
+#[test]
+fn front_pop_in_loop() {
+    let rule = "front-pop-in-loop";
+    for source in [
+        "def f():\n    q = [1, 2]\n    while q:\n        q.pop(0)\n",
+        "def f(items):\n    q = list(items)\n    while q:\n        item = q.pop(0)\n",
+        "def f():\n    q: list = [(1, 2)]\n    while q:\n        a, b = q.pop(0)\n",
+        "def f():\n    q = []\n    while q:\n        x: int = q.pop(0)\n",
+    ] {
+        assert_eq!(marked(rule, source), ["q.pop(0)"], "{source}");
+        let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+        assert!(result.diagnostics[0].fix.is_none());
+    }
+    for source in [
+        "q = [1]\nwhile q:\n    q.pop(0)\n",
+        "def f(q):\n    while q:\n        q.pop(0)\n",
+        "def f():\n    q = {}\n    while q:\n        q.pop(0)\n",
+        "from collections import deque\ndef f():\n    q = deque()\n    while q:\n        q.pop(0)\n",
+        "def f(list):\n    q = list()\n    while q:\n        q.pop(0)\n",
+        "def f():\n    q = []\n    q = {}\n    while q:\n        q.pop(0)\n",
+        "def f():\n    q = []\n    while ready:\n        q.pop(0)\n",
+        "def f():\n    q = []\n    while q:\n        work()\n        q.pop(0)\n",
+        "def f():\n    q = []\n    while q:\n        if ready: q.pop(0)\n",
+        "def f():\n    q = []\n    while q:\n        consume(q.pop(0))\n",
+        "def f():\n    q = []\n    while q:\n        a = b = q.pop(0)\n",
+        "def f():\n    q = []\n    while q:\n        q.pop()\n",
+        "def f():\n    q = []\n    while q:\n        q.pop(-1)\n",
+        "def f():\n    q = []\n    while q:\n        q.pop(False)\n",
+        "def f():\n    q = []\n    while q:\n        q.pop(0, extra=1)\n",
+        "def f():\n    q = []\n    q.pop(0)\n",
+        "def f():\n    q = []\n    def inner():\n        while q:\n            q.pop(0)\n",
+        "def f():\n    global q\n    q = []\n    while q:\n        q.pop(0)\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}
