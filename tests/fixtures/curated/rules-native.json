@@ -15,6 +15,17 @@
       "id": "eager-series-default-in-loop",
       "full_id": "pandas/eager-series-default-in-loop",
       "severity": "info"
+    },
+    {
+      "full_id": "sklearn/cross-val-predict-time-series-split",
+      "id": "cross-val-predict-time-series-split",
+      "pack": "sklearn",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }

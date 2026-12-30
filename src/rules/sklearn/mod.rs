@@ -2,6 +2,7 @@ mod array_split_rolling_origin;
 mod auc_from_labels;
 mod column_transformer_removed;
 mod cross_val_on_fitted_data;
+mod cross_val_predict_time_series_split;
 mod cross_val_score_per_metric;
 mod deprecated_in_sklearn;
 mod deprecated_metric_api;
@@ -66,6 +67,7 @@ pub const RULES: &[&RuleMeta] = &[
     &auc_from_labels::RULE,
     &column_transformer_removed::RULE,
     &cross_val_on_fitted_data::RULE,
+    &cross_val_predict_time_series_split::RULE,
     &cross_val_score_per_metric::RULE,
     &deprecated_in_sklearn::RULE,
     &deprecated_metric_api::RULE,
@@ -309,6 +311,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
     if checker.is_rule_enabled(&fit_before_split::RULE) {
         fit_before_split::check(checker, call);
+    }
+
+    if checker.is_rule_enabled(&cross_val_predict_time_series_split::RULE)
+        && call.arguments.find_keyword("cv").is_some()
+    {
+        cross_val_predict_time_series_split::check(checker, call);
     }
 
     if checker.is_rule_enabled(&cross_val_score_per_metric::RULE)

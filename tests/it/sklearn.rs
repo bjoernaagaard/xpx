@@ -19,6 +19,84 @@ fn marked<'s>(rule: &str, source: &'s str) -> Vec<&'s str> {
         .collect()
 }
 #[test]
+fn cross_val_predict_rejects_direct_rolling_splits() {
+    let source = r"from sklearn.model_selection import TimeSeriesSplit as Rolling, cross_val_predict as oof, KFold, cross_validate
+import sklearn.model_selection as ms
+oof(m, X, y, cv=Rolling(n_splits=3, gap=1))
+oof(m, X, y, cv=Rolling(3).split(X))
+ms.cross_val_predict(m, X, cv=ms.TimeSeriesSplit())
+ms.cross_val_predict(m, X, cv=ms.TimeSeriesSplit().split(X, y))
+cross_validate(m, X, y, cv=Rolling(3))
+oof(m, X, cv=KFold(3))
+oof(m, X, cv=folds)
+oof(m, X, cv=splitter.split(X))
+oof(m, X, cv=list(Rolling().split(X)))
+oof(m, X, cv=Rolling)
+oof(m, X, **opts)
+oof(*args, cv=Rolling())
+oof(m, X, cv=Rolling(), **opts)
+oof(m, X, cv=Rolling(*args))
+oof(m, X, cv=Rolling(**opts))
+oof(m, X, cv=Rolling().split(*args))
+oof(m, X, cv=Rolling().split(X, **opts))
+def shadow_predict(oof):
+    oof(m, X, cv=Rolling())
+def shadow_split(Rolling):
+    oof(m, X, cv=Rolling())
+def shadow_module(ms):
+    ms.cross_val_predict(m, X, cv=ms.TimeSeriesSplit())
+";
+    let rule = "cross-val-predict-time-series-split";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "cv=Rolling(n_splits=3, gap=1)",
+            "cv=Rolling(3).split(X)",
+            "cv=ms.TimeSeriesSplit()",
+            "cv=ms.TimeSeriesSplit().split(X, y)",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.message.contains("cross_validate"))
+    );
+}
+
+#[test]
+fn rolling_split_expected_errors_are_not_reported() {
+    let source = r"import pytest
+from sklearn.model_selection import TimeSeriesSplit, cross_val_predict
+cross_val_predict(model, X, y, cv=TimeSeriesSplit(3))
+with pytest.raises(ValueError, match='cross_val_predict only works for partitions'):
+    cross_val_predict(model, X, y, cv=TimeSeriesSplit(3))
+with pytest.raises(ValueError):
+    cross_val_predict(model, X, y, cv=TimeSeriesSplit(3).split(X))
+with some_context():
+    cross_val_predict(model, X, y, cv=TimeSeriesSplit(3))
+";
+    assert_eq!(
+        marked("cross-val-predict-time-series-split", source),
+        ["cv=TimeSeriesSplit(3)", "cv=TimeSeriesSplit(3)"]
+    );
+}
+
+#[test]
+fn rolling_split_rebound_imports_are_not_assumed_to_be_sklearn() {
+    let rule = "cross-val-predict-time-series-split";
+    for source in [
+        "from sklearn.model_selection import TimeSeriesSplit, cross_val_predict\nTimeSeriesSplit = factory\ncross_val_predict(m, X, cv=TimeSeriesSplit())\n",
+        "from sklearn.model_selection import TimeSeriesSplit, cross_val_predict\ncross_val_predict = other\ncross_val_predict(m, X, cv=TimeSeriesSplit())\n",
+        "import sklearn.model_selection as ms\nms = other\nms.cross_val_predict(m, X, cv=ms.TimeSeriesSplit())\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn logistic_cv_defaults_preserve_native_attributes() {
     let source = r#"from sklearn.linear_model import LogisticRegressionCV as CV
 CV(cv=2).fit(X, y)
