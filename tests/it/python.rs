@@ -2034,6 +2034,7 @@ fn front_pop_in_loop() {
         "def f(list):\n    q = list()\n    while q:\n        q.pop(0)\n",
         "def f(use_dict):\n    if use_dict:\n        factory = dict.fromkeys\n    else:\n        from builtins import list as factory\n    q = factory([0])\n    while q:\n        q.pop(0)\n",
         "def configure():\n    global list\n    list = dict.fromkeys\ndef f():\n    q = list([0])\n    while q:\n        q.pop(0)\n",
+        "from compat import *\ndef f():\n    q = list([0])\n    while q:\n        q.pop(0)\n",
         "def f():\n    q = list([0])\n    while q:\n        q.pop(0)\nlist = dict.fromkeys\n",
         "def f(flag):\n    if flag:\n        list = dict.fromkeys\n    else:\n        from builtins import list\n    q = list([0])\n    while q:\n        q.pop(0)\n",
         "import builtins\ndef configure():\n    global builtins\n    builtins = other\ndef f():\n    q = builtins.list([0])\n    while q:\n        q.pop(0)\n",

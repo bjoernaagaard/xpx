@@ -49,6 +49,7 @@ pub fn check(checker: &mut Checker<'_>, loop_stmt: &StmtWhile) {
                 sem.match_builtin_expr(&call.func, "list")
                     && (matches!(call.func.as_ref(), Expr::Name(name) if name.id == "list")
                         && sem.has_builtin_binding("list")
+                        && !sem.global_scope().uses_star_imports()
                         && !checker.externally_rebound(ScopeId::global(), "list")
                         || checker.resolves_unambiguously_to_module(&call.func, "builtins"))
             }
