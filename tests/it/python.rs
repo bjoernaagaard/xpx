@@ -2080,7 +2080,7 @@ fn tuple_concat_in_loop_reports_the_augmentation_without_a_fix() {
 fn tuple_concat_in_loop_requires_repeatable_iterations() {
     let rule = "tuple-concat-in-loop";
     for source in [
-        r#"def first_valid(values):
+        r"def first_valid(values):
     out = ()
     for v in values:
         if v is None:
@@ -2088,7 +2088,7 @@ fn tuple_concat_in_loop_requires_repeatable_iterations() {
         out += (v,)
         break
     return out
-"#,
+",
         "def f():\n    out = ()\n    for v in (1,):\n        out += (v,)\n    return out\n",
         "def f():\n    out = ()\n    for v in []:\n        out += (v,)\n    return out\n",
         "def f():\n    out = ()\n    for v in [1]:\n        out += (v,)\n    return out\n",
