@@ -123,7 +123,17 @@ pub(super) fn check_isin(checker: &mut Checker<'_>, call: &ExprCall) {
     let Some(value) = args.find_argument_value("test_elements", 1) else {
         return;
     };
-    if set(checker, value)
+    let unambiguous_set =
+        match value {
+            Expr::Call(factory) => {
+                set(checker, value)
+                    && (factory.func.as_name_expr().is_some_and(|name| {
+                        checker.semantic().has_builtin_binding(name.id.as_str())
+                    }) || checker.resolves_unambiguously_to_module(&factory.func, "builtins"))
+            }
+            _ => set(checker, value),
+        };
+    if unambiguous_set
         && checker.resolves_unambiguously_to_module(&call.func, "numpy")
         && checker
             .semantic()

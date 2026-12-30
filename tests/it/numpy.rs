@@ -750,6 +750,21 @@ def g(np):
 }
 
 #[test]
+fn iterator_to_array_isin_set_factory_bindings() {
+    let rule = "iterator-to-array";
+    for source in [
+        "import numpy as np\nfrom builtins import list as candidates\nif False:\n    from builtins import set as candidates\nnp.isin([4, 5, 6], candidates([4, 6]))\n",
+        "import numpy as np\nfrom builtins import set as candidates\nif flag:\n    from builtins import list as candidates\nnp.isin(a, candidates(ids))\n",
+        "import numpy as np\nimport builtins as b\nif flag:\n    import other as b\nnp.isin(a, b.set(ids))\n",
+        "import numpy as np\nif flag:\n    from builtins import list as set\nnp.isin(a, set(ids))\n",
+    ] {
+        assert!(check(rule, source).is_empty(), "{source}");
+    }
+    let source = "import numpy as np\nfrom builtins import set as candidates\nimport builtins as b\nnp.isin(a, candidates(ids))\nnp.isin(a, b.frozenset(ids))\nnp.isin(a, set(ids))\n";
+    assert_eq!(check(rule, source).len(), 3);
+}
+
+#[test]
 fn legacy_polynomial() {
     let rule = "legacy-polynomial";
     for (before, after) in [
