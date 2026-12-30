@@ -102,29 +102,33 @@ fn iterative_solver(checker: &mut Checker<'_>, call: &ExprCall, solver: &str) {
         } else {
             None
         };
-        checker.report_full(
-            &RULE,
-            RULE.severity,
-            kw.range(),
+        let message = if solver == "minres" {
+            "minres rejects tol= with TypeError. Specify the relative tolerance with rtol=; \
+             minres has no absolute tolerance parameter."
+                .to_owned()
+        } else {
             format!(
                 "{solver} no longer takes tol= and raises TypeError. Write rtol=, the \
                  relative tolerance, and set atol= if the old code relied on an absolute \
                  one."
-            ),
-            fix,
-        );
+            )
+        };
+        checker.report_full(&RULE, RULE.severity, kw.range(), message, fix);
     }
     if let Some(kw) = args.find_keyword("atol")
         && plain_string(&kw.value, "legacy")
     {
-        checker.report(
-            &RULE,
-            kw.range(),
+        let message = if solver == "minres" {
+            "minres does not accept atol= and raises TypeError. Remove atol=; rtol= \
+             specifies relative tolerance only."
+                .to_owned()
+        } else {
             format!(
                 "{solver} rejects atol='legacy' and raises ValueError. Write a number for \
                  atol, such as 0.0, the default."
-            ),
-        );
+            )
+        };
+        checker.report(&RULE, kw.range(), message);
     }
     if solver == "gmres"
         && let Some(kw) = args.find_keyword("restrt")

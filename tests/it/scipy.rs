@@ -183,6 +183,92 @@ distance(x, metric='wminkowski')
 }
 
 #[test]
+fn removed_keyword_minres_tolerance_advice() {
+    let source = "from scipy.sparse.linalg import minres as solve, tfqmr
+\
+solve(A, b, tol=t, atol='legacy')
+\
+solve(A, b, tol=t, rtol=r)
+\
+solve(A, b, tol=t, **opts)
+\
+solve(A, b, rtol=1e-5)
+\
+solve(A, b, atol=0.)
+\
+tfqmr(A, b, atol='legacy')
+\
+tfqmr(A, b, atol=0.)
+\
+tfqmr(A, b, tol=t)
+\
+def shadowed(solve):
+    solve(A, b, tol=t, atol='legacy')
+";
+    let diagnostics = removed_keywords(source);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|d| &source[d.range])
+            .collect::<Vec<_>>(),
+        [
+            "tol=t",
+            "atol='legacy'",
+            "tol=t",
+            "tol=t",
+            "atol='legacy'",
+            "tol=t"
+        ]
+    );
+    let tol_message = "minres rejects tol= with TypeError. Specify the relative tolerance with rtol=; minres has no absolute tolerance parameter.";
+    assert_eq!(diagnostics[0].message, tol_message);
+    assert_eq!(
+        diagnostics[1].message,
+        "minres does not accept atol= and raises TypeError. Remove atol=; rtol= specifies relative tolerance only."
+    );
+    assert_eq!(diagnostics[2].message, tol_message);
+    assert_eq!(diagnostics[3].message, tol_message);
+    assert_eq!(
+        diagnostics[4].message,
+        "tfqmr rejects atol='legacy' and raises ValueError. Write a number for atol, such as 0.0, the default."
+    );
+    assert_eq!(
+        diagnostics[5].message,
+        "tfqmr no longer takes tol= and raises TypeError. Write rtol=, the relative tolerance, and set atol= if the old code relied on an absolute one."
+    );
+    assert_eq!(
+        diagnostics[0]
+            .fix
+            .as_ref()
+            .map(xpx::diagnostics::Fix::applicability),
+        Some(Safe)
+    );
+    assert!(diagnostics[1..5].iter().all(|d| d.fix.is_none()));
+    assert_eq!(
+        diagnostics[5]
+            .fix
+            .as_ref()
+            .map(xpx::diagnostics::Fix::applicability),
+        Some(Safe)
+    );
+    let (fixed, count) = apply_fixes(source, &diagnostics, false);
+    assert_eq!(count, 2);
+    assert_eq!(
+        fixed,
+        source
+            .replace(
+                "solve(A, b, tol=t, atol='legacy')\n",
+                "solve(A, b, rtol=t, atol='legacy')\n"
+            )
+            .replacen("tfqmr(A, b, tol=t)", "tfqmr(A, b, rtol=t)", 1)
+            .replace(
+                "    solve(A, b, rtol=t, atol='legacy')",
+                "    solve(A, b, tol=t, atol='legacy')"
+            )
+    );
+}
+
+#[test]
 fn removed_keyword_tree_methods_and_worker_conflicts() {
     let source = "
 from scipy.spatial import cKDTree as Tree
