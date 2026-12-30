@@ -29,14 +29,14 @@ repos:
 
       - id: cargo-clippy
         name: cargo clippy
-        entry: cargo clippy --all-targets -- -D warnings
+        entry: cargo clippy --locked --all-targets -- -D warnings
         language: system
         files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$)'
         pass_filenames: false
 
       - id: cargo-test
         name: cargo test
-        entry: cargo test --lib --tests
+        entry: env -u XPX_CURATED_RULES_DIR XPX_REQUIRE_GOLDEN=1 cargo test --locked --lib --tests
         language: system
-        files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$)'
+        files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$|^\.github/workflows/|^tests/fixtures/curated/|^\.pre-commit-config\.yaml$)'
         pass_filenames: false

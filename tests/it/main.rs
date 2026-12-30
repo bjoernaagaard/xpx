@@ -1,5 +1,6 @@
 // Keep these suites in one binary so Cargo links the analyzer only once for them.
 mod arch;
+mod boundaries;
 mod category_encoders;
 mod coreforecast;
 mod cvxpy;
