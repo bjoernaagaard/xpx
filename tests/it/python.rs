@@ -1358,6 +1358,52 @@ fn strptime_without_fromisoformat() {
 }
 
 #[test]
+fn strptime_preserves_comments_in_replacement_ranges() {
+    let rule = "strptime-without-fromisoformat";
+    for (imports, expression, expected_span) in [
+        (
+            "from datetime import datetime\n",
+            "datetime.strptime(\n    text,  # calendar\n    \"%Y-%m-%d\",\n)",
+            "datetime.strptime(\n    text,  # calendar\n    \"%Y-%m-%d\",\n)",
+        ),
+        (
+            "import datetime as dt\n",
+            "dt.datetime.strptime(text, \"%Y-%m-%d\").date(\n    # settlement\n)",
+            "dt.datetime.strptime(text, \"%Y-%m-%d\").date(\n    # settlement\n)",
+        ),
+        (
+            "import datetime as dt\n",
+            "dt.datetime.strptime(\n    text,  # calendar\n    \"%Y-%m-%d\",\n).date()",
+            "dt.datetime.strptime(\n    text,  # calendar\n    \"%Y-%m-%d\",\n).date()",
+        ),
+        (
+            "from datetime import datetime\n",
+            "datetime.strptime(\n    text,  # calendar\n    \"%Y-%m-%d\",\n).date()",
+            "datetime.strptime(\n    text,  # calendar\n    \"%Y-%m-%d\",\n)",
+        ),
+    ] {
+        let source = format!("{imports}value = {expression}\n");
+        let result = xpx::check_source(&source, Path::new("example.py"), &rules(rule));
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert_eq!(marked(rule, &source), [expected_span]);
+        assert!(result.diagnostics[0].fix.is_none(), "{source}");
+        assert_eq!(apply_fixes(&source, &result.diagnostics, true), (source, 0));
+    }
+
+    let source =
+        "from datetime import datetime\nvalue = datetime.strptime(text, \"%Y-%m-%d\")  # outside\n";
+    assert_eq!(
+        fixed(rule, source),
+        "from datetime import datetime\nvalue = datetime.fromisoformat(text)  # outside\n"
+    );
+    let source = "from datetime import datetime\nvalue = datetime.strptime(\"# not a comment\", \"%Y-%m-%d\")\n";
+    assert_eq!(
+        fixed(rule, source),
+        "from datetime import datetime\nvalue = datetime.fromisoformat(\"# not a comment\")\n"
+    );
+}
+
+#[test]
 fn unpacked_comprehension() {
     let rule = "unpacked-comprehension";
     let before = "def row(model, limits):\n    out = {\"id\": model.id, **{f\"limit_{k}\": v for k, v in limits.items()}}\n    return out\n";
