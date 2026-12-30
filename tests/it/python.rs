@@ -2055,3 +2055,57 @@ fn front_pop_in_loop() {
         assert!(marked(rule, source).is_empty(), "{source}");
     }
 }
+
+#[test]
+fn tuple_concat_in_loop_reports_the_augmentation_without_a_fix() {
+    let source = r#"def labels(values):
+    out: tuple[str, ...] = ()
+    for value in values:
+        if not value:
+            raise ValueError("empty")
+        out += (str(value),)
+    return out
+"#;
+    let rule = "tuple-concat-in-loop";
+    assert_eq!(marked(rule, source), ["out += (str(value),)"]);
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics[0].fix.is_none());
+
+    let source =
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (x,)\n    return out\n";
+    assert_eq!(marked(rule, source), ["out += (x,)"]);
+}
+
+#[test]
+fn tuple_concat_in_loop_rejects_other_writes_and_observers() {
+    let rule = "tuple-concat-in-loop";
+    for source in [
+        "out = ()\nfor x in xs:\n    out += (x,)\n",
+        "class C:\n    out = ()\n    for x in xs:\n        out += (x,)\n",
+        "async def f(xs):\n    out = ()\n    async for x in xs:\n        out += (x,)\n",
+        "def f(xs):\n    out = ()\n    while xs:\n        out += (xs.pop(),)\n",
+        "def f(xs):\n    out = []\n    for x in xs:\n        out += (x,)\n",
+        "def f(xs):\n    out = (0,)\n    for x in xs:\n        out += (x,)\n",
+        "def f(xs):\n    out = ()\n    before()\n    for x in xs:\n        out += (x,)\n",
+        "def f(xs, out):\n    out = ()\n    for x in xs:\n        out += (x,)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out[0] += (x,)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        if x:\n            out += (x,)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (x,)\n        out += (x,)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (x,)\n    out = None\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out *= (x,)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (*x,)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (x, x)\n",
+        "def f():\n    out = ()\n    for x in out:\n        out += (x,)\n",
+        "def f(xs):\n    out = ()\n    for out in xs:\n        out += (out,)\n",
+        "def f(xs, snapshots):\n    out = ()\n    for x in xs:\n        snapshots.append(out)\n        out += (x,)\n",
+        "def f(xs, snapshots):\n    out = ()\n    for x in xs:\n        out += (x,)\n        snapshots.append(out)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (len(out),)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (x,)\n    else:\n        consume(out)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (x,)\n    return lambda: out\n",
+        "def f(xs):\n    global out\n    out = ()\n    for x in xs:\n        out += (x,)\n",
+        "def f(xs):\n    out = ()\n    def inner():\n        nonlocal out\n        out = ()\n        for x in xs:\n            out += (x,)\n",
+        "def f(xs):\n    out = ()\n    for x in xs:\n        out += (x,)\n    def clear():\n        nonlocal out\n        out = ()\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}

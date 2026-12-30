@@ -39,6 +39,7 @@ pub mod test_rerun;
 pub mod test_skip;
 pub mod test_suppressed_health_check;
 pub mod toml_without_tomllib;
+pub mod tuple_concat_in_loop;
 pub mod unpacked_comprehension;
 pub mod vague_module_name;
 pub mod wildcard_import;
@@ -46,7 +47,7 @@ pub mod wildcard_import;
 use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt};
+use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StmtFor};
 use ruff_python_semantic::ScopeKind;
 use ruff_text_size::{Ranged, TextRange};
 
@@ -96,6 +97,7 @@ pub const RULES: &[&RuleMeta] = &[
     &test_skip::RULE,
     &test_suppressed_health_check::RULE,
     &toml_without_tomllib::RULE,
+    &tuple_concat_in_loop::RULE,
     &unpacked_comprehension::RULE,
     &vague_module_name::RULE,
     &wildcard_import::RULE,
@@ -235,14 +237,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 mock_return_echo::check(checker, func);
             }
         }
-        Stmt::For(loop_stmt) => {
-            if checker.is_rule_enabled(&counting_loop_without_counter::RULE) {
-                counting_loop_without_counter::check(checker, loop_stmt);
-            }
-            if checker.is_rule_enabled(&monotone_product_filter::RULE) {
-                monotone_product_filter::check(checker, loop_stmt);
-            }
-        }
+        Stmt::For(loop_stmt) => check_for(checker, loop_stmt),
         Stmt::While(loop_stmt) if checker.is_rule_enabled(&front_pop_in_loop::RULE) => {
             front_pop_in_loop::check(checker, loop_stmt);
         }
@@ -258,6 +253,18 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             symbol_alias::check(checker, stmt);
         }
         _ => {}
+    }
+}
+
+fn check_for<'a>(checker: &mut Checker<'a>, loop_stmt: &'a StmtFor) {
+    if checker.is_rule_enabled(&counting_loop_without_counter::RULE) {
+        counting_loop_without_counter::check(checker, loop_stmt);
+    }
+    if checker.is_rule_enabled(&monotone_product_filter::RULE) {
+        monotone_product_filter::check(checker, loop_stmt);
+    }
+    if checker.is_rule_enabled(&tuple_concat_in_loop::RULE) {
+        tuple_concat_in_loop::check(checker, loop_stmt);
     }
 }
 

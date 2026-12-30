@@ -91,6 +91,17 @@
       "pack": "sklearn",
       "severity": "warning",
       "variants": [{"fix_safety": null}]
+    },
+    {
+      "full_id": "python/tuple-concat-in-loop",
+      "id": "tuple-concat-in-loop",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }
