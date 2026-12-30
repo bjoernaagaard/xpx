@@ -674,3 +674,106 @@ fn search_sorted_list_target_rejects_rebound_imports() {
     let result = xpx::check_source(source, Path::new("search.py"), &rules);
     assert!(result.syntax_error.is_none() && result.diagnostics.is_empty());
 }
+
+#[test]
+fn non_scalar_expr_argument_reports_each_bad_slot_in_source_order() {
+    let source = r"import polars as pl
+from polars import col as c
+c('x').head(pl.col('head_n'))
+pl.col('x').tail(n=c('tail_n'))
+c('x').limit(c('limit_n').head(1))
+c('x').top_k(k=c('top_k'))
+c('x').bottom_k(c('bottom_k'))
+c('x').slice(c('offset_only'), 1)
+c('x').slice(0, length=c('length_only'))
+c('x').slice(length=c('length_first').head(1), offset=c('offset_second'))
+c('x').slice(c('unique_offset'), c('ambiguous'), length=1)
+";
+    let rules = polars_rules("polars/polars-non-scalar-expr-argument");
+    let path = Path::new("slice.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    let expected = [
+        ("pl.col('head_n')", "head’s n"),
+        ("c('tail_n')", "tail’s n"),
+        ("c('limit_n').head(1)", "limit’s n"),
+        ("c('top_k')", "top_k’s k"),
+        ("c('bottom_k')", "bottom_k’s k"),
+        ("c('offset_only')", "slice’s offset"),
+        ("c('length_only')", "slice’s length"),
+        ("c('length_first').head(1)", "slice’s length"),
+        ("c('offset_second')", "slice’s offset"),
+        ("c('unique_offset')", "slice’s offset"),
+    ];
+    assert_eq!(result.diagnostics.len(), expected.len());
+    for (diagnostic, (span, slot)) in result.diagnostics.iter().zip(expected) {
+        assert_eq!(&source[diagnostic.range], span);
+        assert_eq!(diagnostic.severity, xpx::registry::Severity::Warning);
+        assert!(
+            diagnostic
+                .message
+                .starts_with("Polars 2.2 requires a scalar")
+        );
+        assert!(diagnostic.message.contains(slot));
+        assert!(diagnostic.fix.is_none());
+    }
+    for include_unsafe in [false, true] {
+        let (output, count) = apply_fixes(source, &result.diagnostics, include_unsafe);
+        assert_eq!((output.as_str(), count), (source, 0));
+    }
+    let disabled = polars_rules("polars/polars-dataframe-orient");
+    assert!(
+        xpx::check_source(source, path, &disabled)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn non_scalar_expr_argument_requires_direct_columns_and_explicit_slots() {
+    let source = r"import polars as pl
+from polars import col as c
+c('x').head(2)
+c('x').slice(0, c('n').first())
+c('x').head(c('n').head(1).item())
+frame.group_by('g').agg(c('x').head(c('n').first()))
+n = c('n')
+c('x').limit(n)
+c('x').head(c('*'))
+c('x').head(c('^n.*$'))
+c('x').head(c(''))
+c('x').head(c('n', 'm'))
+c('x').head(c(pl.Int64))
+c('x').head(c(name='n'))
+c('x').head(c('n').head(1.0))
+c('x').head(c('n').head(True))
+c('x').head(c('n').head(n=1))
+c('x').head(c('n').head(1, **options))
+c('x').alias('y').head(c('n'))
+c('*').head(c('n'))
+custom.head(c('n'))
+pl.Series([1]).head(c('n'))
+c('x').head(other.col('n'))
+c('x').head(c('n'), n=1)
+c('x').tail(n=c('n'), n=1)
+c('x').head(c('n'), **options)
+c('x').tail(*args, n=c('n'))
+c('x').slice(length=c('n'))
+def shadowed(c, pl):
+    c('x').head(c('n'))
+    pl.col('x').head(pl.col('n'))
+def shadowed_argument(c):
+    pl.col('x').head(c('n'))
+";
+    let rules = polars_rules("polars/polars-non-scalar-expr-argument");
+    let path = Path::new("slice.py");
+    for source in [
+        source,
+        "pl.col('x').head(pl.col('n'))",
+        "import polars as pl\nif condition:\n    import other as pl\npl.col('x').head(pl.col('n'))",
+    ] {
+        let result = xpx::check_source(source, path, &rules);
+        assert!(result.syntax_error.is_none());
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+}

@@ -1,6 +1,7 @@
 pub mod polars_categorical_vs_enum;
 pub mod polars_dataframe_orient;
 pub mod polars_eager_read_before_query;
+pub mod polars_non_scalar_expr_argument;
 pub mod polars_row_lag_on_time_series;
 pub mod polars_search_sorted_list_target;
 pub mod polars_silent_dtype_coercion;
@@ -23,6 +24,7 @@ pub const RULES: &[&RuleMeta] = &[
     &polars_silent_dtype_coercion::RULE,
     &polars_eager_read_before_query::RULE,
     &single_row_materialization::RULE,
+    &polars_non_scalar_expr_argument::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -62,6 +64,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             && checker.is_rule_enabled(&polars_search_sorted_list_target::RULE)
         {
             polars_search_sorted_list_target::check(checker, call, &attr.value);
+        }
+        if matches!(
+            name,
+            "head" | "tail" | "limit" | "top_k" | "bottom_k" | "slice"
+        ) && checker.is_rule_enabled(&polars_non_scalar_expr_argument::RULE)
+        {
+            polars_non_scalar_expr_argument::check(checker, attr, &call.arguments);
         }
         if name == "cast" {
             polars_silent_dtype_coercion::check(checker, call);
