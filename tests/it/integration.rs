@@ -712,7 +712,7 @@ fn cli_config_discovery_precedence_and_unknown_key_errors() {
     .expect("write nested pyproject");
     fs::write(
         tmp.join("pyproject.toml"),
-        "[tool.xpx]\nselect = [\"python/import-alias\"]\nformat = \"json\"\nfail-on = \"warning\"\npython-version = \"3.12\"\n",
+        "[tool.xpx]\nselect = [\"python/import-alias\"]\nformat = \"json\"\nfail-on = \"warning\"\n",
     )
     .expect("write root pyproject");
 

@@ -8,13 +8,12 @@ use anyhow::{Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
+use xpx::config::Config;
 pub use xpx::config::FailOn;
-use xpx::config::{Config, parse_python_version};
 use xpx::diagnostic::{
     FormatOptions, OutputFormat, format_diagnostics_with_options, format_fix_summary,
     format_statistics,
 };
-use xpx::python_ast::PythonVersion;
 use xpx::registry::{FixSafety, META_RULES, Pack, RuleMeta, RuleTier, Severity, all_rules};
 use xpx::{CheckOptions, CheckSummary, FileIoError};
 
@@ -128,10 +127,6 @@ pub struct CheckArgs {
     /// Exit with code 0 even when diagnostics remain (equivalent to `--fail-on never`)
     #[arg(long, conflicts_with = "fail_on")]
     pub exit_zero: bool,
-
-    /// Target Python version as `major.minor` (e.g. `3.12`; defaults to configured `python-version`)
-    #[arg(long, value_name = "VER", value_parser = parse_python_version)]
-    pub python_version: Option<PythonVersion>,
 
     /// Maximum number of worker threads (defaults to `RAYON_NUM_THREADS` or available CPU count)
     #[arg(short = 'j', long, value_name = "N", value_parser = parse_jobs)]
@@ -353,11 +348,6 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     let fail_on = resolve_threshold(min_severity, args.fail_on, config.fail_on(), args.exit_zero)?;
     let unsafe_fixes =
         fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
-    let python_version = args.python_version.or_else(|| config.python_version());
-    let config = match args.python_version {
-        Some(version) => config.with_python_version(version),
-        None => config,
-    };
     let capture_sources = if stdin_fix {
         format.needs_sources()
     } else {
@@ -371,7 +361,6 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
             fix: args.fix.fix,
             unsafe_fixes,
             capture_sources,
-            python_version,
             config,
         },
         format,
@@ -807,33 +796,6 @@ unsafe-fixes = true
 
         // `--config` and `--no-config` conflict.
         assert!(parse_check(&["--config", "xpx.toml", "--no-config"]).is_err());
-    }
-
-    #[test]
-    fn python_version_cli_flag_overrides_config_and_validates() {
-        let cfg = Config::parse_xpx_toml(
-            r#"
-python-version = "3.11"
-"#,
-            Path::new("/proj"),
-            None,
-        )
-        .expect("valid config");
-
-        let bare = parse_check(&[]).expect("parses");
-        let inherited = resolve_for_test(&bare, cfg.clone()).expect("ok");
-        assert_eq!(inherited.options.python_version, Some(PythonVersion::PY311));
-
-        let cli_args = parse_check(&["--python-version", "3.12"]).expect("parses");
-        let overridden = resolve_for_test(&cli_args, cfg).expect("ok");
-        assert_eq!(
-            overridden.options.python_version,
-            Some(PythonVersion::PY312)
-        );
-
-        // Invalid `--python-version` fails cleanly.
-        assert!(parse_check(&["--python-version", "3.12.1"]).is_err());
-        assert!(parse_check(&["--python-version", "not-a-version"]).is_err());
     }
 
     #[test]

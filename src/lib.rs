@@ -42,7 +42,6 @@ use crate::diagnostic::{
 };
 use crate::registry::{RuleSet, Severity};
 use ruff_diagnostics::Edit;
-use ruff_python_ast::PythonVersion;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 const MAX_FIX_ITERATIONS: usize = 10;
@@ -99,7 +98,6 @@ pub struct CheckOptions {
     pub fix: bool,
     pub unsafe_fixes: bool,
     pub capture_sources: bool,
-    pub python_version: Option<PythonVersion>,
     pub config: Config,
 }
 
@@ -111,7 +109,6 @@ impl Default for CheckOptions {
             fix: false,
             unsafe_fixes: false,
             capture_sources: false,
-            python_version: None,
             config: Config::default(),
         }
     }

@@ -10,7 +10,6 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ruff_python_ast::PythonVersion;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 
@@ -158,7 +157,6 @@ struct RawConfig {
     format: Option<Named<OutputFormat>>,
     exclude: Option<Vec<String>>,
     extend_exclude: Vec<String>,
-    python_version: Option<String>,
     #[serde(deserialize_with = "deserialize_table_only")]
     references: RawReferencesConfig,
 }
@@ -218,7 +216,6 @@ pub struct Config {
     format: Option<OutputFormat>,
     exclude: Option<Vec<String>>,
     extend_exclude: Vec<String>,
-    python_version: Option<PythonVersion>,
     references: ReferencesConfig,
     compiled: Arc<CompiledMatchers>,
 }
@@ -257,7 +254,6 @@ impl Config {
             format: None,
             exclude: None,
             extend_exclude: Vec::new(),
-            python_version: None,
             references: ReferencesConfig::default(),
             compiled: Arc::new(CompiledMatchers {
                 per_file_ignores: Vec::new(),
@@ -435,12 +431,6 @@ impl Config {
     fn from_raw(raw: RawConfig, project_root: &Path, source_file: Option<PathBuf>) -> Result<Self> {
         let label = config_label(source_file.as_deref());
         validate_raw_config(&raw, &label)?;
-        let python_version = raw
-            .python_version
-            .as_deref()
-            .map(|v| parse_config_python_version(v, &label))
-            .transpose()?;
-
         let references = validate_references(&raw.references, &label)?;
         let project_root = resolve_existing_or_lexical(project_root);
         let canonical_project_root = canonicalize_if_nonempty(&project_root);
@@ -469,7 +459,6 @@ impl Config {
             format: raw.format.map(|v| v.0),
             exclude: raw.exclude,
             extend_exclude: raw.extend_exclude,
-            python_version,
             references,
             compiled: Arc::new(CompiledMatchers {
                 per_file_ignores,
@@ -550,17 +539,6 @@ impl Config {
     #[must_use]
     pub fn extend_exclude(&self) -> &[String] {
         &self.extend_exclude
-    }
-
-    #[must_use]
-    pub const fn python_version(&self) -> Option<PythonVersion> {
-        self.python_version
-    }
-
-    #[must_use]
-    pub fn with_python_version(mut self, version: PythonVersion) -> Self {
-        self.python_version = Some(version);
-        self
     }
 
     #[must_use]
@@ -731,36 +709,6 @@ fn validate_raw_config(raw: &RawConfig, label: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// Parse and validate a `major.minor` Python version string (e.g. `"3.12"`).
-pub fn parse_python_version(raw: &str) -> Result<PythonVersion> {
-    let trimmed = raw.trim();
-    let Some((major_s, minor_s)) = trimmed.split_once('.') else {
-        bail!("invalid `python-version` `{raw}`: expected `major.minor` (e.g. `3.12`)");
-    };
-    if major_s.is_empty()
-        || minor_s.is_empty()
-        || !major_s.bytes().all(|b| b.is_ascii_digit())
-        || !minor_s.bytes().all(|b| b.is_ascii_digit())
-    {
-        bail!("invalid `python-version` `{raw}`: expected `major.minor` (e.g. `3.12`)");
-    }
-    let version: PythonVersion = trimmed
-        .parse()
-        .map_err(|err| anyhow::anyhow!("invalid `python-version` `{raw}`: {err}"))?;
-    if version < PythonVersion::lowest() || version > PythonVersion::latest() {
-        bail!(
-            "unsupported `python-version` `{version}`: expected {} through {}",
-            PythonVersion::lowest(),
-            PythonVersion::latest()
-        );
-    }
-    Ok(version)
-}
-
-fn parse_config_python_version(raw: &str, label: &str) -> Result<PythonVersion> {
-    parse_python_version(raw).map_err(|err| anyhow::anyhow!("invalid {label}: {err}"))
 }
 
 fn validate_nonempty_path(raw: &str, field: &str, label: &str) -> Result<PathBuf> {
@@ -1261,7 +1209,6 @@ unsafe-fixes = true
 format = "compact"
 exclude = ["vendor"]
 extend-exclude = ["scratch/**"]
-python-version = "3.12"
 
 [per-file-ignores]
 "tests/**" = ["python/hasattr-probe"]
@@ -1296,7 +1243,6 @@ citation-paths = ["src", "scripts/paper.py"]
         assert_eq!(cfg.format(), Some(OutputFormat::Concise));
         assert_eq!(cfg.exclude(), Some(&["vendor".to_string()][..]));
         assert_eq!(cfg.extend_exclude(), &["scratch/**".to_string()]);
-        assert_eq!(cfg.python_version(), Some(PythonVersion::PY312));
         assert_eq!(
             cfg.references().citation_paths,
             vec![PathBuf::from("src"), PathBuf::from("scripts/paper.py")]
@@ -1335,7 +1281,7 @@ citation-paths = ["src", "scripts/paper.py"]
     }
 
     #[test]
-    fn validates_selectors_severities_and_python_version() {
+    fn validates_selectors_and_severities() {
         assert!(
             Config::parse_xpx_toml(
                 "select = [\"not-a-rule\"]\n",
@@ -1368,17 +1314,6 @@ citation-paths = ["src", "scripts/paper.py"]
             )
             .is_err()
         );
-        for bad_ver in ["3", "3.12.1", "2.7", "3.6", "3.+12", "py312", ""] {
-            assert!(
-                Config::parse_xpx_toml(
-                    &format!("python-version = \"{bad_ver}\"\n"),
-                    Path::new("/proj"),
-                    None,
-                )
-                .is_err(),
-                "python-version `{bad_ver}` should be rejected"
-            );
-        }
     }
 
     #[test]

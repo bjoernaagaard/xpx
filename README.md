@@ -98,7 +98,6 @@ unsafe-fixes = false
 format = "pretty"
 # `exclude` replaces default directory excludes; `extend-exclude` appends to them.
 extend-exclude = ["generated/**"]
-python-version = "3.12"
 
 [tool.xpx.per-file-ignores]
 "tests/**" = ["python/hasattr-probe"]

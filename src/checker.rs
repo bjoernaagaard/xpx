@@ -6,9 +6,7 @@ use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{
-    Comprehension, Expr, ModModule, Pattern, PythonVersion, Stmt, TypeParam, TypeParams,
-};
+use ruff_python_ast::{Comprehension, Expr, ModModule, Pattern, Stmt, TypeParam, TypeParams};
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
 use ruff_python_semantic::{
@@ -350,13 +348,10 @@ impl<'a> Checker<'a> {
     /// Before PEP 701, a generated literal can close an enclosing f-string.
     #[must_use]
     pub fn can_insert_quoted_string(&self) -> bool {
-        self.config()
-            .python_version()
-            .is_some_and(PythonVersion::supports_pep_701)
-            || !self
-                .semantic()
-                .current_expressions()
-                .any(Expr::is_f_string_expr)
+        !self
+            .semantic()
+            .current_expressions()
+            .any(Expr::is_f_string_expr)
     }
 
     #[must_use]
