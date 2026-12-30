@@ -405,7 +405,7 @@ fn workflow_identity() {
     for (path, approved_blob) in [
         (
             ".github/workflows/ci.yml",
-            "da42b70172a82341eb50a187d6a7845190ea0f6e",
+            "0d8ef75a498280c12c1d956dead9010635f6bd53",
         ),
         (
             ".github/workflows/release.yml",

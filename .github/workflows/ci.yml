@@ -53,7 +53,10 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked
+        run: |
+          # Require the integration suite even if Cargo auto-discovery is disabled.
+          cargo test --locked --lib --bins --test it
+          cargo test --locked --doc
 
       - name: Validate package metadata
         run: python3 tests/test_wheels.py Versions

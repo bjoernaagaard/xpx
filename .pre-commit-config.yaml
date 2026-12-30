@@ -36,7 +36,7 @@ repos:
 
       - id: cargo-test
         name: cargo test
-        entry: env -u XPX_CURATED_RULES_DIR XPX_REQUIRE_GOLDEN=1 cargo test --locked --lib --tests
+        entry: env -u XPX_CURATED_RULES_DIR XPX_REQUIRE_GOLDEN=1 cargo test --locked --lib --bins --test it
         language: system
         files: '(\.rs$|Cargo\.(toml|lock)$|clippy\.toml$|^\.github/workflows/|^tests/fixtures/curated/|^\.pre-commit-config\.yaml$)'
         pass_filenames: false
