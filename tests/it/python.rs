@@ -830,6 +830,26 @@ fn monotone_product_filter() {
         );
         assert_eq!(marked(rule, &src).len(), 1);
     }
+    for (product, indices) in [
+        ("product(range(24), repeat=4)", "range(3)"),
+        ("product(*[range(c) for c in caps])", "range(len(row) - 1)"),
+        ("product(range(24), repeat=4)", "[0]"),
+    ] {
+        let loop_stmt = format!(
+            "for row in {product}:\n    if all(row[i] < row[i + 1] for i in {indices}):\n        emit(row)"
+        );
+        let source = format!("from itertools import product\n{loop_stmt}\n");
+        let result = xpx::check_source(&source, Path::new("example.py"), &rules(rule));
+        assert_eq!(marked(rule, &source), [loop_stmt]);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(
+            result.diagnostics[0].message,
+            "This loop compares neighboring values from a Cartesian product. If every adjacent pair is checked and all positions share one pool of distinct values ordered in the desired direction, consider itertools.combinations for strict order or itertools.combinations_with_replacement for non-strict order. Preserve position limits and output order."
+        );
+        assert!(result.diagnostics[0].fix.is_none());
+    }
+    let direct = "from itertools import combinations\nfor row in combinations(pool, 4):\n    if all(row[i] < row[i + 1] for i in range(3)):\n        emit(row)";
+    assert_eq!(marked(rule, direct), [""; 0]);
     for change in ["idx[i+2]", "other[i+1]", "idx[j+1]"] {
         assert_eq!(marked(rule, &before.replace("idx[i + 1]", change)), [""; 0]);
     }

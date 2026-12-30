@@ -13,7 +13,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Generate ordered combinations directly instead of filtering Cartesian products.",
 };
 
-const MESSAGE: &str = "This builds every tuple of product(...) and keeps only the sorted ones. itertools.combinations_with_replacement yields exactly the sorted tuples, without the rejected ones.";
+const MESSAGE: &str = "This loop compares neighboring values from a Cartesian product. If every adjacent pair is checked and all positions share one pool of distinct values ordered in the desired direction, consider itertools.combinations for strict order or itertools.combinations_with_replacement for non-strict order. Preserve position limits and output order.";
 
 pub fn check(checker: &mut Checker<'_>, stmt: &StmtFor) {
     let Expr::Call(call) = stmt.iter.as_ref() else {
