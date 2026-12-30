@@ -57,6 +57,7 @@ pub mod same_kind_real_check;
 pub mod slice_fill_loop;
 pub mod sliding_window_loop;
 pub mod stick_breaking_loop;
+pub mod ufunc_where_without_out;
 pub mod unpackbits_popcount;
 pub mod vecdot;
 pub mod weighted_quantile_method;
@@ -136,6 +137,7 @@ pub const RULES: &[&RuleMeta] = &[
     &slice_fill_loop::RULE,
     &sliding_window_loop::RULE,
     &stick_breaking_loop::RULE,
+    &ufunc_where_without_out::RULE,
     &unpackbits_popcount::RULE,
     &vecdot::RULE,
     &weighted_quantile_method::RULE,
@@ -355,6 +357,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     check_numpy2_call(checker, call);
+    if checker.is_rule_enabled(&ufunc_where_without_out::RULE) {
+        ufunc_where_without_out::check(checker, call);
+    }
     if checker.is_rule_enabled(&legacy_random::RULE) {
         legacy_random::call(checker, call);
     }

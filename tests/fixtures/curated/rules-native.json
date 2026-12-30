@@ -1,17 +1,21 @@
 {
   "rules": [
     {
-      "full_id": "polars/single-row-materialization",
-      "id": "single-row-materialization",
-      "pack": "polars",
-      "severity": "warning",
-      "variants": [{ "fix_safety": null }]
-    },
-    {
       "full_id": "numpy/dense-identity-row",
       "id": "dense-identity-row",
       "pack": "numpy",
       "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "numpy/ufunc-where-without-out",
+      "id": "ufunc-where-without-out",
+      "pack": "numpy",
+      "severity": "warning",
       "variants": [
         {
           "fix_safety": null
@@ -27,6 +31,17 @@
       "full_id": "pandas/to-datetime-numeric-format",
       "id": "to-datetime-numeric-format",
       "pack": "pandas",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "polars/single-row-materialization",
+      "id": "single-row-materialization",
+      "pack": "polars",
       "severity": "warning",
       "variants": [
         {

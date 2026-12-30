@@ -20,6 +20,30 @@ fn rewrite(rule: &str, before: &str, after: &str) {
 }
 
 #[test]
+fn ufunc_where_without_out() {
+    let rule = "ufunc-where-without-out";
+    let source = "import numpy as np\nfrom numpy import log as ln\nnp.absolute(x, where=m)\nnp.exp(x, where=m)\nnp.expm1(x, where=m)\nnp.isfinite(x, where=m)\nln(x, where=False)\nnp.log1p(x, where=m)\nnp.sqrt(x, where=m)\nnp.add(x, y, where=m)\nnp.divide(x, y, where=m)\nnp.multiply(x, y, where=m)\nnp.true_divide(x, y, where=m)\n";
+    let diagnostics = check(rule, source);
+    assert_eq!(diagnostics.len(), 11);
+    for diagnostic in diagnostics {
+        let span =
+            &source[usize::from(diagnostic.range.start())..usize::from(diagnostic.range.end())];
+        assert!(span == "where=m" || span == "where=False");
+        assert!(diagnostic.fix.is_none());
+        assert_eq!(diagnostic.rule.severity, xpx::registry::Severity::Warning);
+    }
+    let negatives = "import numpy as np\nimport other\nfrom numpy import log as ln\nnp.sqrt(x)\nnp.sqrt(x, where=True)\nnp.sqrt(x, where=m, out=None)\nnp.sqrt(x, buf, where=m)\nnp.add(x, y, buf, where=m)\nnp.sqrt(where=m)\nnp.add(x, where=m)\nnp.sqrt(x, *args, where=m)\nnp.sqrt(x, where=m, **kw)\nnp.add.reduce(x, where=m)\nnp.sum(x, where=m)\nnp.where(m, x, y)\nnp.sin(x, where=m)\nnp.modf(x, where=m)\nother.sqrt(x, where=m)\ndef shadow(np, ln):\n    np.sqrt(x, where=m)\n    ln(x, where=m)\n";
+    assert!(check(rule, negatives).is_empty());
+    assert!(
+        check(
+            rule,
+            "import numpy as np\nnp = other\nnp.sqrt(x, where=m)\n"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn almost_equal_assert() {
     let rule = "almost-equal-assert";
     rewrite(
