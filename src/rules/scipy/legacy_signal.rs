@@ -15,7 +15,12 @@ pub static RULE: RuleMeta = RuleMeta {
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, member: &str) {
     match member {
-        "stft" | "istft" | "spectrogram" | "check_COLA" => checker.report(
+        "check_COLA" => checker.report(
+            &RULE,
+            call.range(),
+            "signal.check_COLA is legacy. For a constant dual-window check, see scipy.signal.closest_STFT_dual_window with hop = nperseg - noverlap and a rectangular target. There is no direct ShortTimeFFT method.",
+        ),
+        "stft" | "istft" | "spectrogram" => checker.report(
             &RULE, call.range(),
             format!("SciPy marks signal.{member} as legacy. Use the corresponding method of ShortTimeFFT."),
         ),

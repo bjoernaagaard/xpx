@@ -1428,6 +1428,47 @@ def local(s):
     let hits = scipy_rule("legacy-signal", source);
     assert_eq!(hits.len(), 3);
     assert!(hits.iter().all(|d| d.fix.is_none()));
+    assert_eq!(&source[hits[1].range], "s.check_COLA(w, n, k)");
+    assert_eq!(
+        hits[1].message,
+        "signal.check_COLA is legacy. For a constant dual-window check, see scipy.signal.closest_STFT_dual_window with hop = nperseg - noverlap and a rectangular target. There is no direct ShortTimeFFT method."
+    );
+    assert!(
+        hits[0]
+            .message
+            .contains("corresponding method of ShortTimeFFT")
+    );
+    assert!(
+        hits[2]
+            .message
+            .contains("corresponding method of ShortTimeFFT")
+    );
+}
+
+#[test]
+fn legacy_signal_cola_aliases_and_shadowing() {
+    let source = "from scipy import signal as s
+from scipy.signal import check_COLA as check
+ok = s.check_COLA('hann', 12, 6)
+check(w, n, k)
+s.closest_STFT_dual_window(w, hop, target, scaled=True)
+s.check_NOLA(w, n, k)
+reference = s.check_COLA
+def local(s, check):
+    s.check_COLA(w, n, k)
+    check(w, n, k)
+";
+    let hits = scipy_rule("legacy-signal", source);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        hits.iter().map(|d| &source[d.range]).collect::<Vec<_>>(),
+        ["s.check_COLA('hann', 12, 6)", "check(w, n, k)"]
+    );
+    assert!(hits.iter().all(|d| d.fix.is_none()));
+    assert_eq!(apply_fixes(source, &hits, false), (source.to_string(), 0));
+    assert_eq!(apply_fixes(source, &hits, true), (source.to_string(), 0));
+    let ambiguous = "from scipy import signal as s\ns = other\ns.check_COLA(w, n, k)\n";
+    assert!(scipy_rule("legacy-signal", ambiguous).is_empty());
 }
 
 #[test]
