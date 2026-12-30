@@ -1593,6 +1593,78 @@ warning = np.exceptions.ComplexWarning
 }
 
 #[test]
+fn removed_in_numpy_2_masked_ptp() {
+    let rule = "removed-in-numpy-2";
+    let supported = "import numpy as np
+from numpy.ma import array as masked
+from numpy.ma.core import array as core_array
+np.ma.array([1, 2]).ptp()
+m = np.ma.masked_array([1, 2])
+m = np.ma.array([1, 2])
+m.ptp(fill_value=3)
+def aliases(v):
+    m = masked(v)
+    m.ptp(axis=0)
+    x = core_array(v, mask=True)
+    x.ptp()
+np.ptp(m)
+np.ma.ptp(m)
+";
+    assert!(check(rule, supported).is_empty());
+    let shadowed_constructor = "from numpy.ma import array as masked
+masked = factory
+value = masked([1, 2])
+value.ptp()
+";
+    assert_eq!(check(rule, shadowed_constructor).len(), 1);
+
+    let source = "import numpy as np
+plain = np.array([1, 2])
+plain.ptp(axis=0)
+mixed = np.ma.array([1, 2])
+mixed = np.array([1, 2])
+mixed.ptp()
+original = np.ma.array([1, 2])
+other = original
+other.ptp()
+original[0].ptp()
+a, b = np.ma.array([1, 2])
+a.ptp()
+def unknown(value):
+    value.ptp()
+def shadowed(np):
+    np.ma.array([1]).ptp()
+";
+    let diagnostics = check(rule, source);
+    let spans: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| &source[std::ops::Range::<usize>::from(diagnostic.range)])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "plain.ptp(axis=0)",
+            "mixed.ptp()",
+            "other.ptp()",
+            "original[0].ptp()",
+            "a.ptp()",
+            "value.ptp()",
+            "np.ma.array([1]).ptp()"
+        ]
+    );
+    assert!(
+        diagnostics[0]
+            .fix
+            .as_ref()
+            .is_some_and(|fix| fix.applicability().is_unsafe())
+    );
+    assert!(diagnostics.last().unwrap().fix.is_none());
+    let (fixed, count) = apply_fixes(source, &diagnostics, true);
+    assert!(count > 0);
+    assert!(fixed.contains("np.ptp(plain, axis=0)"));
+}
+
+#[test]
 fn removed_in_numpy_2_imports_and_edge_cases() {
     let rule = "removed-in-numpy-2";
 

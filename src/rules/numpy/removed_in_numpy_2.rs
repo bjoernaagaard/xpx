@@ -1224,7 +1224,26 @@ fn is_module_ptp(checker: &Checker<'_>, value: &Expr) -> bool {
 }
 
 fn check_ptp_method(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
-    if is_module_ptp(checker, &attr.value) {
+    let is_masked_array = |expr: &Expr| {
+        let Expr::Call(constructor) = expr else {
+            return false;
+        };
+        checker.resolves_unambiguously_to_module(&constructor.func, "numpy")
+            && checker
+                .semantic()
+                .resolve_qualified_name(&constructor.func)
+                .is_some_and(|name| {
+                    matches!(
+                        name.segments(),
+                        ["numpy", "ma", "array" | "masked_array"]
+                            | ["numpy", "ma", "core", "array"]
+                    )
+                })
+    };
+    if is_module_ptp(checker, &attr.value)
+        || is_masked_array(&attr.value)
+        || checker.all_assignments_match(&attr.value, is_masked_array)
+    {
         return;
     }
     let receiver = checker.slice(&*attr.value);
