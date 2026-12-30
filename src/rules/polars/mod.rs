@@ -2,6 +2,7 @@ pub mod polars_categorical_vs_enum;
 pub mod polars_dataframe_orient;
 pub mod polars_eager_read_before_query;
 pub mod polars_row_lag_on_time_series;
+pub mod polars_search_sorted_list_target;
 pub mod polars_silent_dtype_coercion;
 pub mod polars_sql_frame_globals;
 pub mod polars_when_without_otherwise;
@@ -18,6 +19,7 @@ pub const RULES: &[&RuleMeta] = &[
     &polars_dataframe_orient::RULE,
     &polars_categorical_vs_enum::RULE,
     &polars_row_lag_on_time_series::RULE,
+    &polars_search_sorted_list_target::RULE,
     &polars_silent_dtype_coercion::RULE,
     &polars_eager_read_before_query::RULE,
     &single_row_materialization::RULE,
@@ -55,6 +57,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             && checker.is_rule_enabled(&single_row_materialization::RULE)
         {
             single_row_materialization::check(checker, call, &attr.value, name);
+        }
+        if name == "search_sorted"
+            && checker.is_rule_enabled(&polars_search_sorted_list_target::RULE)
+        {
+            polars_search_sorted_list_target::check(checker, call, &attr.value);
         }
         if name == "cast" {
             polars_silent_dtype_coercion::check(checker, call);

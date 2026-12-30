@@ -50,6 +50,13 @@
       ]
     },
     {
+      "full_id": "polars/polars-search-sorted-list-target",
+      "id": "polars-search-sorted-list-target",
+      "pack": "polars",
+      "severity": "warning",
+      "variants": [{"fix_safety": null}]
+    },
+    {
       "full_id": "polars/single-row-materialization",
       "id": "single-row-materialization",
       "pack": "polars",

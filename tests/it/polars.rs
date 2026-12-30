@@ -597,3 +597,80 @@ fn single_row_materialization_rejects_rebound_imports() {
     let result = xpx::check_source(source, Path::new("rows.py"), &rules);
     assert!(result.syntax_error.is_none() && result.diagnostics.is_empty());
 }
+
+#[test]
+fn search_sorted_list_target_requires_known_receiver_and_list_literal() {
+    let source = r"import polars as pl
+from polars import Series as S, col as column
+s = S([1])
+e = column('x')
+s.search_sorted([])
+e.search_sorted(element=[2, 4], side='right')
+pl.Series([1]).search_sorted([3])
+column('x').search_sorted(element=[4])
+s.search_sorted([1], element=[2])
+s.search_sorted([1], **opts)
+s.search_sorted(*args, element=[2])
+s.search_sorted((1, 2))
+s.search_sorted([x for x in keys])
+s.search_sorted(keys)
+s.search_sorted(pl.Series([2, 4]))
+column('lists').search_sorted(pl.lit([0, 2]))
+other.search_sorted([2])
+s.head().search_sorted([2])
+a = s
+a.search_sorted([2])
+mixed = S([1])
+if condition:
+    mixed = other
+mixed.search_sorted([2])
+def shadowed(pl, S, s):
+    pl.Series([1]).search_sorted([2])
+    S([1]).search_sorted([2])
+    s.search_sorted([2])
+";
+    let rules = polars_rules("polars/polars-search-sorted-list-target");
+    let path = Path::new("search.py");
+    let result = xpx::check_source(source, path, &rules);
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[d.range])
+        .collect();
+    assert_eq!(spans, ["[]", "[2, 4]", "[3]", "[4]"]);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.fix.is_none() && d.message.contains("Polars 2.x"))
+    );
+    for unsafe_fixes in [false, true] {
+        let (output, count) = apply_fixes(source, &result.diagnostics, unsafe_fixes);
+        assert_eq!((output.as_str(), count), (source, 0));
+        assert!(
+            xpx::check_source(&output, path, &rules)
+                .syntax_error
+                .is_none()
+        );
+    }
+    let disabled = polars_rules("polars/polars-dataframe-orient");
+    assert!(
+        xpx::check_source(source, path, &disabled)
+            .diagnostics
+            .is_empty()
+    );
+    assert!(
+        xpx::check_source("pl.Series([1]).search_sorted([2])", path, &rules)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn search_sorted_list_target_rejects_rebound_imports() {
+    let source = "import polars as pl\nfrom polars import Series as S\npl = other\nS = other\npl.Series([1]).search_sorted([2])\nS([1]).search_sorted([2])\n";
+    let rules = polars_rules("polars/polars-search-sorted-list-target");
+    let result = xpx::check_source(source, Path::new("search.py"), &rules);
+    assert!(result.syntax_error.is_none() && result.diagnostics.is_empty());
+}
