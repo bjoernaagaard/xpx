@@ -25,6 +25,36 @@ fn fixed(rule: &str, source: &str) -> String {
 }
 
 #[test]
+fn temporary_directory_discarded_owner() {
+    let rule = "temporary-directory-discarded-owner";
+    let source = "import tempfile as tmp\nfrom tempfile import TemporaryDirectory as TempDir\nfrom pathlib import Path\na = tmp.TemporaryDirectory().name\nb = Path(TempDir(prefix='job-', delete=True).name)\nc = TempDir().name, TempDir().name\n";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "tmp.TemporaryDirectory().name",
+            "TempDir(prefix='job-', delete=True).name",
+            "TempDir().name",
+            "TempDir().name",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    for source in [
+        "from tempfile import TemporaryDirectory as T\nowner = T()\npath = owner.name\nwith T() as path: pass\n",
+        "import tempfile\ntempfile.TemporaryDirectory(delete=False).name\ntempfile.TemporaryDirectory(delete=flag).name\ntempfile.TemporaryDirectory(delete=1).name\n",
+        "import tempfile\ntempfile.TemporaryDirectory(**opts).name\ntempfile.TemporaryDirectory(*args).name\ntempfile.TemporaryDirectory(delete=True, **opts).name\n",
+        "import tempfile\ntempfile.NamedTemporaryFile().name\ntempfile.TemporaryDirectory().cleanup\n",
+        "from tempfile import TemporaryDirectory as T\ndef f(T): return T().name\n",
+        "import tempfile\ndef f(tempfile): return tempfile.TemporaryDirectory().name\n",
+        "import tempfile\ntempfile = other\ntempfile.TemporaryDirectory().name\n",
+        "from tempfile import TemporaryDirectory as T\nfrom other import *\nT().name\n",
+        "from other import TemporaryDirectory\nTemporaryDirectory().name\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn sqlite_connect_keyword_arguments() {
     let rule = "sqlite-connect-keyword-arguments";
     let source = "import sqlite3 as sql\nfrom sqlite3 import connect\nsql.connect(db, (2.5))\nconnect(db, delay, flags, factory=custom)\nsql.connect(db, 3, *more, **options)\nsql.connect(db, timeout=2.5)\nsql.connect(db)\nsql.connect(db, *opts)\nsql.connect(*args, 2.5)\nengine.connect(db, 2)\n";

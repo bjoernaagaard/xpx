@@ -1,6 +1,13 @@
 {
   "rules": [
     {
+      "full_id": "python/temporary-directory-discarded-owner",
+      "id": "temporary-directory-discarded-owner",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [{"fix_safety": null}]
+    },
+    {
       "full_id": "polars/polars-list-to-struct-explicit-fields",
       "id": "polars-list-to-struct-explicit-fields",
       "pack": "polars",
