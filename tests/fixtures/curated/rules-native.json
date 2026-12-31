@@ -130,6 +130,13 @@
       "pack": "polars",
       "severity": "warning",
       "variants": [{"fix_safety": null}]
+    },
+    {
+      "full_id": "python/exp-minus-one",
+      "id": "exp-minus-one",
+      "pack": "python",
+      "severity": "info",
+      "variants": [{"fix_safety": null}]
     }
   ]
 }

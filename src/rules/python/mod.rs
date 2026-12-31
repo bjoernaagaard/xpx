@@ -9,6 +9,7 @@ pub mod dict_str_any;
 pub mod dual_key_fallback;
 pub mod elapsed_without_perf_counter;
 pub mod error_message_prefix;
+pub mod exp_minus_one;
 pub mod fallback_on_exception;
 pub mod fraction_to_float;
 pub mod front_insert_in_loop;
@@ -69,6 +70,7 @@ pub const RULES: &[&RuleMeta] = &[
     &dual_key_fallback::RULE,
     &elapsed_without_perf_counter::RULE,
     &error_message_prefix::RULE,
+    &exp_minus_one::RULE,
     &fallback_on_exception::RULE,
     &fraction_to_float::RULE,
     &front_insert_in_loop::RULE,
@@ -316,11 +318,13 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
                 dual_key_fallback::check(checker, expr);
             }
         }
-        Expr::BinOp(sub)
-            if sub.op == ruff_python_ast::Operator::Sub
-                && checker.is_rule_enabled(&elapsed_without_perf_counter::RULE) =>
-        {
-            elapsed_without_perf_counter::check(checker, sub);
+        Expr::BinOp(sub) if sub.op == ruff_python_ast::Operator::Sub => {
+            if checker.is_rule_enabled(&elapsed_without_perf_counter::RULE) {
+                elapsed_without_perf_counter::check(checker, sub);
+            }
+            if checker.is_rule_enabled(&exp_minus_one::RULE) {
+                exp_minus_one::check(checker, sub);
+            }
         }
         Expr::BinOp(div)
             if div.op == ruff_python_ast::Operator::Div

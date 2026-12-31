@@ -2471,3 +2471,156 @@ fn tuple_concat_in_loop_rejects_other_writes_and_observers() {
         assert!(marked(rule, source).is_empty(), "{source}");
     }
 }
+
+#[test]
+fn exp_minus_one_reports_both_polarities_without_autofix() {
+    let rule = "exp-minus-one";
+    let source = "\
+import math
+import math as m
+from math import exp
+from math import exp as m_exp
+
+def cases(x: float, half_life: float) -> tuple[float, ...]:
+    y: float = math.exp(x) - 1.0
+    return (
+        y,
+        1 - math.exp(-math.log(2.0) / half_life),
+        m.exp(x) - 1,
+        1.0 - m.exp(-x),
+        exp(x) - 0x1,
+        1e0 - m_exp(x),
+        float(f\"{x=} {math.exp(x) - 1.:.3g}\"),
+    )
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "math.exp(x) - 1.0",
+            "1 - math.exp(-math.log(2.0) / half_life)",
+            "m.exp(x) - 1",
+            "1.0 - m.exp(-x)",
+            "exp(x) - 0x1",
+            "1e0 - m_exp(x)",
+            "math.exp(x) - 1.",
+        ]
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == xpx::registry::Severity::Info && d.fix.is_none())
+    );
+    assert_eq!(
+        result.diagnostics[0].message,
+        "For exponents near zero, `exp(x) - 1` can lose precision. Use `math.expm1(x)` with the same argument if rounding and the sign of zero may change."
+    );
+    assert_eq!(
+        result.diagnostics[1].message,
+        "For exponents near zero, `1 - exp(x)` can lose precision. Use `(-math.expm1(x))` with the same argument if rounding and the sign of zero may change."
+    );
+    assert_eq!(result.diagnostics[2].message, result.diagnostics[0].message);
+    assert_eq!(result.diagnostics[3].message, result.diagnostics[1].message);
+    assert_eq!(
+        result.diagnostics[4].message,
+        "For exponents near zero, `exp(x) - 1` can lose precision. Use `math.expm1(x)` with the same argument if rounding and the sign of zero may change. Import `expm1` from `math` if needed."
+    );
+    assert_eq!(
+        result.diagnostics[5].message,
+        "For exponents near zero, `1 - exp(x)` can lose precision. Use `(-math.expm1(x))` with the same argument if rounding and the sign of zero may change. Import `expm1` from `math` if needed."
+    );
+    assert_eq!(result.diagnostics[6].message, result.diagnostics[0].message);
+
+    let (safe_out, safe_applied) = apply_fixes(source, &result.diagnostics, false);
+    let (unsafe_out, unsafe_applied) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(safe_applied, 0);
+    assert_eq!(unsafe_applied, 0);
+    assert_eq!(safe_out, source);
+    assert_eq!(unsafe_out, source);
+}
+
+#[test]
+fn exp_minus_one_and_elapsed_sub_rules_gate_independently() {
+    let source = "\
+import math
+import time
+
+def work(x: float) -> tuple[float, float]:
+    start = time.time()
+    delta = math.exp(x) - 1
+    return time.time() - start, delta
+";
+    let only_exp = rules("exp-minus-one");
+    let only_elapsed = rules("elapsed-without-perf-counter");
+    let both = RuleSet::from_selectors(
+        &[
+            "python/exp-minus-one".to_owned(),
+            "python/elapsed-without-perf-counter".to_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+
+    let ids = |set: &RuleSet| -> Vec<&'static str> {
+        let res = xpx::check_source(source, Path::new("example.py"), set);
+        assert!(res.syntax_error.is_none());
+        res.diagnostics.iter().map(|d| d.rule.id).collect()
+    };
+    assert_eq!(ids(&only_exp), ["python/exp-minus-one"]);
+    assert_eq!(ids(&only_elapsed), ["python/elapsed-without-perf-counter"]);
+    assert_eq!(
+        ids(&both),
+        [
+            "python/exp-minus-one",
+            "python/elapsed-without-perf-counter",
+        ]
+    );
+}
+
+#[test]
+fn exp_minus_one_stays_silent_on_adversarial_and_control_modules() {
+    let rule = "exp-minus-one";
+    let pre = "import math\nimport warnings\nimport numpy as np\n";
+    for body in [
+        "def f(bits, a, d):\n    import cmath\n    return {1, 2} - {1}, frozenset({1}) - frozenset(), (bits | 1) - 1, np.exp(a) - 1, cmath.exp(a) - 1, d.exp() - 1\n",
+        "class Sub:\n    def __sub__(self, other): return 0\n    def __rsub__(self, other): return 0\ndef f(x):\n    return Sub() - 1, 1 - Sub()\n",
+        "class Base:\n    def exp(self, x): return x\nclass Child(Base):\n    def exp(self, x): return 42\nclass Proxy:\n    def __getattr__(self, key): return getattr(math, key)\ndef f(x):\n    p = Proxy()\n    return Base().exp(x) - 1, 1 - Child().exp(x), Proxy().exp(x) - 1, p.exp(x) - 1\n",
+        "from m import *\ndef f(x): return math.exp(x) - 1\n",
+        "from math import exp\nfrom m import *\ndef f(x): return exp(x) - 1\n",
+        "def f(math, x): return math.exp(x) - 1\n",
+        "from math import exp\ndef f(exp, x): return exp(x) - 1\n",
+        "def f(x):\n    y = math.exp(x) - 1\n    math = object()\n    return y\n",
+        "def f(x): return 1 - math.exp(x)\ndef change(other):\n    global math\n    math = other\n",
+        "def outer(x):\n    import math\n    def inner(other):\n        nonlocal math\n        math = other\n    return math.exp(x) - 1\n",
+        "def f(flag, x):\n    if flag:\n        import math\n    else:\n        import cmath as math\n    return math.exp(x) - 1\n",
+        "try:\n    from math import exp\nexcept ImportError:\n    def exp(x): return x\ndef f(x): return exp(x) - 1\n",
+        "def f[math](x): return math.exp(x) - 1\n",
+        "from math import exp\ndef f[exp](x): return exp(x) - 1\n",
+        "def f[*math](x): return math.exp(x) - 1\n",
+        "def f[**math](x): return math.exp(x) - 1\n",
+        "class C[math]:\n    v = math.exp(x) - 1\n",
+        "def f(x, xs, float):\n    return (\n        math.exp(x) - True,\n        math.exp(x) - 1j,\n        math.exp(x) - 2,\n        math.exp(x) - float(1),\n        math.exp(x) - (+1),\n        math.exp(x) - (1 + 0),\n        -math.exp(x) - 1,\n        math.exp(*xs) - 1,\n        math.exp(x=x) - 1,\n        math.exp(x, **xs) - 1,\n        math.exp() - 1,\n        math.exp(x, 2) - 1,\n        math.exp(-2) - 1,\n        math.exp(2) - 1,\n        math.exp(+0.5) - 1,\n        1 - math.exp(-0.0),\n        math.log(1 + x),\n    )\n",
+        "def f(x: Foo[math.exp(y) - 1]) -> Bar[1 - math.exp(y)]:\n    z: Annotated[float, math.exp(y) - 1] = 0.0\n    return z\n",
+        "type Alias = Foo[math.exp(x) - 1]\ndef f[T: Foo[math.exp(x) - 1]](a: T): return a\n",
+        "def f(x):\n    return t\"{math.exp(x) - 1}\", t\"{1 - math.exp(x)}\", f\"{math.exp(x) - 1=}\", f\"{g(1 - math.exp(x))=}\", f\"{x:{math.exp(x) - 1=}}\"\n",
+    ] {
+        let source = format!("{pre}{body}");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for source in [
+        "def f(x): return math.exp(x) - 1\n",
+        "def f(x): return exp(x) - 1\n",
+        "from . import math\ndef f(x): return math.exp(x) - 1\n",
+        "math = object()\nclass C:\n    if flag:\n        import math\n    v = math.exp(x) - 1\n",
+        "from __future__ import annotations\nimport math\nx: Foo[math.exp(y) - 1]\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}
