@@ -1283,33 +1283,96 @@ fn wildcard_import() {
 #[test]
 fn test_suppressed_health_check() {
     let rule_set = rules("test-suppressed-health-check");
-    let test_file = Path::new("tests/test_sample.py");
-    for src in [
-        "@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])\ndef test_a(): pass\n",
-        "@settings(deadline=None, suppress_health_check=[hypothesis.HealthCheck.differing_executors])\ndef test_b(): pass\n",
-        "@settings(suppress_health_check=list(HealthCheck))\ndef test_c(): pass\n",
-        "@settings(suppress_health_check=HealthCheck.all())\ndef test_d(): pass\n",
+    let path = Path::new("tests/test_sample.py");
+    let source = "import hypothesis as h
+from hypothesis import HealthCheck as HC, settings as cfg
+@cfg(deadline=None, suppress_health_check=[HC.function_scoped_fixture], max_examples=10)
+def test_a(): pass
+h.settings(suppress_health_check=(h.HealthCheck.differing_executors,))
+cfg(suppress_health_check={HC.differing_executors, HC.function_scoped_fixture})
+cfg(suppress_health_check=[HC.function_scoped_fixture, HC.too_slow])
+";
+    let result = xpx::check_source(source, path, &rule_set);
+    assert_eq!(result.diagnostics.len(), 4);
+    let range = result.diagnostics[0].range;
+    assert_eq!(
+        &source[usize::from(range.start())..usize::from(range.end())],
+        "suppress_health_check=[HC.function_scoped_fixture]"
+    );
+    assert_eq!(
+        apply_fixes(source, &result.diagnostics, false),
+        (source.to_owned(), 0)
+    );
+    let (out, applied) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(applied, 3);
+    assert_eq!(
+        out,
+        "import hypothesis as h
+from hypothesis import HealthCheck as HC, settings as cfg
+@cfg(deadline=None, max_examples=10)
+def test_a(): pass
+h.settings()
+cfg()
+cfg(suppress_health_check=[HC.function_scoped_fixture, HC.too_slow])
+"
+    );
+    let remaining = xpx::check_source(&out, path, &rule_set);
+    assert_eq!(remaining.diagnostics.len(), 1);
+    assert_eq!(apply_fixes(&out, &remaining.diagnostics, true).1, 0);
+    assert!(
+        xpx::check_source(source, Path::new("app.py"), &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn suppressed_health_check_warns_without_removing_other_checks() {
+    let rule_set = rules("test-suppressed-health-check");
+    for args in [
+        "suppress_health_check=list(HC)",
+        "suppress_health_check=HC.all()",
+        "suppress_health_check=[HC.differing_executors, *others]",
+        "suppress_health_check=(unknown, HC.function_scoped_fixture)",
+        "suppress_health_check=[HC.function_scoped_fixture, # reason\n]",
+        "*args, suppress_health_check=[HC.function_scoped_fixture]",
+        "suppress_health_check=[HC.function_scoped_fixture], **kwargs",
     ] {
-        let res = xpx::check_source(src, test_file, &rule_set);
-        assert_eq!(res.diagnostics.len(), 1, "{src}");
-        let (out, applied) = apply_fixes(src, &res.diagnostics, true);
-        assert_eq!(applied, 1, "{src}");
-        assert!(!out.contains("suppress_health_check"), "{out}");
+        let source =
+            format!("from hypothesis import HealthCheck as HC, settings\nsettings({args})\n");
+        let result = xpx::check_source(&source, Path::new("test_config.py"), &rule_set);
+        assert_eq!(result.diagnostics.len(), 1, "{source}");
+        assert!(result.diagnostics[0].fix.is_none(), "{source}");
     }
-    // Non-correctness health checks and non-test paths are ignored.
-    let ok = "@settings(suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])\ndef test_ok(): pass\n";
-    assert!(
-        xpx::check_source(ok, test_file, &rule_set)
-            .diagnostics
-            .is_empty()
-    );
-    let non_test =
-        "@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])\ndef f(): pass\n";
-    assert!(
-        xpx::check_source(non_test, Path::new("app.py"), &rule_set)
-            .diagnostics
-            .is_empty()
-    );
+}
+
+#[test]
+fn suppressed_health_check_ignores_unrelated_and_ambiguous_calls() {
+    let rule_set = rules("test-suppressed-health-check");
+    for body in [
+        "configure(suppress_health_check=[HealthCheck.differing_executors])",
+        "class HealthCheck: function_scoped_fixture = 'custom'\nsettings(suppress_health_check=[HealthCheck.function_scoped_fixture])",
+        "def f(settings): settings(suppress_health_check=[HealthCheck.differing_executors])",
+        "settings = configure\nsettings(suppress_health_check=[HealthCheck.differing_executors])",
+        "from compat import *\nsettings(suppress_health_check=list(HealthCheck))",
+        "def f(list): settings(suppress_health_check=list(HealthCheck))",
+        "def change():\n    global list\n    list = custom\ndef test(): settings(suppress_health_check=list(HealthCheck))",
+        "from compat import *\ndef test():\n    from hypothesis import HealthCheck, settings\n    settings(suppress_health_check=list(HealthCheck))",
+        "settings(suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])",
+        "settings(suppress_health_check=checks)",
+        "settings(suppress_health_check=[HealthCheck.differing_executors] if flag else [])",
+        "settings(suppress_health_check=frozenset({HealthCheck.differing_executors}))",
+        "settings(suppress_health_check={HealthCheck.differing_executors: True})",
+        "settings(suppress_health_check=[HealthCheck.differing_executors | mask])",
+        "settings(suppress_health_check=[HealthCheck.all()])",
+        "settings(suppress_health_check=HealthCheck.all(1))",
+        "settings(suppress_health_check=list(*HealthCheck))",
+    ] {
+        let source = format!("from hypothesis import HealthCheck, settings\n{body}\n");
+        let result = xpx::check_source(&source, Path::new("test_config.py"), &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert!(result.diagnostics.is_empty(), "{source}");
+    }
 }
 
 #[test]
