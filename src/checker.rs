@@ -13,7 +13,7 @@ use ruff_python_semantic::{
     BindingId, BindingKind, Imported, ScopeId, ScopeKind, SemanticModel, SemanticModelFlags,
 };
 use ruff_source_file::LineIndex;
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::Config;
@@ -32,6 +32,13 @@ pub(crate) struct ModuleInput<'a> {
     pub tokens: &'a Tokens,
 }
 
+#[derive(Clone, Copy)]
+struct CachedSingleRootImport {
+    sample_binding: BindingId,
+    all_unconditional: bool,
+    earliest_stmt_end: Option<TextSize>,
+}
+
 pub struct Checker<'a> {
     source: &'a str,
     tokens: &'a Tokens,
@@ -41,6 +48,7 @@ pub struct Checker<'a> {
     indexer: OnceCell<Indexer>,
     stylist: OnceCell<Stylist<'a>>,
     enables_metadata_routing: OnceCell<bool>,
+    pub(crate) multiprocessing_cache: OnceCell<rules::multiprocessing::ModuleCache>,
     semantic: SemanticModel<'a>,
     scope_for_range: FxHashMap<TextRange, ScopeId>,
     non_assign_names: FxHashSet<&'a str>,
@@ -54,6 +62,8 @@ pub struct Checker<'a> {
     rule_set: &'a RuleSet,
     config: &'a Config,
     first_declaration_cache: FxHashMap<(ScopeId, &'a str), Option<TextRange>>,
+    single_root_import_cache: RefCell<FxHashMap<BindingId, Option<CachedSingleRootImport>>>,
+    pub(crate) class_binding_end_cache: RefCell<FxHashMap<BindingId, Option<TextSize>>>,
     active_type_params: Vec<(ScopeId, &'a str)>,
     function_signature_tp_start: Option<usize>,
     loop_depth: u32,
@@ -126,6 +136,7 @@ impl<'a> Checker<'a> {
             indexer: OnceCell::new(),
             stylist: OnceCell::new(),
             enables_metadata_routing: OnceCell::new(),
+            multiprocessing_cache: OnceCell::new(),
             semantic: build.semantic,
             scope_for_range: build.scope_for_range,
             non_assign_names: build.non_assign_names,
@@ -139,6 +150,8 @@ impl<'a> Checker<'a> {
             rule_set,
             config,
             first_declaration_cache: FxHashMap::default(),
+            single_root_import_cache: RefCell::default(),
+            class_binding_end_cache: RefCell::default(),
             active_type_params: Vec::new(),
             function_signature_tp_start: None,
             loop_depth: 0,
@@ -222,10 +235,25 @@ impl<'a> Checker<'a> {
         name: &str,
         binding_scope: Option<ScopeId>,
     ) -> bool {
+        self.is_shadowed_by_type_param_in_scope(name, binding_scope, self.semantic.scope_id, None)
+    }
+
+    pub(crate) fn is_shadowed_by_type_param_in_scope(
+        &self,
+        name: &str,
+        binding_scope: Option<ScopeId>,
+        eval_scope: ScopeId,
+        decorated_func: Option<&ruff_python_ast::StmtFunctionDef>,
+    ) -> bool {
+        // A decorator runs before the function's own type parameters become active.
+        let own_params = decorated_func
+            .and_then(|func| func.type_params.as_ref())
+            .map_or(0, |params| params.type_params.len());
         let Some(&(tp_owner_scope, _)) = self
             .active_type_params
             .iter()
             .rev()
+            .skip(own_params)
             .find(|&&(_, tp_name)| tp_name == name)
         else {
             return false;
@@ -234,12 +262,12 @@ impl<'a> Checker<'a> {
             return true;
         };
         if bound_scope == tp_owner_scope {
-            return !(self.semantic.scope_id == bound_scope
+            return !(eval_scope == bound_scope
                 && matches!(self.semantic.scopes[bound_scope].kind, ScopeKind::Class(_)));
         }
         // Check whether `bound_scope` lies strictly inside `tp_owner_scope` along the current
         // scope chain; if so, the inner lexical binding shadows the type parameter.
-        for ancestor in self.semantic.scopes.ancestor_ids(self.semantic.scope_id) {
+        for ancestor in self.semantic.scopes.ancestor_ids(eval_scope) {
             if ancestor == bound_scope {
                 return false;
             }
@@ -383,6 +411,11 @@ impl<'a> Checker<'a> {
         self.scope_for_range.get(&range).copied()
     }
 
+    /// The scope where the expression being resolved runs, including assignment origins.
+    pub(crate) fn evaluation_scope(&self) -> ScopeId {
+        self.eval_scope.get().unwrap_or(self.semantic.scope_id)
+    }
+
     /// Evaluate `f` with `eval_scope` temporarily bound to `scope_id`.
     pub fn with_eval_scope<R>(&self, scope_id: ScopeId, f: impl FnOnce() -> R) -> R {
         let prev = self.eval_scope.replace(Some(scope_id));
@@ -405,7 +438,7 @@ impl<'a> Checker<'a> {
     /// bodies execute sequentially and use the recorded point-in-time `resolve_name` binding.
     fn resolve_effective_binding(&self, name: &ruff_python_ast::ExprName) -> Option<BindingId> {
         let s = name.id.as_str();
-        let active_scope = self.eval_scope.get().unwrap_or(self.semantic.scope_id);
+        let active_scope = self.evaluation_scope();
         for sid in self.semantic.scopes.ancestor_ids(active_scope) {
             let scope = &self.semantic.scopes[sid];
             match scope.kind {
@@ -433,10 +466,112 @@ impl<'a> Checker<'a> {
 
     /// Returns `true` if every binding of `expr`'s head identifier in its owning scope resolves to
     /// an import rooted at `root_module` (guarding against competing/conditional imports, star
-    /// imports, or loop-carried local shadowing).
+    /// imports, or loop-carried local shadowing). Cached per `(owning_scope, name)` so repeated
+    /// imports and calls run in O(1) amortized time.
     #[must_use]
     pub fn resolves_unambiguously_to_module(&self, expr: &Expr, root_module: &str) -> bool {
-        self.resolves_unambiguously_to_any_module(expr, &[root_module])
+        if root_module == "builtins" {
+            return self.resolves_unambiguously_to_any_module(expr, &[root_module]);
+        }
+        self.cached_single_root_import(expr, root_module).is_some()
+    }
+
+    /// Returns `(owning_scope, earliest_import_end)` when every binding of `expr`'s head
+    /// identifier in its owning scope is an unconditional import rooted at `root_module` with a
+    /// consistent imported member (O(1) amortized via [`Self::single_root_import_cache`]).
+    #[must_use]
+    pub fn unconditional_module_import_end(
+        &self,
+        expr: &Expr,
+        root_module: &str,
+    ) -> Option<(ScopeId, TextSize)> {
+        let (scope, info) = self.cached_single_root_import(expr, root_module)?;
+        info.all_unconditional
+            .then_some(info.earliest_stmt_end)
+            .flatten()
+            .map(|end| (scope, end))
+    }
+
+    fn cached_single_root_import(
+        &self,
+        expr: &Expr,
+        root_module: &str,
+    ) -> Option<(ScopeId, CachedSingleRootImport)> {
+        let head = expr_head_name(expr)?;
+        let bid = self.resolve_effective_binding(head)?;
+        let owning_scope = self.semantic.binding(bid).scope;
+        let latest_bid = self.semantic.scopes[owning_scope].get(head.id.as_str())?;
+        let cached = if let Some(&entry) = self.single_root_import_cache.borrow().get(&latest_bid) {
+            entry
+        } else {
+            let entry = self.compute_single_root_import(owning_scope, head.id.as_str());
+            self.single_root_import_cache
+                .borrow_mut()
+                .insert(latest_bid, entry);
+            entry
+        }?;
+        let sample = self
+            .semantic
+            .binding(cached.sample_binding)
+            .as_any_import()?;
+        (sample.qualified_name().segments().first() == Some(&root_module))
+            .then_some((owning_scope, cached))
+    }
+
+    fn compute_single_root_import(
+        &self,
+        owning_scope: ScopeId,
+        name: &str,
+    ) -> Option<CachedSingleRootImport> {
+        if self.semantic.scopes[owning_scope].uses_star_imports()
+            || self.externally_rebound(owning_scope, name)
+        {
+            return None;
+        }
+        let mut expected: Option<(BindingId, bool, ruff_python_semantic::AnyImport<'_, 'a>)> = None;
+        let mut all_unconditional = true;
+        let mut earliest_stmt_end: Option<TextSize> = None;
+        let mut all_have_stmts = true;
+
+        for candidate_id in self.semantic.scopes[owning_scope].get_all(name) {
+            let b = self.semantic.binding(candidate_id);
+            if matches!(b.kind, BindingKind::Annotation) {
+                continue;
+            }
+            if self.semantic.rebinding_scopes(candidate_id).is_some() {
+                return None;
+            }
+            let import = b.as_any_import()?;
+            let segments = import.qualified_name().segments();
+            let root = *segments.first()?;
+            let is_submodule = matches!(b.kind, BindingKind::SubmoduleImport(_));
+            let tail: &[&str] = if is_submodule { &[] } else { &segments[1..] };
+            if let Some((_, prev_sub, ref prev_import)) = expected {
+                let prev_segments = prev_import.qualified_name().segments();
+                let prev_tail: &[&str] = if prev_sub { &[] } else { &prev_segments[1..] };
+                if prev_segments.first() != Some(&root) || prev_tail != tail {
+                    return None;
+                }
+            } else {
+                expected = Some((candidate_id, is_submodule, import));
+            }
+            if let Some(stmt) = b.statement(&self.semantic) {
+                all_unconditional &=
+                    crate::edits::is_unconditional_in_scope(self, owning_scope, stmt);
+                earliest_stmt_end =
+                    Some(earliest_stmt_end.map_or(stmt.end(), |prev| prev.min(stmt.end())));
+            } else {
+                all_unconditional = false;
+                all_have_stmts = false;
+            }
+        }
+
+        let (sample_binding, _, _) = expected?;
+        Some(CachedSingleRootImport {
+            sample_binding,
+            all_unconditional,
+            earliest_stmt_end: all_have_stmts.then_some(earliest_stmt_end).flatten(),
+        })
     }
 
     /// Returns the earliest eligible variable declaration range for `(scope_id, name)`, cached

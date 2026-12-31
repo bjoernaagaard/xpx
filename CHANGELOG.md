@@ -4,6 +4,27 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
+### Added
+
+- 16 new rules across 6 new library packs (`aiohttp`, `asyncio`, `dask`, `joblib`, `multiprocessing`, `numba`) plus `python` and `scipy`, bringing the catalog to **645 domain rules across 48 active packs** plus 2 inline suppression checks (647 total):
+  - `python`: `python/any-eq-to-in`, `python/int-math-sqrt`, `python/list-slice-on-iterator`, `python/list-wrapped-dict-view`.
+  - `scipy`: `scipy/sparse-matrix-star-matmul`.
+  - `asyncio` (new pack): `asyncio/run-in-async`, `asyncio/unawaited-gather`.
+  - `aiohttp` (new pack): `aiohttp/unclosed-client-session`, `aiohttp/client-session-in-loop`.
+  - `dask` (new pack): `dask/apply-axis-0-unsupported`.
+  - `joblib` (new pack): `joblib/undelayed-parallel-call`.
+  - `numba` (new pack): `numba/prange-without-parallel`.
+  - `multiprocessing` (new pack): `multiprocessing/unmanaged-pool`, `multiprocessing/unused-pool`, `multiprocessing/pool-without-main-guard`, `multiprocessing/join-before-queue-get`.
+
+### Changed
+
+- Extended `python/elapsed-without-perf-counter` to detect saved two-endpoint wall-clock timings (`t1 = time.time(); ...; t2 = time.time(); t2 - t1`).
+- Extended `pandas/row-loop` to detect `range(df.shape[0])` loops with eager row loads while skipping deferred annotations and generator bodies.
+- Extended `sklearn/vectorizer-fit-then-transform` to cover `DictVectorizer` with conservative mutation/alias guards.
+- Added shared `Checker` caches (`single_root_import_cache`, `class_binding_end_cache`) and shared `rules` helpers (`unique_eager_binding`, `is_pure_literal`) to keep repeated imports and class-scope checks O(1) amortized.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added
@@ -158,7 +179,8 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 - `feature-engineering` (3 rules) and `time-series` (5 rules) workflow packs remain empty stubs pending a decision on import gating.
 - `python/source-derived-name` requires project-level `[tool.xpd.references]` configuration and remains unregistered in `0.1.0`.
 
-[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/bjoernaagaard/xpx/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/bjoernaagaard/xpx/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/bjoernaagaard/xpx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/bjoernaagaard/xpx/compare/v0.3.1...v0.4.0

@@ -1,3 +1,4 @@
+pub mod any_eq_to_in;
 pub mod catch_warnings_action;
 pub mod citation_outside_references;
 pub mod comprehension_among_arguments;
@@ -20,8 +21,11 @@ pub mod hasattr_probe;
 pub mod id_without_newtype;
 pub mod import_alias;
 pub mod import_side_effect;
+pub mod int_math_sqrt;
 pub mod interpolated_key;
 pub mod json_without_type;
+pub mod list_slice_on_iterator;
+pub mod list_wrapped_dict_view;
 pub mod mock_return_echo;
 pub mod module_getattr_shim;
 pub mod module_private_name;
@@ -50,15 +54,23 @@ pub mod vague_module_name;
 use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Stmt, StmtFor};
-use ruff_python_semantic::ScopeKind;
+use ruff_python_ast::{
+    Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator, ParameterWithDefault,
+    Parameters, Stmt, StmtFor, UnaryOp,
+};
+use ruff_python_semantic::{Binding, BindingId, BindingKind, Modules, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::checker::Checker;
+use crate::checker::{Checker, expr_head_name};
+use crate::edits::{has_class_scope_name_collision, is_unconditional_in_scope};
 use crate::registry::{FixSafety, RuleMeta};
-use crate::rules::{current_suite, last_identifier, lists_every_argument};
+use crate::rules::{
+    ambiguous_class_binding, current_suite, is_integer_literal, is_unshadowed_builtin,
+    last_identifier, lists_every_argument,
+};
 
 pub const RULES: &[&RuleMeta] = &[
+    &any_eq_to_in::RULE,
     &catch_warnings_action::RULE,
     &citation_outside_references::RULE,
     &comprehension_among_arguments::RULE,
@@ -81,8 +93,11 @@ pub const RULES: &[&RuleMeta] = &[
     &id_without_newtype::RULE,
     &import_alias::RULE,
     &import_side_effect::RULE,
+    &int_math_sqrt::RULE,
     &interpolated_key::RULE,
     &json_without_type::RULE,
+    &list_slice_on_iterator::RULE,
+    &list_wrapped_dict_view::RULE,
     &mock_return_echo::RULE,
     &module_getattr_shim::RULE,
     &module_private_name::RULE,
@@ -281,8 +296,13 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         Expr::ListComp(_) | Expr::SetComp(_) | Expr::Generator(_) | Expr::DictComp(_) => {
             check_comprehension(checker, expr);
         }
-        Expr::Subscript(sub) if checker.is_rule_enabled(&dict_str_any::RULE) => {
-            dict_str_any::check(checker, sub);
+        Expr::Subscript(sub) => {
+            if checker.is_rule_enabled(&dict_str_any::RULE) {
+                dict_str_any::check(checker, sub);
+            }
+            if checker.is_rule_enabled(&list_slice_on_iterator::RULE) {
+                list_slice_on_iterator::check(checker, sub);
+            }
         }
         Expr::Dict(dict)
             if dict.items.iter().any(|i| i.key.is_none())
@@ -297,12 +317,17 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         {
             dual_key_fallback::check(checker, expr);
         }
-        Expr::Compare(c)
-            if matches!(c.ops.as_ref(), [ruff_python_ast::CmpOp::Is])
-                && checker.is_rule_enabled(&parameter_alias::RULE) =>
-        {
-            parameter_alias::check(checker, expr);
-        }
+        Expr::Compare(c) => match c.ops.as_ref() {
+            [ruff_python_ast::CmpOp::Is] if checker.is_rule_enabled(&parameter_alias::RULE) => {
+                parameter_alias::check(checker, expr);
+            }
+            [ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn]
+                if checker.is_rule_enabled(&list_wrapped_dict_view::RULE) =>
+            {
+                list_wrapped_dict_view::check(checker, c);
+            }
+            _ => {}
+        },
         Expr::If(_) | Expr::BoolOp(_) => {
             if checker.is_rule_enabled(&parameter_alias::RULE) {
                 parameter_alias::check(checker, expr);
@@ -336,6 +361,18 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
 
 #[inline]
 pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if call.arguments.keywords.is_empty()
+        && matches!(call.arguments.args.as_ref(), [Expr::Generator(_)])
+        && checker.is_rule_enabled(&any_eq_to_in::RULE)
+    {
+        any_eq_to_in::check(checker, call);
+    }
+    if (last_identifier(&call.func) == Some("int")
+        || call.func.is_name_expr() && checker.semantic().seen_module(Modules::BUILTINS))
+        && checker.is_rule_enabled(&int_math_sqrt::RULE)
+    {
+        int_math_sqrt::check(checker, call);
+    }
     if checker.is_rule_enabled(&multi_line_call_argument::RULE) {
         multi_line_call_argument::check(checker, call);
     }
@@ -781,4 +818,132 @@ fn rename_references(
             .map(|r| Edit::range_replacement(name.to_owned(), sem.reference(r).range()))
             .collect(),
     )
+}
+
+// Bindings already carry the identifier offset. Avoid rescanning every parameter per use.
+fn bound_parameter<'a>(
+    params: &'a Parameters,
+    binding: &Binding<'_>,
+) -> Option<&'a ParameterWithDefault> {
+    [&params.posonlyargs, &params.args, &params.kwonlyargs]
+        .into_iter()
+        .find_map(|group| {
+            let index = group
+                .binary_search_by_key(&binding.start(), |p| p.name().start())
+                .ok()?;
+            Some(&group[index])
+        })
+}
+
+fn imported(checker: &Checker<'_>, expr: &Expr, module: &str) -> bool {
+    let Some(id) = sole_binding(checker, expr) else {
+        return false;
+    };
+    let binding = checker.semantic().binding(id);
+    checker.resolves_unambiguously_to_module(expr, module)
+        && binding.statement(checker.semantic()).is_some_and(|stmt| {
+            (binding.scope != checker.semantic().scope_id || stmt.end() <= expr.start())
+                && is_unconditional_in_scope(checker, binding.scope, stmt)
+        })
+}
+
+fn is_builtin(checker: &Checker<'_>, expr: &Expr, name: &str) -> bool {
+    is_builtin_any(checker, expr, &[name])
+}
+
+fn is_builtin_any(checker: &Checker<'_>, expr: &Expr, names: &[&str]) -> bool {
+    let Some(qualified) = checker.semantic().resolve_qualified_name(expr) else {
+        return false;
+    };
+    match qualified.segments() {
+        ["", member] if names.contains(member) => {
+            is_unshadowed_builtin(checker, member) && !ambiguous_class_binding(checker, expr)
+        }
+        ["builtins", member] if names.contains(member) => imported(checker, expr, "builtins"),
+        _ => false,
+    }
+}
+
+fn is_int_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
+    let args = &call.arguments;
+    args.len() <= 2
+        && (args.keywords.is_empty() || args.args.len() == 1 && args.find_keyword("base").is_some())
+        && lists_every_argument(args)
+        && is_builtin(checker, &call.func, "int")
+}
+
+// Check only the immediate shape, even when many uses share the same initializer.
+fn contradicts_int(checker: &Checker<'_>, value: &Expr) -> bool {
+    match value {
+        Expr::BinOp(op) => {
+            op.op == Operator::Div
+                || (op.op == Operator::Pow
+                    && matches!(&*op.right, Expr::UnaryOp(u) if u.op == UnaryOp::USub))
+        }
+        Expr::UnaryOp(op) => op.operand.is_literal_expr() && !is_integer_literal(&op.operand),
+        Expr::Call(call) => is_builtin(checker, &call.func, "float"),
+        Expr::FString(_) | Expr::TString(_) => true,
+        _ => value.is_literal_expr() && !is_integer_literal(value),
+    }
+}
+
+fn sole_binding(checker: &Checker<'_>, expr: &Expr) -> Option<BindingId> {
+    let head = expr_head_name(expr)?;
+    let name = &head.id;
+    let sem = checker.semantic();
+    let id = sem.resolve_name(head)?;
+    let binding = sem.binding(id);
+    let scope = &sem.scopes[binding.scope];
+    // A preloaded builtin or a bare declaration is not a competing assignment.
+    if let Some(previous) = scope.shadowed_binding(id) {
+        match sem.binding(previous).kind {
+            BindingKind::Builtin => {}
+            BindingKind::Annotation
+                if matches!(binding.statement(sem), Some(Stmt::Assign(_)))
+                    && scope.shadowed_binding(previous).is_none() => {}
+            _ => return None,
+        }
+    }
+    (sem.lookup_symbol(name).binding_id() == Some(id)
+        && sem.rebinding_scopes(id).is_none()
+        && !checker.externally_rebound(binding.scope, name)
+        && !checker.is_shadowed_by_active_type_param(name, Some(binding.scope))
+        && !has_class_scope_name_collision(sem, name)
+        && !ambiguous_class_binding(checker, expr))
+    .then_some(id)
+}
+
+fn range_iter<'a>(checker: &Checker<'a>, binding: &Binding<'a>) -> Option<&'a Expr> {
+    let sem = checker.semantic();
+    let generators: &[Comprehension] = match sem.expression(binding.source?) {
+        Some(Expr::ListComp(c)) => &c.generators,
+        Some(Expr::SetComp(c)) => &c.generators,
+        Some(Expr::DictComp(c)) => &c.generators,
+        Some(Expr::Generator(c)) => &c.generators,
+        _ => {
+            let Stmt::For(stmt) = binding.statement(sem)? else {
+                return None;
+            };
+            return (!stmt.is_async && stmt.target.range() == binding.range())
+                .then_some(&stmt.iter);
+        }
+    };
+    let index = generators
+        .binary_search_by_key(&binding.start(), |g| g.target.start())
+        .ok()?;
+    let generator = &generators[index];
+    (!generator.is_async && generator.target.range() == binding.range()).then_some(&generator.iter)
+}
+
+fn range_bounds<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<(&'a Expr, Option<&'a Expr>)> {
+    let call = expr.as_call_expr()?;
+    let bounds = match call.arguments.args.as_ref() {
+        [stop] => (stop, None),
+        [start, stop] | [start, stop, _] => (stop, Some(start)),
+        _ => return None,
+    };
+    (call.arguments.keywords.is_empty()
+        && lists_every_argument(&call.arguments)
+        && is_builtin(checker, &call.func, "range"))
+    .then_some(bounds)
 }

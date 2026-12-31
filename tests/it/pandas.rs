@@ -6333,6 +6333,142 @@ fn row_loop() {
 }
 
 #[test]
+fn row_loop_shape_zero() {
+    let rule = "row-loop";
+    let expected_msg = "A loop over row numbers runs Python once per row. Compute on whole \
+        columns instead, such as df[\"a\"] * df[\"w\"].";
+    let spec_pos = "def rows(frame: pd.DataFrame, fit):\n    out = []\n    for i in range(frame.shape[0]):\n        row = frame.iloc[i]\n        out.append(fit(row))\n    return out";
+    let full_source = format!("{IMPORTS}{spec_pos}\n");
+    let diags = check(rule, &full_source);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].rule.severity, Severity::Warning);
+    assert_eq!(diags[0].message, expected_msg);
+    assert!(diags[0].fix.is_none());
+    let span = &full_source[usize::from(diags[0].range.start())..usize::from(diags[0].range.end())];
+    assert_eq!(
+        span,
+        "for i in range(frame.shape[0]):\n        row = frame.iloc[i]\n        out.append(fit(row))"
+    );
+
+    for line in [
+        "ms = []\nfor row_idx in range(df.shape[0]):\n    row = df.iloc[row_idx]\n    ms.append(ols_lstsq(row))\nresults = pd.Series(ms)",
+        "for i in range(df.shape[0]):\n    total += df.iloc[i][\"a\"]",
+        "out = []\nfor i in range(df.shape[0]):\n    out.append(df.iloc[i][\"a\"])",
+        "for i in range(df.shape[0]):\n    val = df.loc[i, \"a\"]",
+        "for i in range(df.shape[0]):\n    val = df.at[i, \"a\"]",
+        "for i in range(df.shape[0]):\n    val = df.iat[i, 0]",
+        "for i in range(df.shape[0]):\n    val = df.loc[df.index[i], \"a\"]",
+        "for i in range(self.df.shape[0]):\n    row = self.df.iloc[i]",
+        "for i in range(df.shape[0]):\n    df.iloc[i] = df.iloc[i] + 1",
+        "for i in range(df.shape[0]):\n    vals = [df.iloc[i, j] for j in range(3)]",
+        "def f(df):\n    for i in range(df.shape[0]):\n        vals = [df.iloc[i, j] for j in range(3)]",
+        "from builtins import range as rng\nfor i in rng(df.shape[0]):\n    row = df.iloc[i]",
+        "import builtins as bi\nfor i in bi.range(df.shape[0]):\n    row = df.iloc[i]",
+        "from builtins import range\nfor i in range(df.shape[0]):\n    row = df.iloc[i]",
+    ] {
+        assert_manual(rule, line);
+    }
+
+    for line in [
+        // Non-zero or non-int-literal shape indices and multi-arg range
+        "for i in range(df.shape[1]):\n    row = df.iloc[i]",
+        "for i in range(df.shape[0.0]):\n    row = df.iloc[i]",
+        "for i in range(df.shape[False]):\n    row = df.iloc[i]",
+        "for i in range(df.shape[-0]):\n    row = df.iloc[i]",
+        "for i in range(0, df.shape[0]):\n    row = df.iloc[i]",
+        // Plain double subscripting (could be NumPy)
+        "for i in range(arr.shape[0]):\n    for j in range(3):\n        total += arr[i][j]",
+        "for i in range(df.shape[0]):\n    total += df[\"a\"][i]",
+        // Different receiver
+        "for i in range(df.shape[0]):\n    row = other.iloc[i]",
+        // Store-only / delete targets
+        "for i in range(df.shape[0]):\n    df.iloc[i] = 1",
+        "for i in range(df.shape[0]):\n    df.loc[i, \"a\"] = 1",
+        "for i in range(df.shape[0]):\n    df.at[i, \"a\"] = 1",
+        "for i in range(df.shape[0]):\n    df.iat[i, 0] = 1",
+        "for i in range(df.shape[0]):\n    df.iloc[i] += 1",
+        "for i in range(df.shape[0]):\n    del df.iloc[i]",
+        // Fixed index, column index, or boolean mask
+        "for i in range(df.shape[0]):\n    row = df.iloc[0]",
+        "for i in range(df.shape[0]):\n    row = df.loc[k, \"a\"]",
+        "for i in range(df.shape[0]):\n    col = df.iloc[:, i]",
+        "for i in range(df.shape[0]):\n    val = df.iat[0, i]",
+        "for i in range(df.shape[0]):\n    sub = df.loc[df[\"a\"] == i]",
+        // Comprehensions preserve existing RowKind::Number behavior
+        "x = [df.iloc[i] for i in range(df.shape[0])]",
+        // Shadowed / wildcard / PEP 695 / rebound `range`
+        "def f(df):\n    range = custom\n    for i in range(df.shape[0]):\n        row = df.iloc[i]",
+        "def f(df):\n    for i in range(df.shape[0]):\n        row = df.iloc[i]\n    range = custom",
+        "from compat import *\nfor i in range(df.shape[0]):\n    row = df.iloc[i]",
+        "def f[range](df):\n    for i in range(df.shape[0]):\n        row = df.iloc[i]",
+        "from builtins import range as rng\ndef mutate():\n    global rng\n    rng = custom\nfor i in rng(df.shape[0]):\n    row = df.iloc[i]",
+        "from builtins import range as R\ndef f[R](df):\n    for i in R(df.shape[0]):\n        row = df.iloc[i]",
+        "class C:\n    from builtins import range as __rng\n    def m(self, df):\n        for i in __rng(df.shape[0]):\n            row = df.iloc[i]",
+        // Shadowed or rebound loop variable, deferred bodies, receiver shadowing/rebinding, and non-repeatable receivers
+        "for i in range(df.shape[0]):\n    i = 0\n    row = df.iloc[i]",
+        "for i in range(df.shape[0]):\n    for i in range(3):\n        row = df.iloc[i]",
+        "for i in range(df.shape[0]):\n    vals = [df.iloc[i] for i in range(3)]",
+        "for i in range(df.shape[0]):\n    fn = lambda: df.iloc[i]",
+        "for i in range(df.shape[0]):\n    fn = lambda i: df.iloc[i]",
+        "for i in range(df.shape[0]):\n    def helper():\n        return df.iloc[i]",
+        "for i in range(df.shape[0]):\n    def helper(i):\n        return df.iloc[i]",
+        "for i in range(df.shape[0]):\n    vals = [df.iloc[i] for df in others]",
+        "def f(df, others):\n    for i in range(df.shape[0]):\n        vals = [df.iloc[i] for df in others]",
+        "def f(df, other):\n    for i in range(df.shape[0]):\n        df = other\n        row = df.iloc[i]",
+        "for i in range(frames[k].shape[0]):\n    vals = [frames[k].iloc[i] for k in keys]",
+        "for i in range(next(frames).shape[0]):\n    row = next(frames).iloc[i]",
+    ] {
+        assert_clean(rule, line);
+    }
+
+    // Test path suppression preserved on shape[0]
+    let rules = RuleSet::from_selectors(&["pandas/row-loop".to_string()], &[]).unwrap();
+    let test_src = format!("{IMPORTS}for i in range(df.shape[0]):\n    row = df.iloc[i]\n");
+    let result = xpx::check_source(&test_src, Path::new("tests/test_rows.py"), &rules);
+    assert!(result.diagnostics.is_empty());
+}
+
+#[test]
+fn row_loop_shape_reads_at_creation_or_consumption() {
+    let rule = "row-loop";
+    let in_loop = |body: &str| format!("for i in range(df.shape[0]):\n    {body}");
+    for body in [
+        "pending.append(lambda row=df.iloc[i]: row)",
+        "def save(row=df.iloc[i]): return row",
+        "values = [*(df.iloc[i, j] for j in cols)]",
+        "pending.append((v for v in df.iloc[i]))",
+        "for v in (df.iloc[i, j] for j in cols): print(v)",
+        "values = [v for v in (df.iloc[i, j] for j in cols)]",
+        "s = sum((df.iloc[i, j] for j in cols), 0)",
+    ] {
+        assert_manual(rule, &in_loop(body));
+    }
+    for consumer in [
+        "sum", "all", "any", "list", "tuple", "sorted", "max", "next",
+    ] {
+        assert_manual(
+            rule,
+            &in_loop(&format!("values = {consumer}(df.iloc[i, j] for j in cols)")),
+        );
+    }
+    for body in [
+        "pending.append((df.iloc[i, j] for j in cols))",
+        "values = (j for j in cols if df.iloc[i, j])",
+        "values = (v for j in cols for v in df.iloc[i])",
+        "pending.append(lambda: sum(df.iloc[i, j] for j in cols))",
+        "values = list((df.iloc[i, j] for j in cols) for _ in batches)",
+        "values = sum(df.iloc[i, j] for i, j in pairs)",
+        "values = map(str, (df.iloc[i, j] for j in cols))",
+    ] {
+        assert_clean(rule, &in_loop(body));
+    }
+    assert_clean(
+        rule,
+        "def save(df, sum):\n    for i in range(df.shape[0]):\n        sum(df.iloc[i, j] for j in cols)",
+    );
+}
+
+#[test]
 fn row_window_on_uneven_times() {
     let rule = "row-window-on-uneven-times";
     for line in [

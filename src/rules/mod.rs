@@ -4,12 +4,14 @@ use ruff_python_ast::helpers::{any_over_expr, map_callable};
 use ruff_python_ast::name::UnqualifiedName;
 use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::{
-    ArgOrKeyword, Arguments, CmpOp, Decorator, Expr, ExprAttribute, ExprCall, Number, Stmt, UnaryOp,
+    ArgOrKeyword, Arguments, CmpOp, Decorator, Expr, ExprAttribute, ExprCall, ExprName, Number,
+    Stmt, UnaryOp,
 };
-use ruff_python_semantic::{Scope, ScopeId};
+use ruff_python_semantic::{BindingId, BindingKind, Scope, ScopeId};
 use ruff_text_size::Ranged;
 
-use crate::checker::Checker;
+use crate::checker::{Checker, expr_head_name};
+use crate::edits::{has_class_scope_name_collision, is_unconditional_in_scope};
 use crate::registry::define_packs;
 
 define_packs!(rules);
@@ -167,6 +169,20 @@ fn has_only_literals(arguments: &Arguments) -> bool {
             .all(|keyword| keyword.arg.is_some() && keyword.value.is_literal_expr())
 }
 
+/// Returns `true` for a scalar literal or a container (`list`, `tuple`, `set`, `dict`)
+/// built recursively from pure literals without unpacking.
+fn is_pure_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::List(list) => list.elts.iter().all(is_pure_literal),
+        Expr::Tuple(tuple) => tuple.elts.iter().all(is_pure_literal),
+        Expr::Set(set) => set.elts.iter().all(is_pure_literal),
+        Expr::Dict(dict) => dict.items.iter().all(|item| {
+            item.key.as_ref().is_some_and(is_pure_literal) && is_pure_literal(&item.value)
+        }),
+        _ => crate::edits::is_scalar_literal(expr),
+    }
+}
+
 /// Returns `false` for a call with `*args` or `**kwargs`, which can hold any argument.
 fn lists_every_argument(arguments: &Arguments) -> bool {
     !arguments.iter_source_order().any(ArgOrKeyword::is_variadic)
@@ -314,28 +330,108 @@ fn extract_fit_stmt(stmt: &Stmt) -> Option<(&str, &ExprCall, Option<&ExprCall>)>
 /// enclosing functions. Trust only direct assignments and imports that
 /// completed before the use, including when the use is on an assignment RHS.
 fn ambiguous_class_binding(checker: &Checker<'_>, expr: &Expr) -> bool {
-    use ruff_python_ast::name::UnqualifiedName;
-    use ruff_python_semantic::BindingKind;
-    let semantic = checker.semantic();
-    let scope = semantic.current_scope();
-    let ruff_python_semantic::ScopeKind::Class(class) = scope.kind else {
+    let sem = checker.semantic();
+    if !sem.current_scope().kind.is_class() {
+        return false;
+    }
+    let Some(head) = expr_head_name(expr) else {
         return false;
     };
-    let Some(path) = UnqualifiedName::from_expr(expr) else {
+    let Some(latest_id) = sem.current_scope().get(&head.id) else {
         return false;
     };
-    let Some(head) = path.segments().first() else {
-        return false;
-    };
-    scope.get_all(head).any(|id| {
-        let binding = semantic.binding(id);
-        if !matches!(binding.kind, BindingKind::Assignment) && binding.as_any_import().is_none() {
-            return true;
+    let max_end = if let Some(&cached) = checker.class_binding_end_cache.borrow().get(&latest_id) {
+        cached
+    } else {
+        let mut max_end = Some(ruff_text_size::TextSize::new(0));
+        for id in sem.current_scope().get_all(&head.id) {
+            let binding = sem.binding(id);
+            let direct = matches!(binding.kind, BindingKind::Assignment)
+                || binding.as_any_import().is_some();
+            let stmt_end = binding
+                .statement(sem)
+                .filter(|stmt| direct && is_unconditional_in_scope(checker, binding.scope, stmt))
+                .map(Ranged::end);
+            match (max_end, stmt_end) {
+                (Some(prev), Some(end)) => max_end = Some(prev.max(end)),
+                _ => {
+                    max_end = None;
+                    break;
+                }
+            }
         }
-        binding.statement(semantic).is_none_or(|stmt| {
-            stmt.end() > expr.start() || EnclosingSuite::new(&class.body, stmt.into()).is_none()
+        checker
+            .class_binding_end_cache
+            .borrow_mut()
+            .insert(latest_id, max_end);
+        max_end
+    };
+    max_end.is_none_or(|end| end > head.start())
+}
+
+fn direct_class_binding_before(checker: &Checker<'_>, id: BindingId, head: &ExprName) -> bool {
+    let sem = checker.semantic();
+    let binding = sem.binding(id);
+    (matches!(binding.kind, BindingKind::Assignment) || binding.as_any_import().is_some())
+        && binding.statement(sem).is_some_and(|stmt| {
+            stmt.end() <= head.start() && is_unconditional_in_scope(checker, binding.scope, stmt)
         })
-    })
+}
+
+/// Require the recorded load to be the sole, still-current binding before inspecting
+/// its origin. `only_binding` rejects earlier bindings, not later reassignments.
+fn unique_eager_binding(
+    checker: &Checker<'_>,
+    expr: &Expr,
+    decorated_func: Option<&ruff_python_ast::StmtFunctionDef>,
+) -> Option<BindingId> {
+    let sem = checker.semantic();
+    let eval_scope = checker.evaluation_scope();
+    let head = expr_head_name(expr)?;
+    let name = head.id.as_str();
+    let id = sem.only_binding(head)?;
+    let binding = sem.binding(id);
+    if sem.scopes[binding.scope].get(name) != Some(id)
+        || has_class_scope_name_collision(sem, name)
+        || checker.externally_rebound(binding.scope, name)
+        || sem.rebinding_scopes(id).is_some()
+        || checker.is_shadowed_by_type_param_in_scope(
+            name,
+            Some(binding.scope),
+            eval_scope,
+            decorated_func,
+        )
+    {
+        return None;
+    }
+    let scope = &sem.scopes[eval_scope];
+    if scope.kind.is_class()
+        && let Some(local) = scope.get(name)
+    {
+        if local != id {
+            // Before a class-local is set, Python looks in globals, never a closure.
+            let stmt = sem.binding(local).statement(sem)?;
+            return (binding.scope.is_global()
+                && scope.shadowed_binding(local).is_none()
+                && stmt.start() >= head.end()
+                && is_unconditional_in_scope(checker, eval_scope, stmt))
+            .then_some(id);
+        }
+        if matches!(binding.kind, BindingKind::WithItemVar) {
+            let Stmt::With(with) = binding.statement(sem)? else {
+                return None;
+            };
+            return (with.body.first()?.start() <= head.start()
+                && head.end() <= with.body.last()?.end())
+            .then_some(id);
+        }
+        return direct_class_binding_before(checker, id, head).then_some(id);
+    }
+    // Ruff skips all enclosing classes, including consecutive nested classes.
+    (sem.lookup_symbol_in_scope(name, eval_scope, false)
+        .binding_id()
+        == Some(id))
+    .then_some(id)
 }
 
 fn is_unshadowed_builtin(checker: &Checker<'_>, name: &str) -> bool {

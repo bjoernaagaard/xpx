@@ -25,6 +25,168 @@ fn fixed(rule: &str, source: &str) -> String {
 }
 
 #[test]
+fn int_math_sqrt_reports_the_conversion_without_editing_the_root() {
+    let rule = "int-math-sqrt";
+    let source = "\
+import math as m
+from math import sqrt as root
+from builtins import int as integer, len as size, range as indices
+import builtins as b
+
+def bounds(n: integer, items):
+    exact_input: b.int = read_count()
+    count = size(items)
+    parsed = b.int('ff', 16)
+    limit = 99999999999999999999
+    floating: float = root(n)
+    return (floating, integer(floating), int(m.sqrt(0)), int(root(exact_input)),
+            b.int(root(count)), int(m.sqrt(parsed)), int(root(limit)),
+            integer(root(len(items))), int(root(integer(n))))
+
+def squares():
+    for i in indices(10):
+        yield int(m.sqrt(i))
+    yield [int(root(j)) for j in range(10)]
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "integer(floating)",
+            "int(m.sqrt(0))",
+            "int(root(exact_input))",
+            "b.int(root(count))",
+            "int(m.sqrt(parsed))",
+            "int(root(limit))",
+            "integer(root(len(items)))",
+            "int(root(integer(n)))",
+            "int(m.sqrt(i))",
+            "int(root(j))",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+}
+
+#[test]
+fn int_math_sqrt_accepts_explicit_builtins_and_separate_declarations() {
+    let source = "\
+from builtins import int, len, range
+from math import sqrt
+
+def roots(items, n: int):
+    limit: int
+    limit = read_count()
+    return (int(sqrt(limit)), int(sqrt(len(items))), [int(sqrt(i)) for i in range(n)])
+";
+    assert_eq!(
+        marked("int-math-sqrt", source),
+        ["int(sqrt(limit))", "int(sqrt(len(items)))", "int(sqrt(i))"]
+    );
+}
+
+#[test]
+fn int_math_sqrt_infers_intent_only_from_the_range_stop() {
+    let rule = "int-math-sqrt";
+    let source = "\
+import math
+from builtins import range as span
+
+def trial(n, radius: float):
+    for i in range(3, int(math.sqrt(n)) + 1, 2):
+        if n % i == 0: return False
+    root = math.sqrt(n)
+    return (span(int(root)), range(1, int(root) + 1), int(root),
+            range(int(root), 10), range(1, 10, int(root)), range(int(root) + 2),
+            range(int(root) + 1.0), range(int(root) + 1, 20), other(int(root)),
+            range(int(math.sqrt(radius))), range(int(math.sqrt(n / 2))))
+trial(2.5, 1.5)
+";
+    assert_eq!(
+        marked(rule, source),
+        ["int(math.sqrt(n))", "int(root)", "int(root)"]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()
+        && d.message.contains("integer input")
+        && d.message.contains("math.isqrt")));
+}
+
+#[test]
+fn int_math_sqrt_checks_defaults_before_trusting_range_or_annotations() {
+    let source = "\
+import math
+def positional(n=2.5): return range(int(math.sqrt(n)))
+def keyword(*, n=2.5): return range(int(math.sqrt(n)))
+def missing(n=None): return range(int(math.sqrt(n)))
+def division(n=x / 2): return range(int(math.sqrt(n)))
+def converted(n=float(x)): return range(int(math.sqrt(n)))
+def negative(n=-1): return range(int(math.sqrt(n)))
+def annotated(n: int = 2.5): return int(math.sqrt(n))
+limit = lambda n=2.5: range(int(math.sqrt(n)))
+def valid(count=9): return range(int(math.sqrt(count)))
+def typed(size: int = 0): return int(math.sqrt(size))
+";
+    assert_eq!(
+        marked("int-math-sqrt", source),
+        ["int(math.sqrt(count))", "int(math.sqrt(size))"]
+    );
+}
+
+#[test]
+fn int_math_sqrt_rejects_conflicting_reannotations() {
+    let source = "\
+import math
+def limit():
+    n: int
+    n: float = read_float()
+    return int(math.sqrt(n))
+";
+    assert_eq!(marked("int-math-sqrt", source), [] as [&str; 0]);
+}
+
+#[test]
+fn int_math_sqrt_rejects_nonintegral_and_ambiguous_origins() {
+    for body in [
+        "int(math.sqrt(2.5)); int(math.sqrt(-4)); int(math.sqrt(True)); int(math.sqrt(4 / 2))",
+        "int(math.sqrt(9), 10); int(math.sqrt(9), base=10); int(math.sqrt(9, 2)); int(math.sqrt(*xs)); int(math.sqrt(x=1))",
+        "import numpy as np\nint(np.sqrt(9)); int(custom.sqrt(9)); int(math.isqrt(9))",
+        "def f(n, items): return int(math.sqrt(n)), int(math.sqrt(items.count(1)))",
+        "n: float = 4\nint(math.sqrt(n))",
+        "n: int = 4.5\nint(math.sqrt(n))",
+        "n: float\nn = 9\nint(math.sqrt(n))",
+        "n: int = -2.5\nint(math.sqrt(n))",
+        "n: int = float(x)\nint(math.sqrt(n))",
+        "n: int = x / 2\nint(math.sqrt(n))",
+        "def f():\n    r = math.sqrt(9)\n    def patch():\n        nonlocal r\n        r = 1.5\n    patch()\n    return int(r)",
+        "from builtins import int as I\nclass C:\n    int = float\n    def f(self, n: int): return I(math.sqrt(n))",
+        "n = 9\nn = 9.5\nint(math.sqrt(n))",
+        "n = 9\nm = n\nint(math.sqrt(m))",
+        "r = math.sqrt(9)\nr = other()\nint(r)",
+        "def f(n: int):\n    n = 2.5\n    return range(int(math.sqrt(n)))",
+        "def f(n: float):\n    r = math.sqrt(n)\n    return range(int(r) + 1)",
+        "def f(*n: int): return range(int(math.sqrt(n)))",
+        "def f(n, range): return range(int(math.sqrt(n)))",
+        "def f(len, xs): return int(math.sqrt(len(xs)))",
+        "def f(int, n): return int(math.sqrt(9))",
+        "def f(math, n: int): return int(math.sqrt(n))",
+        "def f[int](n: int): return int(math.sqrt(n))",
+        "def f[math](n: int): return int(math.sqrt(n))",
+        "def f[range](n): return range(int(math.sqrt(n)))",
+        "from builtins import int as I\ndef f[I](n: I): return int(math.sqrt(n))",
+        "from builtins import int as I\ndef patch():\n    global I\n    I = float\nI(math.sqrt(9))",
+        "from builtins import int as I\nint = float\ndef f(n: int): return I(math.sqrt(n))",
+        "import math as m\nm = other\nint(m.sqrt(9))",
+        "from math import sqrt as root\ndef patch():\n    global root\n    root = other\nint(root(9))",
+        "from compat import *\nint(math.sqrt(9))",
+        "for n in values: print(int(math.sqrt(n)))",
+        "def f(): return f()\nx = x.copy()\nint(math.sqrt(f())); int(math.sqrt(x)); int(x)",
+    ] {
+        let source = format!("import math\n{body}\n");
+        assert!(marked("int-math-sqrt", &source).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn temporary_directory_discarded_owner() {
     let rule = "temporary-directory-discarded-owner";
     let source = "import tempfile as tmp\nfrom tempfile import TemporaryDirectory as TempDir\nfrom pathlib import Path\na = tmp.TemporaryDirectory().name\nb = Path(TempDir(prefix='job-', delete=True).name)\nc = TempDir().name, TempDir().name\n";
@@ -2804,4 +2966,701 @@ fn catch_warnings_action_stays_silent_on_adversarial_and_control_modules() {
     ] {
         assert!(marked(rule, source).is_empty(), "{source}");
     }
+}
+
+#[test]
+fn elapsed_without_perf_counter_saved_endpoints() {
+    let rule = "elapsed-without-perf-counter";
+    let expected_msg = "This measures a duration with the clock of the system, which can be set back. For elapsed time, use the time module's perf_counter() at both endpoints. Keep wall-clock readings for timestamps.";
+
+    let spec_case = "\
+import time
+def duration(work):
+    start = time.time()
+    work()
+    checkpoint = time.time()
+    print(checkpoint - start)
+    work()
+    end = time.time()
+    return end - start
+";
+    let res = xpx::check_source(spec_case, Path::new("example.py"), &rules(rule));
+    assert!(res.syntax_error.is_none());
+    let spans: Vec<&str> = res
+        .diagnostics
+        .iter()
+        .map(|d| &spec_case[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(spans, ["checkpoint - start", "end - start"]);
+    assert!(res.diagnostics.iter().all(|d| d.message == expected_msg));
+    assert!(res.diagnostics.iter().all(|d| d.fix.is_none()));
+
+    // Loop progress + post-loop endpoint (matches scikit-learn _nmf.py pattern).
+    let loop_case = "\
+import time
+def fit(work, verbose):
+    start_time = time.time()
+    for step in range(10):
+        work()
+        if verbose and step % 5 == 0:
+            iter_time = time.time()
+            print(iter_time - start_time)
+    if verbose:
+        end_time = time.time()
+        print(end_time - start_time)
+";
+    assert_eq!(
+        marked(rule, loop_case),
+        ["iter_time - start_time", "end_time - start_time"]
+    );
+
+    // Aliased imports, from-imports, typed assignments, module/class scope, and same-line stmts.
+    for src in [
+        "import time as t\ndef f():\n    start = t.time()\n    end = t.time()\n    return end - start\n",
+        "from time import time\ndef f():\n    start = time()\n    end = time()\n    return end - start\n",
+        "from time import time as now\ndef f():\n    start = now()\n    end = now()\n    return end - start\n",
+        "import time\ndef f() -> float:\n    start: float = time.time()\n    end: float = time.time()\n    return end - start\n",
+        "import time\nstart = time.time()\nend = time.time()\nelapsed = end - start\n",
+        "import time\nclass C:\n    start = time.time()\n    end = time.time()\n    elapsed = end - start\n",
+        "import time\ndef f():\n    start = time.time(); end = time.time(); return end - start\n",
+    ] {
+        assert_eq!(marked(rule, src), ["end - start"], "{src}");
+    }
+
+    // Direct clock path retains its unsafe two-edit fix and original message alongside a saved hit.
+    let mixed = "\
+import time
+def f():
+    a = time.time()
+    d1 = time.time() - a
+    b = time.time()
+    c = time.time()
+    return d1 + (c - b)
+";
+    let res = xpx::check_source(mixed, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 2);
+    assert!(res.diagnostics[0].fix.is_some());
+    assert!(res.diagnostics[1].fix.is_none());
+    assert_eq!(res.diagnostics[1].message, expected_msg);
+    let (rewritten, applied) = apply_fixes(mixed, &res.diagnostics, true);
+    assert_eq!(applied, 1);
+    assert!(rewritten.contains("a = time.perf_counter()"));
+    assert!(rewritten.contains("d1 = time.perf_counter() - a"));
+    assert!(rewritten.contains("b = time.time()"));
+}
+
+#[test]
+fn elapsed_without_perf_counter_saved_endpoints_negatives() {
+    let rule = "elapsed-without-perf-counter";
+    for src in [
+        // Spec negative controls: mixed clocks, reassigned end, self-subtraction.
+        "import time\ndef f():\n    start = time.time()\n    end = time.monotonic()\n    return end - start\n",
+        "import time\ndef f():\n    start = time.monotonic()\n    end = time.time()\n    return end - start\n",
+        "import time\ndef f():\n    start = time.time()\n    end = time.perf_counter()\n    return end - start\n",
+        "import time\ndef f():\n    start = time.time()\n    end = time.time()\n    end = 0.0\n    return end - start\n",
+        "import time\ndef f():\n    start = time.time()\n    end = time.time()\n    d = end - start\n    end = 0.0\n    return d\n",
+        "import time\ndef f():\n    start = time.time()\n    return start - start\n",
+        // Ordering controls.
+        "import time\ndef f():\n    start = time.time()\n    end = time.time()\n    return start - end\n",
+        "import time\ndef f(ready):\n    start = time.time()\n    for _ in range(2):\n        if ready:\n            print(end - start)\n        end = time.time()\n",
+        // Scope, conditional class fallback, rebinding, non-simple targets, and external mutation.
+        "import time\nstart = time.time()\ndef f():\n    end = time.time()\n    return end - start\n",
+        "import time\nstart, end = 20, 33\nclass Window:\n    if False:\n        start = time.time()\n        end = time.time()\n    elapsed = end - start\n",
+        "import time\ndef f():\n    start = time.time()\n    end = time.time()\n    return [end - start for _ in range(1)]\n",
+        "import time\ndef f(start=None):\n    if start is None:\n        start = time.time()\n    end = time.time()\n    return end - start\n",
+        "import time\ndef outer():\n    start = time.time()\n    end = time.time()\n    def mutate():\n        nonlocal end\n        end = 0.0\n    mutate()\n    return end - start\n",
+        "import time\nstart = time.time()\nend = time.time()\ndef mutate():\n    global end\n    end = 0.0\nelapsed = end - start\n",
+        "import time\ndef f():\n    start = time.time()\n    end = time.time()\n    end += 1.0\n    return end - start\n",
+        "import time\ndef f():\n    start = end = time.time()\n    return end - start\n",
+        "import time\ndef f():\n    _, start = 0, time.time()\n    end = time.time()\n    return end - start\n",
+        // Import ambiguity, star imports, shadowing, PEP 695 type params, wrong module/function.
+        "import time\nfrom compat import *\ndef f():\n    start = time.time()\n    end = time.time()\n    return end - start\n",
+        "from time import *\ndef f():\n    start = time()\n    end = time()\n    return end - start\n",
+        "import time\ndef f(time):\n    start = time.time()\n    end = time.time()\n    return end - start\n",
+        "import time\ndef f():\n    start = time.time()\n    end = time.time()\n    return end - start\ndef patch(x):\n    global time\n    time = x\n",
+        "if flag:\n    import time\nelse:\n    import fake as time\ndef f():\n    start = time.time()\n    end = time.time()\n    return end - start\n",
+        "from time import time as now\ndef patch(x):\n    global now\n    now = x\ndef f():\n    start = now()\n    end = now()\n    return end - start\n",
+        "import time\ndef f[time]():\n    start = time.time()\n    end = time.time()\n    return end - start\n",
+        "import time\nclass Box[time]:\n    def m(self):\n        start = time.time()\n        end = time.time()\n        return end - start\n",
+        "from datetime import time\ndef f():\n    start = time()\n    end = time()\n    return end - start\n",
+        "import time\ndef f():\n    start = time.time_ns()\n    end = time.time_ns()\n    return end - start\n",
+        "import time\ndef f():\n    start = time.time(1)\n    end = time.time(1)\n    return end - start\n",
+        "if flag:\n    from time import time as float\nstart = float()\nend = float()\nelapsed = end - start\n",
+        "import time\nclass C:\n    start = time.time()\n    end = time.time()\n    elapsed = end - start\n    time = object\n",
+        // Self-referential / recursive code must not stack overflow.
+        "import time\ndef f():\n    return f()\ndef g(x, y):\n    x = x.copy()\n    y = y.copy()\n    return y - x\n",
+    ] {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+}
+
+#[test]
+fn list_slice_on_iterator_reports_supported_producers_and_bounds() {
+    let rule = "list-slice-on-iterator";
+    let expected_msg = "This slice collects the entire iterator first. If only a prefix is needed, and skipping tail side effects or errors and evaluating the stop bound up front are acceptable, apply itertools.islice before collecting it.";
+
+    let spec_case = "\
+def sample(names, scores):
+    return list(zip(names, scores))[:5]
+";
+    let res = xpx::check_source(spec_case, Path::new("example.py"), &rules(rule));
+    assert!(res.syntax_error.is_none());
+    assert_eq!(res.diagnostics.len(), 1);
+    let diag = &res.diagnostics[0];
+    assert_eq!(
+        &spec_case[usize::from(diag.range.start())..usize::from(diag.range.end())],
+        "list(zip(names, scores))[:5]"
+    );
+    assert_eq!(diag.severity, xpx::registry::Severity::Info);
+    assert_eq!(diag.message, expected_msg);
+    assert!(diag.fix.is_none());
+
+    let preamble = "\
+import builtins as bi
+from builtins import len as size, list as make_list, tuple as make_tuple, zip as pair
+import itertools
+import itertools as it
+from itertools import chain, count as counter, cycle, dropwhile, filterfalse, repeat, takewhile
+import numpy as np
+import operator
+
+LIMIT = 5
+";
+    for expr in [
+        "tuple(zip(a, b))[:0]",
+        "make_list(pair(*rows, strict=False))[:+5]",
+        "bi.tuple(map(pow, a, b, strict=False))[:9223372036854775807]",
+        "list(map(operator.add, a, b))[:5]",
+        "list(map(np.sqrt, a))[:5]",
+        "list(filter(pred, a))[:len(a)]",
+        "tuple(enumerate(a, start=1))[:min(5, len(a))]",
+        "list(x * 2 for x in a if pred(x))[:max(0, len(a))]",
+        "make_tuple((x for row in rows for x in row))[:len(a) // 2]",
+        "list(itertools.chain(a, b))[:len(a) % 5]",
+        "list(chain.from_iterable(rows))[:LIMIT]",
+        "list(it.count())[:bound]",
+        "tuple(counter(1, 2))[:5]",
+        "list(repeat(7))[:5]",
+        "list(it.repeat(7, times=100))[:5]",
+        "list(cycle(a))[:5]",
+        "list(filterfalse(pred, a))[:5]",
+        "list(takewhile(pred, a))[:5]",
+        "list(dropwhile(pred, a))[:5]",
+    ] {
+        let src =
+            format!("{preamble}def f(a, b, rows, pred):\n    bound = size(a)\n    return {expr}\n");
+        assert_eq!(marked(rule, &src), [expr], "{src}");
+    }
+
+    for loop_expr in [
+        "[list(zip(a, b))[:i] for i in range(5)]",
+        "[list(zip(a, b))[:j] for j in range(1, len(a))]",
+    ] {
+        let src = format!("def f(a, b): return {loop_expr}\n");
+        assert_eq!(marked(rule, &src).len(), 1, "{src}");
+    }
+
+    // Sharing Expr::Subscript dispatch with dict-str-any must emit both when selected together
+    // and keep each working when the other is disabled.
+    let shared = "\
+def combine(cfg: dict[str, Any], names, scores):
+    return list(zip(names, scores))[:5]
+";
+    let both = RuleSet::from_selectors(
+        &[
+            "python/dict-str-any".to_string(),
+            "python/list-slice-on-iterator".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let both_res = xpx::check_source(shared, Path::new("example.py"), &both);
+    let both_hits: Vec<(&str, &str)> = both_res
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.rule.id,
+                &shared[usize::from(d.range.start())..usize::from(d.range.end())],
+            )
+        })
+        .collect();
+    assert_eq!(
+        both_hits,
+        [
+            ("python/dict-str-any", "dict[str, Any]"),
+            (
+                "python/list-slice-on-iterator",
+                "list(zip(names, scores))[:5]"
+            ),
+        ]
+    );
+    assert_eq!(
+        marked("list-slice-on-iterator", shared),
+        ["list(zip(names, scores))[:5]"]
+    );
+    assert_eq!(marked("dict-str-any", shared), ["dict[str, Any]"]);
+
+    // Class method does not see class attribute shadowing builtin `list`.
+    let method_ok = "\
+class C:
+    list = object
+    def sample(self, a, b):
+        return list(zip(a, b))[:5]
+";
+    assert_eq!(marked(rule, method_ok), ["list(zip(a, b))[:5]"]);
+}
+
+#[test]
+fn list_slice_on_iterator_rejects_unsafe_slices_and_non_matching_iterators() {
+    let rule = "list-slice-on-iterator";
+    for src in [
+        // Slice shape & bound controls.
+        "def f(a, b): return list(zip(a, b))[:5:1]\n",
+        "def f(a, b): return list(zip(a, b))[:5:2]\n",
+        "def f(a, b): return list(zip(a, b))[0:5]\n",
+        "def f(a, b): return list(zip(a, b))[1:5]\n",
+        "def f(a, b): return list(zip(a, b))[:]\n",
+        "def f(a, b): return list(zip(a, b))[:None]\n",
+        "def f(a, b): return list(zip(a, b))[0]\n",
+        "def f(a, b): return list(zip(a, b))[:9223372036854775808]\n",
+        "def f(a, b): return list(zip(a, b))[:5.0]\n",
+        "def f(a, b): return list(zip(a, b))[:True]\n",
+        "def f(a, b, n: int): return list(zip(a, b))[:n]\n",
+        "def f(a, b): return list(zip(a, b))[:len(a) - 1]\n",
+        "def f(a, b): return list(zip(a, b))[:len(a) + 1]\n",
+        "def f(a, b, n): return list(zip(a, b))[:min(n, 5)]\n",
+        "def f(a, b, n): return list(zip(a, b))[:max(0, n)]\n",
+        "def f(a, b): return list(zip(a, b))[:len(a) // 0]\n",
+        "def f(a, b): return list(zip(a, b))[:len(a) // -2]\n",
+        "def f(a, b):\n    n = 5\n    n = -1\n    return list(zip(a, b))[:n]\n",
+        "def f(a, b, flag):\n    if flag:\n        n = 2\n    else:\n        n = len(b)\n    return list(zip(a, b))[:n]\n",
+        "def f(a, b):\n    n = 5\n    n += -10\n    return list(zip(a, b))[:n]\n",
+        "n = 5\ndef patch(x):\n    global n\n    n = x\ndef f(a, b): return list(zip(a, b))[:n]\n",
+        "def f(a, b):\n    for k in range(-5, 5):\n        list(zip(a, b))[:k]\n",
+        "def f(a, b):\n    for k in range(5):\n        list(zip(a, b))[:k]\n        k = -1\n",
+        "def f(a, b): list(zip(a, b))[:5] = []\n",
+        "def f(a, b): del list(zip(a, b))[:5]\n",
+        // Direct and wrapped strict zip/map and unsupported kwargs.
+        "def f(a, b, flag): return list(zip(a, b, strict=flag))[:5]\n",
+        "def f(a, b, kw): return list(zip(a, b, **kw))[:5]\n",
+        "def f(fn, a, b): return list(map(fn, a, b, strict=True))[:5]\n",
+        "def f(fn, a, b, flag): return list(map(fn, a, b, strict=flag))[:5]\n",
+        "def f(fn, a, b, kw): return list(map(fn, a, b, **kw))[:5]\n",
+        "def f(): return list(enumerate(zip([1, 2], [3], strict=True)))[:1]\n",
+        "def f(fn, a, b, flag): return list(map(fn, zip(a, b, strict=flag)))[:5]\n",
+        "def f(a, b, kw): return list(enumerate(zip(a, b, **kw)))[:1]\n",
+        // Direct and wrapped async clauses and visible mutations/callbacks.
+        "def f(xs, buf): return list(transform(x, out=buf) for x in xs)[:1]\n",
+        "import numpy as np\ndef f(xs, buf): return list(np.add(buf, x, out=buf) for x in xs)[:1]\n",
+        "import numpy as np\ndef f(xs, buf): return list(np.add(buf, x, buf) for x in xs)[:1]\n",
+        "from numpy import add as plus\ndef f(xs, bufs): return list(map(plus, bufs, xs, bufs))[:1]\n",
+        "import numpy as np\ndef f(xs, bufs):\n    op = np.multiply\n    return list(map(op, bufs, xs, bufs))[:1]\n",
+        "from numpy import sqrt as root\ndef f(xs, buf): return list(root(x, buf) for x in xs)[:1]\n",
+        "async def f(xs): return list(x async for x in xs)[:5]\n",
+        "async def f(xs): return list(enumerate(x async for x in xs))[:1]\n",
+        "async def f(xs, g): return list((await g(x)) for x in xs)[:5]\n",
+        "def f(xs): return list((last := x) for x in xs)[:5]\n",
+        "def f(xs, g): return list(x for x in xs if (y := g(x)))[:5]\n",
+        "def f(xs, out): return list(out.append(x) for x in xs)[:5]\n",
+        "def f(out): return list(enumerate(out.append(i) for i in range(3)))[:1]\n",
+        "def f(out): return list(map(out.append, range(3)))[:len(out)]\n",
+        "def f(xs, seen): return list(x for x in xs if not seen.add(x))[:5]\n",
+        "def f(xs, seen): return list(map(seen.add, xs))[:5]\n",
+        "def f(pairs, obj): return list(setattr(obj, k, v) for k, v in pairs)[:5]\n",
+        "def f(objs, names, vals): return list(map(setattr, objs, names, vals))[:5]\n",
+        "def f(xs, obj): return list(obj.x for obj.x in xs)[:5]\n",
+        "def f(xs, arr): return list(arr[0] for arr[0] in xs)[:5]\n",
+        // Non-fresh, materialized, bare streams, generic methods, arbitrary/unsupported calls.
+        "def f(a, b):\n    it = zip(a, b)\n    return list(it)[:5]\n",
+        "def f(xs): return list([x for x in xs])[:5]\n",
+        "def f(): return list([1, 2, 3, 4, 5, 6])[:5]\n",
+        "def f(d): return list(d.keys())[:5], list(d.items())[:5], list(d.values())[:5]\n",
+        "def f(xs): return list(iter(xs))[:5], list(reversed(xs))[:5], list(range(10))[:5]\n",
+        "def f(stream): return list(stream)[:5], list(custom_iter())[:5], zip(stream, stream)[:5]\n",
+        "import itertools\ndef f(xs): return list(itertools.islice(xs, 10))[:5]\n",
+        "def f(obj): return list(count())[:5], list(obj.count())[:5]\n",
+        "from other import count\ndef f(): return list(count())[:5]\n",
+        "from . import itertools\ndef f(): return list(itertools.count())[:5]\n",
+        // Shadowing, wildcard imports, PEP 695 type params, rebound aliases, class-scope collisions.
+        "from compat import *\ndef f(a, b): return list(zip(a, b))[:5]\n",
+        "def f(list, a, b): return list(zip(a, b))[:5]\n",
+        "def f(zip, a, b): return list(zip(a, b))[:5]\n",
+        "def f(len, a, b): return list(zip(a, b))[:len(a)]\n",
+        "def f(a, b): return list(zip(a, b))[:5]\ndef patch(x):\n    global list\n    list = x\n",
+        "def f(a, b): return list(zip(a, b))[:5]\ndef patch(x):\n    global zip\n    zip = x\n",
+        "from builtins import list as L\ndef patch(x):\n    global L\n    L = x\ndef f(a, b): return L(zip(a, b))[:5]\n",
+        "import itertools\ndef patch(x):\n    global itertools\n    itertools = x\ndef f(): return list(itertools.count())[:5]\n",
+        "def f[list](a, b): return list(zip(a, b))[:5]\n",
+        "def f[zip](a, b): return list(zip(a, b))[:5]\n",
+        "import itertools\nclass Box[itertools]:\n    def m(self): return list(itertools.count())[:5]\n",
+        "import itertools as __it\nclass C:\n    def m(self): return list(__it.count())[:5]\n",
+        "if flag:\n    import itertools\ndef f(): return list(itertools.count())[:5]\n",
+        "class C:\n    list = object\n    xs = list(zip(a, b))[:5]\n",
+        "class C:\n    xs = list(zip(a, b))[:5]\n    list = object\n",
+        // Self-referential / recursive code must not stack overflow.
+        "def f():\n    return f()\ndef g(x):\n    x = x.copy()\n    n = n\n    return list(zip(x, x))[:n]\n",
+        "def h(x, y):\n    a = b\n    b = a\n    return list(zip(x, y))[:a]\n",
+    ] {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+}
+
+#[test]
+fn any_eq_to_in_positives() {
+    let rule = "any-eq-to-in";
+    let expected_msg = "For stable values with ordinary equality, replace this equality generator with a membership test. Membership evaluates the needle once; keep the generator for observable descriptor reads or special comparison semantics.";
+
+    let spec_case = "def known(name: str):\n    return any(item == name for item in (\"cat\", \"dog\", \"fox\"))\n";
+    let res = xpx::check_source(spec_case, Path::new("example.py"), &rules(rule));
+    assert!(res.syntax_error.is_none());
+    assert_eq!(res.diagnostics.len(), 1);
+    let diag = &res.diagnostics[0];
+    assert_eq!(
+        &spec_case[usize::from(diag.range.start())..usize::from(diag.range.end())],
+        "any(item == name for item in (\"cat\", \"dog\", \"fox\"))"
+    );
+    assert_eq!(diag.message, expected_msg);
+    assert!(diag.fix.is_none());
+
+    // Shared function covering expression, operand-order, sequence, attribute, and proven-int range variants.
+    let shared = "\
+def check_variants(name, val, obj, raw, get_n, n: int):
+    k = -5
+    m = int(raw)
+    p: int = get_n()
+    return (
+        any(name == item for item in ('cat', 'dog')),
+        any(item == name for item in ['cat', 'dog']),
+        any(item == name for item in ('cat',)),
+        any(item == val for item in (-1, 0, +1)),
+        any(item == val for item in ('a', 1)),
+        any(item == obj.a.b for item in ('x', 'y')),
+        any(obj.a == item for item in [1, 2]),
+        any(item == 'cat' for item in ('cat', 'dog')),
+        any(-1 == item for item in (-1, 0, 1)),
+        any(i == 9999 for i in range(10000)),
+        any(-1 == i for i in range(-5, 5, 2)),
+        any(i == n for i in range(100)),
+        any(i == k for i in range(10)),
+        any(i == m for i in range(10)),
+        any(i == p for i in range(10)),
+    )
+";
+    assert_eq!(marked(rule, shared).len(), 15);
+
+    // Independent scopes where imports, annotations, closures, or class scoping matter.
+    for src in [
+        "def f(n: int, /): return any(i == n for i in range(10))\n",
+        "def f(*, n: int): return any(i == n for i in range(10))\n",
+        "from __future__ import annotations\ndef f(n: int = 0):\n    return any(i == n for i in range(1, 10))\n",
+        "import builtins\ndef f(n: builtins.int):\n    return builtins.any(i == n for i in builtins.range(10))\n",
+        "import builtins as b\ndef f(name):\n    return b.any(x == name for x in ('a', 'b'))\n",
+        "from builtins import any, int as Int, range as rng\ndef f(n: Int):\n    return any(i == n for i in rng(10))\n",
+        "from builtins import any as any_fn\ndef f(name):\n    return any_fn(x == name for x in ('a', 'b'))\n",
+        "N = 5\ndef f():\n    return any(i == N for i in range(10))\n",
+        "def outer():\n    n = 5\n    def inner():\n        return any(i == n for i in range(10))\n    return inner\n",
+        "class C:\n    any = object()\n    def m(self, name):\n        return any(x == name for x in ('a', 'b'))\n",
+        "class C:\n    found = any(x == 'a' for x in ('a', 'b'))\n",
+    ] {
+        assert_eq!(marked(rule, src).len(), 1, "expected 1 hit:\n{src}");
+    }
+}
+
+#[test]
+fn any_eq_to_in_negatives() {
+    let rule = "any-eq-to-in";
+    // Shared function covering expression, needle, comparison, iterable, and range-argument controls.
+    let shared = "\
+def check_controls(name, arr, g, a, b, xs, obj, u, bounds):
+    return (
+        any(x == x for x in ('a', 'b')),
+        any(x.attr == x for x in ('a', 'b')),
+        any(x == arr[0] for x in ('a', 'b')),
+        any(x == arr[0].attr for x in ('a', 'b')),
+        any(x == g().attr for x in ('a', 'b')),
+        any(x == a + b for x in (1, 2)),
+        any(x == (y := name) for x in ('a', 'b')),
+        any(x == True for x in (1, 2)),
+        any(x == 1.0 for x in (1, 2)),
+        any(x == None for x in ('a', 'b')),
+        any(x == b'a' for x in ('a', 'b')),
+        any(x == f'{a}' for x in ('a', 'b')),
+        any(x != name for x in ('a', 'b')),
+        any(x is name for x in ('a', 'b')),
+        any(x == name == 'a' for x in ('a', 'b')),
+        any(x == name for x in ('a',) for y in ('b',)),
+        any(p == name for p, q in (('a', 1),)),
+        any([x == name for x in ('a', 'b')]),
+        any(x == name for x in ()),
+        any(x == name for x in []),
+        any(x == name for x in {'a', 'b'}),
+        any(x == name for x in {'a': 1}),
+        any(x == name for x in (*xs, 'a')),
+        any(x == name for x in (1.0, 2.0)),
+        any(x == name for x in (True, False)),
+        any(x == name for x in (None, 'a')),
+        any(x == name for x in b'abc'),
+        any(i == u for i in range(10)),
+        any(i == obj.n for i in range(10)),
+        any(i == '5' for i in range(10)),
+        any(i == 5 for i in range()),
+        any(i == 5 for i in range(1, 2, 3, 4)),
+        any(i == 5 for i in range(*bounds)),
+        any(i == 5 for i in range(stop=10)),
+    )
+";
+    assert!(marked(rule, shared).is_empty(), "unexpected hit in shared");
+
+    // Independent scopes for mangling, availability, shadowing, aliasing, and recursion controls.
+    for src in [
+        // Class name mangling and implicit class locals.
+        "class C:\n    def f(self, _C__x):\n        return any(__x == _C__x for __x in (1, 2))\n",
+        "__module__ = 'a'\nclass C:\n    found = any(x == __module__ for x in ('a', 'b'))\n",
+        "name = 'other'\nclass C:\n    name = 'cat'\n    found = any(x == name for x in ('cat', 'dog'))\n",
+        "class C:\n    obj = object()\n    found = any(x == obj.attr for x in ('a', 'b'))\n",
+        // Possibly unbound needle when range(limit) is empty.
+        "def f(limit):\n    if limit:\n        n = 1\n    return any(i == n for i in range(limit))\n",
+        "def f(limit):\n    for n in range(limit):\n        pass\n    return any(i == n for i in range(limit))\n",
+        "if flag:\n    n = 1\ndef f(limit):\n    return any(i == n for i in range(limit))\n",
+        "def outer(limit):\n    def inner():\n        return any(i == n for i in range(limit))\n    res = inner()\n    n = 1\n    return res\n",
+        // Async generator, shadowed/rebound/PEP-695/star-import/conditional/mangled builtins.
+        "async def f(name):\n    return any(x == name async for x in ('a', 'b'))\n",
+        "def f(any, name):\n    return any(x == name for x in ('a', 'b'))\n",
+        "def any(it):\n    return False\ndef f(name):\n    return any(x == name for x in ('a', 'b'))\n",
+        "from compat import *\ndef f(name):\n    return any(x == name for x in ('a', 'b'))\n",
+        "def f(name):\n    return any(x == name for x in ('a', 'b'))\ndef patch(x):\n    global any\n    any = x\n",
+        "def f[any](name):\n    return any(x == name for x in ('a', 'b'))\n",
+        "class Box[any]:\n    def m(self, name):\n        return any(x == name for x in ('a', 'b'))\n",
+        "from builtins import any as a\ndef patch(x):\n    global a\n    a = x\ndef f(name):\n    return a(x == name for x in ('a', 'b'))\n",
+        "if flag:\n    from builtins import any as a\ndef f(name):\n    return a(x == name for x in ('a', 'b'))\n",
+        "import builtins as __b\nclass C:\n    def m(self, name):\n        return __b.any(x == name for x in ('a', 'b'))\n",
+        "def f(name):\n    res = any(x == name for x in ('a', 'b'))\n    from builtins import any\n    return res\n",
+        "def f(range):\n    return any(i == 5 for i in range(10))\n",
+        "def f[range]():\n    return any(i == 5 for i in range(10))\n",
+        // Invalid/ambiguous integer provenance for range.
+        "n = 2 ** -1\nany(i == n for i in range(10))\n",
+        "n: int = 2 ** -1\nany(i == n for i in range(10))\n",
+        "def f(n: int = 1 / 2): return any(i == n for i in range(10))\n",
+        "n = int(raw, unknown=True)\nany(i == n for i in range(10))\n",
+        "def f(int, raw):\n    n = int(raw)\n    return any(i == n for i in range(10))\n",
+        "def f(n: float):\n    return any(i == n for i in range(10))\n",
+        "def f(n: int | None):\n    return any(i == n for i in range(10))\n",
+        "def f(n: int = None):\n    return any(i == n for i in range(10))\n",
+        "def f(*n: int):\n    return any(i == n for i in range(10))\n",
+        "def f(**n: int):\n    return any(i == n for i in range(10))\n",
+        "def f(n: int[str]):\n    return any(i == n for i in range(10))\n",
+        "def f(n: int, other):\n    n = other\n    return any(i == n for i in range(10))\n",
+        "def f(n: int):\n    del n\n    return any(i == n for i in range(10))\n",
+        "def f():\n    n = 1\n    n += 0.5\n    return any(i == n for i in range(10))\n",
+        "n = 5\ndef f(ready):\n    for _ in range(2):\n        if ready:\n            any(i == n for i in range(10))\n        n = 'str'\n",
+        "def outer():\n    n = 5\n    def mutate():\n        nonlocal n\n        n = 'str'\n    return any(i == n for i in range(10))\n",
+        "class C:\n    int = float\n    def f(self, n: int):\n        return any(i == n for i in range(10))\n",
+        "def f[int](n: int):\n    return any(i == n for i in range(10))\n",
+        // Self-referential / recursive code must not stack overflow.
+        "def f():\n    return f()\ndef g(x):\n    x = x.copy()\n    return any(i == x for i in range(10))\n",
+    ] {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+}
+
+#[test]
+fn list_wrapped_dict_view_positives() {
+    let rule = "list-wrapped-dict-view";
+    let expected_msg = "This membership test copies all keys into a list. For a hashable key and ordinary dict membership semantics, test the mapping directly.";
+
+    let spec_case = "\
+from collections import Counter
+def unseen(key, data):
+    counts = Counter(data)
+    return key not in list(counts.keys())
+";
+    let res = xpx::check_source(spec_case, Path::new("example.py"), &rules(rule));
+    assert!(res.syntax_error.is_none());
+    assert_eq!(res.diagnostics.len(), 1);
+    let diag = &res.diagnostics[0];
+    assert_eq!(
+        &spec_case[usize::from(diag.range.start())..usize::from(diag.range.end())],
+        "list(counts.keys())"
+    );
+    assert_eq!(diag.message, expected_msg);
+    assert_eq!(diag.severity, xpx::registry::Severity::Info);
+    assert!(diag.fix.is_none());
+
+    for (src, expected) in [
+        (
+            "from collections import Counter\ncounter = Counter(xs)\nassert DEFAULT_VALUE not in list(counter.keys())\n",
+            "list(counter.keys())",
+        ),
+        (
+            "def f(k, o): return k in list(o.data.keys())\n",
+            "list(o.data.keys())",
+        ),
+        (
+            "def f(xs, d): return [k for k in xs if k not in list(d.keys())]\n",
+            "list(d.keys())",
+        ),
+        (
+            "from builtins import list\ndef f(k, d): return k in list(d.keys())\n",
+            "list(d.keys())",
+        ),
+        (
+            "from builtins import list as L\ndef f(k, d): return k in L(d.keys())\n",
+            "L(d.keys())",
+        ),
+        (
+            "import builtins\ndef f(k, d): return k in builtins.list(d.keys())\n",
+            "builtins.list(d.keys())",
+        ),
+        (
+            "import builtins as bi\ndef f(k, d): return k in bi.list(d.keys())\n",
+            "bi.list(d.keys())",
+        ),
+        (
+            "class C:\n    list = tuple\n    def f(self, k, d): return k in list(d.keys())\n",
+            "list(d.keys())",
+        ),
+        (
+            "class Outer:\n    def __contains__(self, k): return False\n    class Plain(dict): pass\nd = Outer.Plain()\nassert k in list(d.keys())\n",
+            "list(d.keys())",
+        ),
+        (
+            "class PlainDict(dict):\n    pass\ndef f(k):\n    d = PlainDict()\n    return k in list(d.keys())\n",
+            "list(d.keys())",
+        ),
+        (
+            "def f(a, b, s: str, d): return (a, b) in list(d.keys()) or s[:2] in list(d.keys())\n",
+            "list(d.keys())",
+        ),
+        (
+            "from __future__ import annotations\ndef f(k: str, d: dict[str, int]) -> bool:\n    return k in list(d.keys())\n",
+            "list(d.keys())",
+        ),
+    ] {
+        let hits = marked(rule, src);
+        assert!(
+            !hits.is_empty() && hits.iter().all(|h| *h == expected),
+            "unexpected hits for:\n{src}"
+        );
+    }
+}
+
+#[test]
+fn list_wrapped_dict_view_negatives() {
+    let rule = "list-wrapped-dict-view";
+    let overrides = "\
+class Fold(dict):
+    def __contains__(self, key):
+        return super().__contains__(key.lower())
+    def has(self, key):
+        return key in list(self.keys())
+
+class Outer:
+    class Inner(dict):
+        def __contains__(self, key):
+            return False
+
+class Mid(Fold):
+    pass
+
+class Grand(Mid):
+    pass
+
+class Reg:
+    @classmethod
+    def keys(cls):
+        return ['a']
+
+def override_controls(key, annotated: Fold, maybe: Fold | dict[str, int]):
+    chained = other = Fold(a=1)
+    grand = Grand(a=1)
+    Alias = Fold
+    aliased = Alias(a=1)
+    nested = Outer.Inner(a=1)
+    Maybe = Fold
+    if key:
+        Maybe = dict
+    return (
+        key in list(Maybe(a=1).keys()),
+        key in list(aliased.keys()),
+        key in list(nested.keys()),
+        key in list(chained.keys()),
+        key in list(grand.keys()),
+        key in list(Fold(a=1).keys()),
+        key in list(annotated.keys()),
+        key in list(maybe.keys()),
+        key in list(Reg.keys()),
+    )
+";
+    let unhashable_probes = "\
+from __future__ import annotations
+from collections import Counter
+
+def unhashable_controls(
+    d,
+    xs,
+    flag,
+    typed: list[int] | None,
+    nested: tuple[int, list[str]],
+    default_list=[],
+    **kwargs,
+):
+    seq = [1, 2]
+    mapping = {'a': 1}
+    branch = [1] if flag else 'a'
+    return (
+        [1, 2][:1] in list(d.keys()),
+        seq[:1] in list(d.keys()),
+        {}.copy() in list(d.keys()),
+        mapping.copy() in list(d.keys()),
+        [x for x in xs] in list(d.keys()),
+        {'a': 1} in list(d.keys()),
+        {1, 2} in list(d.keys()),
+        list(xs) in list(d.keys()),
+        bytearray(b'a') in list(d.keys()),
+        Counter(xs) in list(d.keys()),
+        ([1], 'a') in list(d.keys()),
+        tuple([[]]) in list(d.keys()),
+        ([1] if flag else 'a') in list(d.keys()),
+        (p := [1]) in list(d.keys()),
+        ([1] + [2]) in list(d.keys()),
+        seq in list(d.keys()),
+        branch in list(d.keys()),
+        typed in list(d.keys()),
+        nested in list(d.keys()),
+        default_list in list(d.keys()),
+        kwargs in list(d.keys()),
+    )
+";
+    for src in [
+        overrides,
+        unhashable_probes,
+        "def f(k, mapping, cond):\n    if cond: mapping = {}\n    return k in list(mapping.keys())\n",
+        "def f(k, d): return k in list(d.values()) or k in tuple(d.keys()) or k in d.keys()\n",
+        "def f(k, d): return k == list(d.keys()) or list(d.keys()) in k or k in list(d.keys()) == True\n",
+        "def f(k, d): return k in list(d.keys(1)) or k in list(*d.keys()) or k in list(iterable=d.keys())\n",
+        "def f(k, d):\n    snap = list(d.keys())\n    return k in snap\n",
+        "def f(k, d, list): return k in list(d.keys())\n",
+        "def f(k, d):\n    r = k in list(d.keys())\n    list = tuple\n    return r\n",
+        "class C:\n    list = tuple\n    flag = k in list(d.keys())\n",
+        "from compat import *\ndef f(k, d): return k in list(d.keys())\n",
+        "def patch():\n    global list\n    list = tuple\ndef f(k, d): return k in list(d.keys())\n",
+        "from builtins import list as L\nfrom compat import *\ndef f(k, d): return k in L(d.keys())\n",
+        "from builtins import list as L\ndef patch():\n    global L\n    L = tuple\ndef f(k, d): return k in L(d.keys())\n",
+        "def f[list](k, d): return k in list(d.keys())\n",
+        "from builtins import list as L\ndef f[L](k, d): return k in L(d.keys())\n",
+        "from builtins import list as __L\nclass C:\n    def f(self, k, d): return k in __L(d.keys())\n",
+        "if flag:\n    from builtins import list as set\ndef f(k, d): return k in set(d.keys())\n",
+    ] {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+
+    // Cyclic bases must terminate.
+    assert_eq!(
+        marked(
+            rule,
+            "class A(B):\n    pass\nclass B(A):\n    pass\ndef f(k):\n    return k in list(A().keys())\n",
+        ),
+        ["list(A().keys())"]
+    );
 }

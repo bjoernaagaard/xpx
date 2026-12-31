@@ -3463,3 +3463,290 @@ c = (
         assert_eq!(hit.message, msg);
     }
 }
+
+#[test]
+fn sparse_matrix_star_matmul_positive_origins_and_imports() {
+    let expected_msg = "Here * multiplies sparse matrices, but on sparse arrays it multiplies entries. Use @ to keep matrix multiplication explicit.";
+
+    let spec_case = "\
+from scipy import sparse
+matrix = sparse.random(8, 8, 0.3).tocsr()
+product = matrix * matrix
+";
+    let hits = scipy_rule("sparse-matrix-star-matmul", spec_case);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].severity, Severity::Info);
+    assert!(hits[0].fix.is_none());
+    assert_eq!(&spec_case[hits[0].range], "matrix * matrix");
+    assert_eq!(hits[0].message, expected_msg);
+
+    let all_origins = "\
+import scipy
+import scipy.sparse as sp
+from scipy import sparse
+from scipy.sparse import bsr_matrix, coo_matrix, csc_matrix, csr_matrix as csr, dia_matrix, diags, dok_matrix, eye, lil_matrix, rand, random, spdiags
+
+a = csr(data)
+b = csc_matrix(data)
+c = coo_matrix(data).tocsr(copy=True)
+d = bsr_matrix(data)
+e = dia_matrix(data).tocsc()
+f = dok_matrix(data)
+g = lil_matrix(data)
+h = random(8, 8, 0.3)
+i = rand(8, 8, 0.3)
+j = eye(8)
+k = diags([1.0, 2.0])
+l = spdiags([1.0, 2.0], 0, 2, 2)
+m = h.tocsr()
+n: object = sp.eye(8).tocsc()
+
+p1 = a * b
+p2 = c * d
+p3 = e * f
+p4 = g * m
+p5 = i * j
+p6 = k * l
+p7 = n * scipy.sparse.csr_matrix(data)
+p8 = sp.random(4, 4).tocsr() * sparse.rand(4, 4).tocsc()
+p9 = h.tocsr() * h.tocsc()
+
+class MatrixHolder:
+    cm = sparse.csr_matrix(data)
+    cp = cm * cm
+";
+    let hits = scipy_rule("sparse-matrix-star-matmul", all_origins);
+    let slices: Vec<&str> = hits.iter().map(|d| &all_origins[d.range]).collect();
+    assert_eq!(
+        slices,
+        [
+            "a * b",
+            "c * d",
+            "e * f",
+            "g * m",
+            "i * j",
+            "k * l",
+            "n * scipy.sparse.csr_matrix(data)",
+            "sp.random(4, 4).tocsr() * sparse.rand(4, 4).tocsc()",
+            "h.tocsr() * h.tocsc()",
+            "cm * cm",
+        ]
+    );
+    assert!(
+        hits.iter()
+            .all(|d| d.severity == Severity::Info && d.fix.is_none() && d.message == expected_msg)
+    );
+}
+
+#[test]
+fn sparse_matrix_star_matmul_negative_controls() {
+    let source = "\
+from scipy import sparse
+from scipy.sparse import csr_array, csc_array, csr_matrix, eye_array, diags_array
+
+arr_rand = sparse.random_array((8, 8), density=0.3).tocsr()
+arr_csr = csr_array(data)
+arr_csc = csc_array(data)
+mat = csr_matrix(data)
+double_conv = sparse.random(8, 8, 0.3).tocsr().tocsc()
+unk = make_something().tocsr()
+
+# Sparse arrays and array conversions
+r1 = arr_rand * arr_rand
+r2 = arr_csr * arr_csc
+r3 = eye_array(4) * diags_array([1.0, 2.0])
+r4 = sparse.random_array((4, 4)).tocsc() * sparse.random_array((4, 4)).tocsr()
+
+# Scalars, mixed operands, unknown .tocsr(), augmented assignment, and @
+r5 = 2.0 * mat
+r6 = mat * 2
+r7 = mat * arr_csr
+r8 = arr_csr * mat
+r9 = mat * unknown
+r10 = unk * unk
+r11 = unk * mat
+r12 = double_conv * double_conv
+r13 = mat @ mat
+mat *= mat
+
+def typed_params(a: sparse.csr_matrix, b: sparse.csc_matrix):
+    return a * b, a.tocsr() * b.tocsc()
+
+def mixed_branches(flag):
+    if flag:
+        m = sparse.csr_matrix(data)
+    else:
+        m = sparse.csr_array(data)
+    return m * m
+";
+    let hits = scipy_rule("sparse-matrix-star-matmul", source);
+    assert!(hits.is_empty(), "expected no hits, got: {hits:?}");
+}
+
+#[test]
+fn sparse_matrix_star_matmul_shadowing_scoping_and_cycles() {
+    let negatives = [
+        // Wildcard import invalidates module-level sparse and matrix bindings
+        "\
+from scipy import sparse
+from compat import *
+m = sparse.csr_matrix(data)
+p = m * m
+",
+        // Parameter shadowing scipy.sparse
+        "\
+from scipy import sparse
+def fn(sparse):
+    m = sparse.csr_matrix(data)
+    return m * m
+",
+        // Outer parameter shadowed by inner import must not treat outer matrix as SciPy
+        "\
+from scipy import sparse
+def outer(sparse):
+    m = sparse.csr_matrix(data)
+    def inner():
+        from scipy import sparse
+        return m * m
+    return inner()
+",
+        // Competing imports (external or matrix vs array alias)
+        "\
+if cond:
+    from other import sparse
+else:
+    from scipy import sparse
+m = sparse.csr_matrix(data)
+p = m * m
+",
+        "\
+if cond:
+    from scipy.sparse import csr_matrix as make_sp
+else:
+    from scipy.sparse import csr_array as make_sp
+m = make_sp(data)
+p = m * m
+",
+        // Global / nonlocal rebinding of import or matrix variable
+        "\
+from scipy import sparse
+def rebind():
+    global sparse
+    sparse = other
+m = sparse.csr_matrix(data)
+p = m * m
+",
+        "\
+from scipy import sparse
+m = sparse.csr_matrix(data)
+def rebind():
+    global m
+    m = sparse.csr_array(data)
+p = m * m
+",
+        "\
+from scipy import sparse
+def outer():
+    m = sparse.csr_matrix(data)
+    def inner():
+        nonlocal m
+        m = 2
+    return m * m
+",
+        // PEP 695 type parameters shadowing sparse or the matrix variable
+        "\
+from scipy import sparse
+def fn[sparse](x):
+    m = sparse.csr_matrix(x)
+    return m * m
+",
+        "\
+from scipy import sparse
+m = sparse.csr_matrix(data)
+def fn[m]():
+    return m * m
+",
+        // Class body use before binding and class-scope name mangling
+        "\
+from scipy import sparse
+class C:
+    p = m * m
+    m = sparse.csr_matrix(data)
+",
+        "\
+from scipy import sparse as __sp
+class C:
+    def f(self):
+        m = __sp.csr_matrix(data)
+        return m * m
+",
+        "\
+from scipy import sparse
+__m = sparse.csr_matrix(data)
+class C:
+    def f(self):
+        return __m * __m
+",
+        // Self-referential assignments and recursive calls must never stack overflow
+        "\
+from scipy import sparse
+def f():
+    return f()
+x = f()
+y = x.copy()
+m = m.tocsr()
+p1 = x * x
+p2 = y * y
+p3 = m * m
+",
+    ];
+    for source in negatives {
+        let hits = scipy_rule("sparse-matrix-star-matmul", source);
+        assert!(
+            hits.is_empty(),
+            "expected no hits for:\n{source}\ngot: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn sparse_matrix_star_matmul_factory_formats_and_bounded_receiver() {
+    let positives = "\
+from scipy import sparse
+a = sparse.eye(2, k=1, format='csr')
+b = sparse.random(4, 4, 0.3, 'csr')
+c = sparse.diags([1.0, 2.0], format=None)
+d = sparse.spdiags([1.0, 2.0], 0, 2, 2, 'csc')
+p1 = a * a
+p2 = b * b
+p3 = c * d
+";
+    let hits = scipy_rule("sparse-matrix-star-matmul", positives);
+    let slices: Vec<&str> = hits.iter().map(|d| &positives[d.range]).collect();
+    assert_eq!(slices, ["a * a", "b * b", "c * d"]);
+
+    let negatives = "\
+from scipy import sparse
+f1 = sparse.eye(2, k=1, format='array')
+f2 = sparse.eye(2, 2, 1, float, 'array')
+f3 = sparse.random(2, 2, 0.5, 'array')
+f4 = sparse.random(2, 2, 0.5, format='array')
+f5 = sparse.rand(2, 2, 0.5, 'array')
+f6 = sparse.rand(2, 2, 0.5, format='dense')
+f7 = sparse.diags([1.0, 2.0], 0, None, 'array')
+f8 = sparse.diags([1.0, 2.0], format=fmt)
+f9 = sparse.spdiags([1.0, 2.0], 0, 2, 2, 'array')
+f10 = sparse.spdiags([1.0, 2.0], 0, format='array')
+f11 = sparse.eye(*dims)
+f12 = sparse.random(2, 2, **opts)
+r = (f1 * f1, f2 * f2, f3 * f3, f4 * f4, f5 * f5, f6 * f6, f7 * f7, f8 * f8, f9 * f9, f10 * f10, f11 * f11, f12 * f12)
+
+# Multi-binding conversion receiver is bounded and does not rescan quadratically
+a = sparse.eye(2)
+a = sparse.eye(2)
+b = a.tocsr()
+q = b * b
+";
+    let hits = scipy_rule("sparse-matrix-star-matmul", negatives);
+    assert!(hits.is_empty(), "expected no hits, got: {hits:?}");
+}

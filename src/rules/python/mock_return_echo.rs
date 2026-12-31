@@ -4,8 +4,8 @@ use ruff_python_ast::{CmpOp, Expr, ExprCall, Stmt, StmtFunctionDef};
 use ruff_python_semantic::ScopeKind;
 
 use crate::checker::Checker;
-use crate::edits::is_scalar_literal;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::is_pure_literal;
 
 use super::{assignment, test_path};
 
@@ -225,16 +225,4 @@ fn is_literal_args_mock_call(expr: &Expr, mock_name: &str) -> bool {
             .keywords
             .iter()
             .all(|kw| kw.arg.is_some() && is_pure_literal(&kw.value))
-}
-
-fn is_pure_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::List(l) => l.elts.iter().all(is_pure_literal),
-        Expr::Tuple(t) => t.elts.iter().all(is_pure_literal),
-        Expr::Set(s) => s.elts.iter().all(is_pure_literal),
-        Expr::Dict(d) => d.items.iter().all(|item| {
-            item.key.as_ref().is_some_and(is_pure_literal) && is_pure_literal(&item.value)
-        }),
-        _ => is_scalar_literal(expr),
-    }
 }

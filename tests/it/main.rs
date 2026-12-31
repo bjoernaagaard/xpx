@@ -1,8 +1,11 @@
 // Keep these suites in one binary so Cargo links the analyzer only once for them.
+mod aiohttp;
 mod arch;
+mod asyncio;
 mod category_encoders;
 mod coreforecast;
 mod cvxpy;
+mod dask;
 mod differential_xpd;
 mod dspy;
 mod effector;
@@ -14,12 +17,15 @@ mod hamilton;
 mod hierarchicalforecast;
 mod integration;
 mod interpret;
+mod joblib;
 mod jobs;
 mod lightgbm;
 mod linearmodels;
 mod mapie;
 mod mlforecast;
 mod model_diagnostics;
+mod multiprocessing;
+mod numba;
 mod numpy;
 mod optbinning;
 mod optimize;

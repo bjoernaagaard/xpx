@@ -41,6 +41,7 @@ mod single_use_frozen;
 mod solve_in_loop;
 mod sparse_inv_then_multiply;
 mod sparse_matrix_api;
+mod sparse_matrix_star_matmul;
 mod special_complement;
 mod stats_in_column_loop;
 mod ttest_constant_sample;
@@ -98,6 +99,7 @@ pub const RULES: &[&RuleMeta] = &[
     &solve_in_loop::RULE,
     &sparse_inv_then_multiply::RULE,
     &sparse_matrix_api::RULE,
+    &sparse_matrix_star_matmul::RULE,
     &special_complement::RULE,
     &stats_in_column_loop::RULE,
     &ttest_constant_sample::RULE,
@@ -169,6 +171,12 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&special_complement::RULE)
     {
         special_complement::check(checker, bin);
+    }
+    if let Expr::BinOp(bin) = expr
+        && bin.op == ruff_python_ast::Operator::Mult
+        && checker.is_rule_enabled(&sparse_matrix_star_matmul::RULE)
+    {
+        sparse_matrix_star_matmul::check(checker, bin);
     }
     if let Expr::BinOp(bin) = expr
         && matches!(
