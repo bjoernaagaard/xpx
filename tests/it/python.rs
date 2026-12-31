@@ -2680,6 +2680,12 @@ class Service:
             w.simplefilter(\"always\")
             warnings.warn(\"method\", stacklevel=2)
             assert recorded is not None
+
+def loop_without_target() -> None:
+    for _ in range(2):
+        with warnings.catch_warnings():
+            warnings.simplefilter(\"ignore\")
+            warnings.warn(\"loop\", stacklevel=2)
 ";
     let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
     assert!(result.syntax_error.is_none());
@@ -2696,6 +2702,7 @@ class Service:
             "simplefilter(\"default\", FutureWarning)",
             "sf(\"error\", ResourceWarning)",
             "w.simplefilter(\"always\")",
+            "warnings.simplefilter(\"ignore\")",
         ]
     );
     assert!(
@@ -2721,6 +2728,10 @@ class Service:
         "On Python 3.11+, pass `action=\"error\", category=ResourceWarning` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
     );
     assert_eq!(result.diagnostics[4].message, result.diagnostics[1].message);
+    assert_eq!(
+        result.diagnostics[5].message,
+        "On Python 3.11+, pass `action=\"ignore\"` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
 
     let (safe_out, safe_applied) = apply_fixes(source, &result.diagnostics, false);
     let (unsafe_out, unsafe_applied) = apply_fixes(source, &result.diagnostics, true);
@@ -2745,6 +2756,7 @@ fn catch_warnings_action_stays_silent_on_adversarial_and_control_modules() {
         "class Desc:\n    def __get__(self, inst, owner): return UserWarning\nclass Holder:\n    cat = Desc()\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', Holder().cat)\n        run()\n",
         // Star imports, shadowed parameters, external global/nonlocal rebinding, rebound from-imports, shadowed categories.
         "from m import *\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('error')\n        run()\n",
+        "from m import *\ndef f():\n    import warnings\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore')\n        run()\n",
         "from m import *\ndef f():\n    import warnings\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
         "def f(warnings):\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
         "def f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\ndef change(other):\n    global warnings\n    warnings = other\n",
@@ -2768,6 +2780,10 @@ fn catch_warnings_action_stays_silent_on_adversarial_and_control_modules() {
         "def f(caught):\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
         "def f():\n    caught = None\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
         "def f():\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def f():\n    for _ in range(2):\n        with warnings.catch_warnings(record=True) as caught:\n            warnings.simplefilter('always')\n            run(caught)\n",
+        "def f(cond):\n    while cond():\n        with warnings.catch_warnings(record=True) as caught:\n            warnings.simplefilter('ignore')\n            run(caught)\n",
+        "class C:\n    def probe(self, _C__w):\n        with warnings.catch_warnings(record=True) as __w:\n            warnings.simplefilter('ignore', ResourceWarning)\n            run(__w)\n",
+        "class C:\n    def probe(self, __w):\n        with warnings.catch_warnings(record=True) as _C__w:\n            warnings.simplefilter('ignore', ResourceWarning)\n            run(_C__w)\n",
         "def f():\n    global caught\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
         "def outer():\n    caught = None\n    def inner():\n        nonlocal caught\n        with warnings.catch_warnings(record=True) as caught:\n            warnings.simplefilter('always')\n            run(caught)\n",
         "def outer():\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n    def inner():\n        nonlocal caught\n        caught = []\n",

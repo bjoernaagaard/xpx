@@ -27,15 +27,16 @@ pub fn check(checker: &mut Checker<'_>, with_stmt: &StmtWith) {
     else {
         return;
     };
-    let ctx_args = &ctx.arguments;
-    let valid_ctx = ctx_args.is_empty()
-        || (ctx_args.len() == 1
-            && ctx_args
-                .find_keyword("record")
+    let a = &ctx.arguments;
+    let valid_ctx = a.is_empty()
+        || (a.len() == 1
+            && a.find_keyword("record")
                 .is_some_and(|kw| kw.value.is_boolean_literal_expr()));
+    let sem = checker.semantic();
     if with_stmt.is_async
         || with_stmt.body.len() < 2
-        || checker.semantic().current_scope().kind.is_class()
+        || sem.current_scope().kind.is_class()
+        || sem.global_scope().uses_star_imports()
         || !valid_ctx
         || !filter.arguments.keywords.is_empty()
     {
@@ -45,8 +46,8 @@ pub fn check(checker: &mut Checker<'_>, with_stmt: &StmtWith) {
         return;
     };
     let (Some(ctx_head), Some(filter_head)) = (
-        warnings_callee_head(checker, &ctx.func, "catch_warnings"),
-        warnings_callee_head(checker, &filter.func, "simplefilter"),
+        warnings_callee(checker, &ctx.func, "catch_warnings"),
+        warnings_callee(checker, &filter.func, "simplefilter"),
     ) else {
         return;
     };
@@ -60,13 +61,10 @@ pub fn check(checker: &mut Checker<'_>, with_stmt: &StmtWith) {
         Some(cat) => format!("action=\"{action}\", category={cat}"),
         None => format!("action=\"{action}\""),
     };
-    checker.report(
-        &RULE,
-        filter.range(),
-        format!(
-            "On Python 3.11+, pass `{args}` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
-        ),
+    let msg = format!(
+        "On Python 3.11+, pass `{args}` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
     );
+    checker.report(&RULE, filter.range(), msg);
 }
 
 fn parse_filter_args(
@@ -88,21 +86,20 @@ fn parse_filter_args(
     let sem = checker.semantic();
     (sem.match_builtin_expr(expr, cat)
         && sem.has_builtin_binding(cat)
-        && !sem.global_scope().uses_star_imports()
         && !checker.externally_rebound(ScopeId::global(), cat)
         && !checker.is_shadowed_by_active_type_param(cat, None))
     .then_some((action, Some(cat)))
 }
 
-fn warnings_callee_head<'a>(
-    checker: &Checker<'_>,
-    func: &'a Expr,
-    member: &str,
-) -> Option<&'a str> {
+fn has_class_mangle_collision(checker: &Checker<'_>, name: &str) -> bool {
+    let sem = checker.semantic();
+    name.starts_with('_') && name.contains("__") && sem.current_scopes().any(|s| s.kind.is_class())
+}
+
+fn warnings_callee<'a>(checker: &Checker<'_>, func: &'a Expr, member: &str) -> Option<&'a str> {
     let (head, scope) = expr_head_name(func).zip(checker.eager_head_binding_scope(func))?;
     let sem = checker.semantic();
-    let mangled = head.id.starts_with('_') && head.id.contains("__");
-    if (mangled && sem.current_scopes().any(|s| s.kind.is_class()))
+    if has_class_mangle_collision(checker, &head.id)
         || !sem.matches_qualified_name(func, &["warnings", member])
         || !checker.resolves_unambiguously_to_module(func, "warnings")
         || checker.is_shadowed_by_active_type_param(&head.id, Some(scope))
@@ -110,10 +107,8 @@ fn warnings_callee_head<'a>(
         return None;
     }
     let (mut precedes, mut ok) = (scope != sem.scope_id, true);
-    for b in sem.scopes[scope]
-        .get_all(&head.id)
-        .map(|id| sem.binding(id))
-    {
+    for id in sem.scopes[scope].get_all(&head.id) {
+        let b = sem.binding(id);
         if b.as_any_import().is_some() {
             let stmt = b.statement(sem)?;
             ok &= is_unconditional_in_scope(checker, scope, stmt);
@@ -131,6 +126,8 @@ fn valid_target(checker: &Checker<'_>, target: &Expr, disallow: [Option<&str>; 3
     let scope = sem.current_scope();
     let mut bindings = scope.get_all(id);
     matches!(scope.kind, ScopeKind::Function(_))
+        && !checker.in_loop()
+        && !has_class_mangle_collision(checker, id)
         && !disallow.contains(&Some(id))
         && !checker.externally_rebound(sem.scope_id, id)
         && matches!(
