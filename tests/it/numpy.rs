@@ -2319,6 +2319,22 @@ Conditional().tril(np.ones((3, 3)))
             "shadowed_builtins",
             "import numpy as np\ndef f(len, float):\n    n = len([1, 2])\n    return np.tril(np.ones((n, n)))\n",
         ),
+        (
+            "class_conditional_import_fallback",
+            "\
+class Base:
+    def ones(self, shape): return shape
+    def tril(self, value): return value
+class Child(Base):
+    def ones(self, shape): return 'child'
+np = Child()
+use_numpy = False
+class C:
+    if use_numpy:
+        import numpy as np
+    result = np.tril(np.ones((3, 3)))
+",
+        ),
     ];
     for (label, src) in control_modules {
         let hits = check(rule, src);

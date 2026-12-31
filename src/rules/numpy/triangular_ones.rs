@@ -55,11 +55,12 @@ fn numpy_module<'a>(
     let attr = super::numpy_attr(checker, &call.func)?;
     let module = attr.value.as_name_expr()?;
     let sem = checker.semantic();
+    let id = sem.resolve_name(module)?;
     (attr.attr.as_str() == member
+        && !sem.scopes[sem.binding(id).scope].kind.is_class()
         && checker.resolves_unambiguously_to_module(&call.func, "numpy")
         && sem.matches_qualified_name(&call.func, &["numpy", member]))
-    .then(|| sem.resolve_name(module).map(|id| (module, id)))
-    .flatten()
+    .then_some((module, id))
 }
 
 fn same_square_dim(checker: &Checker<'_>, first: &Expr, second: &Expr) -> Option<()> {
