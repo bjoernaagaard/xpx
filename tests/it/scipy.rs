@@ -3185,3 +3185,56 @@ def fn(set, frozenset, list, format):
     assert_eq!(hits.len(), 1);
     assert_eq!(&shadowed_builtins[hits[0].range], "stats.t(5).ppf(p)");
 }
+
+#[test]
+fn single_use_frozen_multiline_paths_and_argument_lists() {
+    for multiline_path in [
+        "from scipy import stats\nx = (stats\n     .t)(5).ppf(0.9)\n",
+        "from scipy import stats\nx = (stats\n    .gennorm(1.4)).var()\n",
+    ] {
+        let hits = scipy_rule("single-use-frozen", multiline_path);
+        assert!(
+            hits.is_empty(),
+            "multiline distribution path should be skipped:\n{multiline_path}"
+        );
+    }
+
+    let multiline_args = "\
+from scipy import stats
+a = stats.f(
+    3,
+    10,
+).sf(
+    2.0,
+)
+b = stats.gennorm(
+    beta=1.4,
+).var()
+c = (
+    stats.t(5)
+    .ppf(0.9)
+)
+";
+    let hits = scipy_rule("single-use-frozen", multiline_args);
+    let expected = [
+        (
+            "stats.f(\n    3,\n    10,\n).sf(\n    2.0,\n)",
+            "Call stats.f.sf(2.0, 3, 10) directly instead of freezing stats.f for one evaluation.",
+        ),
+        (
+            "stats.gennorm(\n    beta=1.4,\n).var()",
+            "Call stats.gennorm.var(beta=1.4) directly instead of freezing stats.gennorm for one evaluation.",
+        ),
+        (
+            "stats.t(5)\n    .ppf(0.9)",
+            "Call stats.t.ppf(0.9, 5) directly instead of freezing stats.t for one evaluation.",
+        ),
+    ];
+    assert_eq!(hits.len(), expected.len());
+    for (hit, (slice, msg)) in hits.iter().zip(expected) {
+        assert_eq!(hit.severity, Severity::Info);
+        assert!(hit.fix.is_none());
+        assert_eq!(&multiline_args[hit.range], slice);
+        assert_eq!(hit.message, msg);
+    }
+}

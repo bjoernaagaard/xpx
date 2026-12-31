@@ -1,4 +1,5 @@
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Number, Operator};
+use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -24,6 +25,7 @@ pub fn check<'a>(
         || in_comprehension(checker)
         || super::has_comment(checker, call)
         || super::in_compat_code(checker)
+        || checker.source().contains_line_break(frozen.func.range())
         || has_competing_parent(checker, call)
     {
         return;
@@ -109,11 +111,7 @@ fn has_competing_parent(checker: &Checker<'_>, call: &ExprCall) -> bool {
     match checker.semantic().current_expression_parent() {
         Some(Expr::BinOp(bin)) => bin.op == Operator::Sub,
         Some(Expr::Call(parent)) => {
-            parent
-                .arguments
-                .args
-                .first()
-                .is_some_and(|arg| arg.range() == call.range())
+            parent.arguments.args.first().map(Ranged::range) == Some(call.range())
                 && super::module_member(checker, &parent.func, "numpy", "log")
         }
         _ => false,
