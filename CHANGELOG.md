@@ -4,6 +4,32 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-31
+
+### Added
+
+- 8 new rules across `optimize`, `python`, `numpy`, and `scipy`, bringing the catalog to **629 domain rules across 42 active packs** plus 2 inline suppression checks (631 total, after retiring 2 noisy rules) (#105):
+  - `optimize`: `optimize/repeated-list-element` (with safe autofix), `optimize/list-then-sort`.
+  - `python`: `python/exp-minus-one`, `python/catch-warnings-action`.
+  - `numpy`: `numpy/triangular-ones`, `numpy/linalg-matrix-diagonal-trace`.
+  - `scipy`: `scipy/single-use-frozen`, `scipy/redundant-sparse-array-wrapper`.
+
+### Changed
+
+- Consolidated shared native helpers across packs (`edits::has_class_scope_name_collision`, `rules::is_unshadowed_builtin`, `rules::is_deprecated_decorator`, `numpy::numpy_member`) and handled materialized `BindingKind::Builtin` bindings for `from builtins import ...` in `Checker::scope_bindings_tail_for_any_module` (#105).
+
+### Removed
+
+- Retired `pandas/inline-column-list` and `python/wildcard-import` due to low signal / high noise (#105).
+
+### Fixed
+
+- Tightened 10 existing rules and autofixes across `optimize`, `pandas`, `python`, and `scipy` (#104, #105):
+  - `optimize`: exclude local tuple lookups from `optimize/repeated-mask`.
+  - `pandas`: skip pyarrow engine advice on known text `open()` / `io.StringIO` streams in `pandas/read-json-lines-engine`, and fix `pandas/mask-precedence` false positives.
+  - `python`: preserve Pydantic dataclass validation (bare and called `@pydantic.dataclasses.dataclass`) in `python/record-without-namedtuple`, resolve Hypothesis `HealthCheck` semantically in `python/test-suppressed-health-check`, resolve pytest/unittest skip markers before unsafe edits in `python/test-skip`, fix `python/symbol-alias` and `python/import-alias` false positives, and clarify `python/hasattr-probe`.
+  - `scipy`: remove unsafe autofix on stream warnings in `scipy/rng-keyword`.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added
@@ -132,7 +158,8 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 - `feature-engineering` (3 rules) and `time-series` (5 rules) workflow packs remain empty stubs pending a decision on import gating.
 - `python/source-derived-name` requires project-level `[tool.xpd.references]` configuration and remains unregistered in `0.1.0`.
 
-[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/bjoernaagaard/xpx/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/bjoernaagaard/xpx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/bjoernaagaard/xpx/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/bjoernaagaard/xpx/compare/v0.3.0...v0.3.1
