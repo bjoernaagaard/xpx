@@ -7,12 +7,8 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      check_only:
-        description: "Run only the core format, clippy, and test gate"
-        type: boolean
-        default: false
       check_binary_size:
-        description: "Enforce the pure release binary size gate even when check_only is true"
+        description: "Enforce the pure release binary size gate"
         type: boolean
         default: false
 
@@ -48,10 +44,10 @@ jobs:
           rustfmt --edition 2024 --check src/rules/*/mod.rs
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Validate package metadata
         run: python3 tests/test_wheels.py Versions
@@ -69,7 +65,7 @@ jobs:
       - name: Release build (binary size gate)
         env:
           CARGO_PROFILE_RELEASE_PANIC: abort
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Report and gate pure release binary size
         run: |

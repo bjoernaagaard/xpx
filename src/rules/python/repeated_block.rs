@@ -275,7 +275,11 @@ fn possible_splits_for_triple(v0: &str, v1: &str, v2: &str) -> Option<Vec<(usize
 }
 
 fn eq_bytes_with_budget(a: &[u8], b: &[u8], budget: &mut usize) -> Option<bool> {
-    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(
+        a.len(),
+        b.len(),
+        "callers slice each candidate to the comparison key's byte length"
+    );
     if a.is_empty() {
         return Some(true);
     }
