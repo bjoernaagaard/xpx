@@ -1148,6 +1148,65 @@ fn record_without_namedtuple() {
 }
 
 #[test]
+fn record_without_namedtuple_preserves_pydantic_validation() {
+    let rule = "record-without-namedtuple";
+    for decorators in [
+        "import pydantic.dataclasses\n@pydantic.dataclasses.dataclass(frozen=True)",
+        "from pydantic.dataclasses import dataclass\n@dataclass(frozen=True)",
+        "from pydantic import dataclasses\n@dataclasses.dataclass(frozen=True)",
+        "from pydantic.dataclasses import dataclass as pdc\n@pdc(frozen=True)",
+        // A different decorator can supply the frozen match, in either order.
+        "import attrs\nfrom pydantic.dataclasses import dataclass as pdc\n@attrs.frozen\n@pdc()",
+        "import attrs\nimport pydantic.dataclasses as pd\n@pd.dataclass()\n@attrs.frozen",
+    ] {
+        let source = format!("{decorators}\nclass Record:\n    value: int\n");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+        assert_eq!(fixed(rule, &source), source);
+    }
+
+    let inherited = r"from dataclasses import dataclass
+from pydantic.dataclasses import dataclass as pdc
+
+@pdc(frozen=True)
+class Base:
+    value: int
+
+@dataclass(frozen=True)
+class Derived(Base):
+    value: int = 0
+";
+    assert_eq!(marked(rule, inherited), [""; 0]);
+}
+
+#[test]
+fn record_without_namedtuple_requires_an_exact_unambiguous_pydantic_import() {
+    let rule = "record-without-namedtuple";
+    let record = "class Record:\n    value: int";
+    for imports in [
+        "from pydantic.v1.dataclasses import dataclass",
+        "from pydantic.dataclasses import dataclass\nfrom compat import *",
+        "from dataclasses import dataclass\nfrom pydantic.dataclasses import dataclass",
+        "from pydantic.dataclasses import dataclass\ndataclass = other",
+    ] {
+        let source = format!("{imports}\n@dataclass(frozen=True)\n{record}\n");
+        assert_eq!(marked(rule, &source), [record], "{source}");
+    }
+    let local = "from pydantic.dataclasses import dataclass\ndef build(dataclass):\n    @dataclass(frozen=True)\n    class Local:\n        value: int\n";
+    assert_eq!(marked(rule, local), ["class Local:\n        value: int"]);
+
+    for decorator in [
+        "from dataclasses import dataclass\n@dataclass(frozen=True)",
+        "import attrs\n@attrs.frozen",
+    ] {
+        let source = format!("import pydantic.dataclasses\n{decorator}\n{record}\n");
+        assert_eq!(marked(rule, &source), [record]);
+        let result = xpx::check_source(&source, Path::new("example.py"), &rules(rule));
+        assert_eq!(apply_fixes(&source, &result.diagnostics, false).1, 0);
+        assert!(fixed(rule, &source).contains("class Record(NamedTuple):"));
+    }
+}
+
+#[test]
 fn multiline_attribute_fallback() {
     let source = "answer = (item\n    .value) if hasattr(item, 'value') else item.old";
     assert_eq!(fixed("hasattr-probe", source), "answer = item.value");
