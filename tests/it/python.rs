@@ -2645,3 +2645,148 @@ fn exp_minus_one_stays_silent_on_adversarial_and_control_modules() {
         assert!(marked(rule, source).is_empty(), "{source}");
     }
 }
+
+#[test]
+fn catch_warnings_action_reports_exact_spans_and_messages_without_autofix() {
+    let rule = "catch-warnings-action";
+    let source = "\
+import warnings
+import warnings as w
+from warnings import catch_warnings, simplefilter
+from warnings import catch_warnings as cw, simplefilter as sf
+
+with warnings.catch_warnings():
+    warnings.simplefilter(\"ignore\", UserWarning)  # trailing comment
+    warnings.warn(\"module\", stacklevel=2)
+
+def capture() -> int:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter(\"always\")
+        warnings.warn(\"example\", stacklevel=2)
+        return len(caught)
+
+def direct_and_nested() -> None:
+    with catch_warnings(record=False) as outer:
+        simplefilter(\"default\", FutureWarning)
+        with cw():
+            sf(\"error\", ResourceWarning)
+            warnings.simplefilter(\"ignore\")
+            warnings.warn(\"nested\", stacklevel=2)
+        assert outer is None
+
+class Service:
+    def check(self) -> None:
+        with w.catch_warnings(record=True) as recorded:
+            w.simplefilter(\"always\")
+            warnings.warn(\"method\", stacklevel=2)
+            assert recorded is not None
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "warnings.simplefilter(\"ignore\", UserWarning)",
+            "warnings.simplefilter(\"always\")",
+            "simplefilter(\"default\", FutureWarning)",
+            "sf(\"error\", ResourceWarning)",
+            "w.simplefilter(\"always\")",
+        ]
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == xpx::registry::Severity::Info && d.fix.is_none())
+    );
+    assert_eq!(
+        result.diagnostics[0].message,
+        "On Python 3.11+, pass `action=\"ignore\", category=UserWarning` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+    assert_eq!(
+        result.diagnostics[1].message,
+        "On Python 3.11+, pass `action=\"always\"` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+    assert_eq!(
+        result.diagnostics[2].message,
+        "On Python 3.11+, pass `action=\"default\", category=FutureWarning` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+    assert_eq!(
+        result.diagnostics[3].message,
+        "On Python 3.11+, pass `action=\"error\", category=ResourceWarning` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+    assert_eq!(result.diagnostics[4].message, result.diagnostics[1].message);
+
+    let (safe_out, safe_applied) = apply_fixes(source, &result.diagnostics, false);
+    let (unsafe_out, unsafe_applied) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(safe_applied, 0);
+    assert_eq!(unsafe_applied, 0);
+    assert_eq!(safe_out, source);
+    assert_eq!(unsafe_out, source);
+}
+
+#[test]
+fn catch_warnings_action_stays_silent_on_adversarial_and_control_modules() {
+    let rule = "catch-warnings-action";
+    let pre = "import warnings\nimport math\nimport numpy as np\n";
+    for body in [
+        // Unrelated stdlib/user types, sets, frozensets, bitmasks, custom simplefilter methods.
+        "class Filter:\n    def simplefilter(self, action): return action\ndef f(bits, obj):\n    return {1, 2} - {1}, frozenset({1}) - frozenset(), bits & 1, (bits | 1) - 1, {'a': 1}, Filter().simplefilter('always'), obj.simplefilter('ignore')\n",
+        "class Filter:\n    def simplefilter(self, action): return action\ndef f():\n    flt = Filter()\n    with warnings.catch_warnings():\n        flt.simplefilter('always')\n        run()\n",
+        // Subclass overriding __enter__.
+        "class Custom(warnings.catch_warnings):\n    def __enter__(self): return self\n    def __exit__(self, *args): return True\ndef f():\n    with Custom() as current:\n        warnings.simplefilter('always')\n        run(current)\n",
+        // Proxy category and conditional descriptors.
+        "class Proxy:\n    def __getattr__(self, key): return UserWarning\ndef f(lookup):\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', Proxy().category)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', lookup.category)\n        run()\n",
+        "class Desc:\n    def __get__(self, inst, owner): return UserWarning\nclass Holder:\n    cat = Desc()\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', Holder().cat)\n        run()\n",
+        // Star imports, shadowed parameters, external global/nonlocal rebinding, rebound from-imports, shadowed categories.
+        "from m import *\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('error')\n        run()\n",
+        "from m import *\ndef f():\n    import warnings\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
+        "def f(warnings):\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "def f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\ndef change(other):\n    global warnings\n    warnings = other\n",
+        "from warnings import catch_warnings, simplefilter\nsimplefilter = custom_filter\ndef f():\n    with catch_warnings():\n        simplefilter('always')\n        run()\n",
+        "from warnings import catch_warnings, simplefilter\nfrom other import simplefilter\ndef f():\n    with catch_warnings():\n        simplefilter('always')\n        run()\n",
+        "from warnings import simplefilter\ndel simplefilter\ndef f():\n    with warnings.catch_warnings():\n        simplefilter('always')\n        run()\n",
+        "def f(UserWarning):\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
+        "UserWarning = CustomWarning\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
+        "def f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\ndef change(other):\n    global UserWarning\n    UserWarning = other\n",
+        "def f[UserWarning]():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
+        "def f[warnings]():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "class C[warnings]:\n    def m(self):\n        with warnings.catch_warnings():\n            warnings.simplefilter('always')\n            run()\n",
+        "class C[FutureWarning]:\n    def m(self):\n        with warnings.catch_warnings():\n            warnings.simplefilter('ignore', FutureWarning)\n            run()\n",
+        // Class bodies.
+        "class C:\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore')\n        x = run()\n",
+        // Multiple managers, async with, unsafe/reused/module/global/nonlocal/colliding targets.
+        "def f(noisy):\n    with warnings.catch_warnings(), noisy():\n        warnings.simplefilter('always')\n        run()\n    with noisy(), warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "async def f():\n    async with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "def f(obj, items):\n    with warnings.catch_warnings() as obj.captured:\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings() as items[0]:\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings() as (a, b):\n        warnings.simplefilter('ignore')\n        run(a, b)\n",
+        "with warnings.catch_warnings(record=True) as caught:\n    warnings.simplefilter('always')\n    run(caught)\n",
+        "def f(caught):\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def f():\n    caught = None\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def f():\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def f():\n    global caught\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def outer():\n    caught = None\n    def inner():\n        nonlocal caught\n        with warnings.catch_warnings(record=True) as caught:\n            warnings.simplefilter('always')\n            run(caught)\n",
+        "def outer():\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n    def inner():\n        nonlocal caught\n        caught = []\n",
+        "def f():\n    with warnings.catch_warnings(record=True) as warnings:\n        warnings.simplefilter('always')\n        run()\n",
+        "def f():\n    with warnings.catch_warnings(record=True) as UserWarning:\n        warnings.simplefilter('always', UserWarning)\n        run()\n",
+        // Unsupported context call args and filter forms.
+        "def f(mock, flag, action, args, kwargs):\n    with warnings.catch_warnings(module=mock):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings(action='error'):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings(record=flag):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings(record=1):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings(record=True, action='ignore'):\n        warnings.simplefilter('always')\n        run()\n    with warnings.catch_warnings(**kwargs):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings():\n        warnings.filterwarnings('ignore', message='partial')\n        run()\n    with warnings.catch_warnings():\n        run()\n        warnings.simplefilter('ignore')\n    with warnings.catch_warnings():\n        pass\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings():\n        'docstring'\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore')\n    with warnings.catch_warnings():\n        warnings.simplefilter(action())\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('bad-action')\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('once')\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', CustomWarning)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning, 10)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', lineno=0)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', append=True)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter(action='ignore')\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter(*args)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', **kwargs)\n        run()\n",
+    ] {
+        let source = format!("{pre}{body}");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for source in [
+        "def f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "from . import warnings\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "if flag:\n    import warnings\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "import warnings as __w\nclass C:\n    def f(self):\n        with __w.catch_warnings():\n            __w.simplefilter('always')\n            run()\n",
+        "import warnings\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n    import warnings\n",
+        "import builtins\nimport warnings\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', builtins.UserWarning)\n        run()\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}

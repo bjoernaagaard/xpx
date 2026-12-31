@@ -137,6 +137,13 @@
       "pack": "python",
       "severity": "info",
       "variants": [{"fix_safety": null}]
+    },
+    {
+      "full_id": "python/catch-warnings-action",
+      "id": "catch-warnings-action",
+      "pack": "python",
+      "severity": "info",
+      "variants": [{"fix_safety": null}]
     }
   ]
 }

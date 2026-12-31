@@ -1,3 +1,4 @@
+pub mod catch_warnings_action;
 pub mod citation_outside_references;
 pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
@@ -59,6 +60,7 @@ use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::{current_suite, last_identifier, lists_every_argument};
 
 pub const RULES: &[&RuleMeta] = &[
+    &catch_warnings_action::RULE,
     &citation_outside_references::RULE,
     &comprehension_among_arguments::RULE,
     &comprehension_merges_dicts::RULE,
@@ -246,6 +248,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::For(loop_stmt) => check_for(checker, loop_stmt),
         Stmt::While(loop_stmt) if checker.is_rule_enabled(&front_pop_in_loop::RULE) => {
             front_pop_in_loop::check(checker, loop_stmt);
+        }
+        Stmt::With(with_stmt) if checker.is_rule_enabled(&catch_warnings_action::RULE) => {
+            catch_warnings_action::check(checker, with_stmt);
         }
         Stmt::Raise(raise) if checker.is_rule_enabled(&error_message_prefix::RULE) => {
             error_message_prefix::check(checker, raise);
