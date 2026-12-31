@@ -1,5 +1,6 @@
 use ruff_python_ast::helpers::{any_over_expr, is_const_true};
 use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_semantic::{BindingKind, ScopeId};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -49,7 +50,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 }
 
-/// With `chunksize` or `nrows`, or a text buffer, the pyarrow engine raises.
+/// With `chunksize` or `nrows`, or a text stream, the pyarrow engine raises.
 fn reads_lines_without_engine<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> bool {
     let arguments = &call.arguments;
     arguments
@@ -61,10 +62,17 @@ fn reads_lines_without_engine<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> 
         && is_pandas_function(checker, &call.func, "read_json")
         && !arguments
             .find_argument_value("path_or_buf", 0)
-            .is_some_and(|source| {
-                makes_text_buffer(source)
-                    || checker.all_assignments_match(source, makes_text_buffer)
-            })
+            .is_some_and(|source| is_known_text_source(checker, source))
+}
+
+fn is_known_text_source(checker: &Checker<'_>, source: &Expr) -> bool {
+    if makes_text_buffer(source) || opens_text_file(checker, source) {
+        return true;
+    }
+    let same_scope = checker.eager_head_binding_scope(source) == Some(checker.semantic().scope_id);
+    checker.all_assignments_match(source, |assigned| {
+        makes_text_buffer(assigned) || (same_scope && opens_text_file(checker, assigned))
+    })
 }
 
 fn makes_text_buffer(source: &Expr) -> bool {
@@ -73,6 +81,67 @@ fn makes_text_buffer(source: &Expr) -> bool {
         Expr::Attribute(attr) => attr.attr.as_str() == "StringIO",
         _ => false,
     })
+}
+
+/// Returns `true` for a direct bare builtin `open(...)` call proven to open a text stream.
+fn opens_text_file(checker: &Checker<'_>, source: &Expr) -> bool {
+    let Expr::Call(call) = source else {
+        return false;
+    };
+    is_builtin_open(checker, &call.func)
+        && lists_every_argument(&call.arguments)
+        && call.arguments.find_argument_value("file", 0).is_some()
+        && call
+            .arguments
+            .find_argument_value("mode", 1)
+            .is_none_or(|mode| {
+                matches!(
+                    mode,
+                    Expr::StringLiteral(literal)
+                        if matches!(literal.value.to_str(), "r" | "rt" | "r+")
+                )
+            })
+}
+
+fn is_builtin_open(checker: &Checker<'_>, func: &Expr) -> bool {
+    let Expr::Name(name) = func else {
+        return false;
+    };
+    let semantic = checker.semantic();
+    if !semantic.match_builtin_expr(func, "open") {
+        return false;
+    }
+    if name.id.as_str() == "open"
+        && semantic.has_builtin_binding("open")
+        && !semantic.global_scope().uses_star_imports()
+        && !checker.externally_rebound(ScopeId::global(), "open")
+    {
+        return true;
+    }
+    let Some(scope) = checker.eager_head_binding_scope(func) else {
+        return false;
+    };
+    if semantic.scopes[scope].uses_star_imports()
+        || checker.externally_rebound(scope, name.id.as_str())
+    {
+        return false;
+    }
+    let mut saw_import = false;
+    for id in semantic.scopes[scope].get_all(name.id.as_str()) {
+        if semantic.rebinding_scopes(id).is_some() {
+            return false;
+        }
+        match &semantic.binding(id).kind {
+            BindingKind::Annotation | BindingKind::Builtin => {}
+            BindingKind::FromImport(import)
+                if import.qualified_name.segments() == ["builtins", "open"] =>
+            {
+                saw_import = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_import
 }
 
 /// Returns `true` for `json.loads(line) for line in file` as a list or a generator.
