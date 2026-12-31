@@ -1775,43 +1775,104 @@ fn scipy_rewrites_preserve_multiline_expressions() {
     );
 }
 
+fn assert_rng_keyword_hits(source: &str, expected: &[(&str, &str)]) {
+    let hits = scipy_rule("rng-keyword", source);
+    assert_eq!(
+        hits.len(),
+        expected.len(),
+        "source:\n{source}\nhits: {hits:?}"
+    );
+    for (hit, &(slice, msg)) in hits.iter().zip(expected) {
+        assert_eq!(hit.severity, Severity::Warning);
+        assert_eq!(&source[hit.range], slice);
+        assert_eq!(hit.message, msg);
+        assert!(hit.fix.is_none());
+    }
+    assert_eq!(apply_fixes(source, &hits, false), (source.to_string(), 0));
+    assert_eq!(apply_fixes(source, &hits, true), (source.to_string(), 0));
+}
+
 #[test]
 fn rng_keyword_examples_and_guards() {
-    let imports = "from scipy.stats import qmc\nfrom scipy.sparse.linalg import svds";
-    scipy_rewrite(
-        "rng-keyword",
-        imports,
-        "engine = qmc.Sobol(d=2, seed=0)",
-        "engine = qmc.Sobol(d=2, rng=0)",
+    let sobol_msg = "qmc.Sobol accepts rng= for new code. Keep seed= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let svds_msg = "svds accepts rng= for new code. Keep random_state= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let boot_msg = "stats.bootstrap accepts rng= for new code. Keep random_state= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let both_seed_msg = "Both seed= and rng= are present. Choose the stream you intend; do not rename seed= to a second rng=.";
+    let both_rs_msg = "Both random_state= and rng= are present. Choose the stream you intend; do not rename random_state= to a second rng=.";
+
+    let examples = "\
+import numpy as np
+from scipy import stats
+from scipy.stats import qmc
+from scipy.sparse.linalg import svds
+engine = qmc.Sobol(d=2, seed=0)
+U, s, Vt = svds(A, k=3, random_state=0)
+qmc.Sobol(1, seed=42).random(2)
+stats.bootstrap((x,), np.mean, random_state=seed)
+qmc.Sobol(2, seed = np.random.default_rng(42))
+qmc.Sobol(2, seed=None)
+qmc.Sobol(2, seed=np.random.RandomState(42))
+stats.bootstrap((x,), np.mean, random_state=None)
+stats.bootstrap((x,), np.mean, random_state=np.random.RandomState(42))
+stats.bootstrap((x,), np.mean, random_state=np.random.default_rng(42))
+qmc.Sobol(2, seed=42, **opts)
+qmc.Sobol(2, **opts)
+qmc.Sobol(2, True, 42)
+class Child(qmc.Sobol):
+    def __init__(self, d, *, seed=None):
+        super().__init__(d, seed=seed)
+Child(1, seed=42)
+";
+    assert_rng_keyword_hits(
+        examples,
+        &[
+            ("seed=0", sobol_msg),
+            ("random_state=0", svds_msg),
+            ("seed=42", sobol_msg),
+            ("random_state=seed", boot_msg),
+            ("seed = np.random.default_rng(42)", sobol_msg),
+            ("seed=None", sobol_msg),
+            ("seed=np.random.RandomState(42)", sobol_msg),
+            ("random_state=None", boot_msg),
+            ("random_state=np.random.RandomState(42)", boot_msg),
+            ("random_state=np.random.default_rng(42)", boot_msg),
+            ("seed=42", sobol_msg),
+        ],
     );
-    scipy_rewrite(
-        "rng-keyword",
-        imports,
-        "U, s, Vt = svds(A, k=3, random_state=0)",
-        "U, s, Vt = svds(A, k=3, rng=0)",
-    );
-    let source = "
+
+    let guarded = "\
 import scipy as sp
 from scipy.stats import PermutationMethod as method
 method(random_state = 1)
 sp.stats.qmc.Halton(d=2, seed=0, rng=r)
+sp.stats.bootstrap((x,), f, random_state=0, rng=r)
 sp.stats.qmc.Halton(d=2, random_state=0)
+sp.stats.bootstrap((x,), f, seed=0)
 if sp_base_version < minimum:
     sp.optimize.check_grad(f, g, x, seed=0)
 method(random_state=0) if NumpyVersion(v) < minimum else method(rng=0)
 def f(method):
     method(random_state=0)
 ";
-    let hits = scipy_rule("rng-keyword", source);
-    assert_eq!(hits.len(), 2);
-    assert_eq!(&source[hits[0].range], "random_state = 1");
-    assert_eq!(
-        apply_fixes(source, &hits, true).0,
-        source.replace("random_state =", "rng =")
+    assert_rng_keyword_hits(
+        guarded,
+        &[
+            (
+                "random_state = 1",
+                "method accepts rng= for new code. Keep random_state= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.",
+            ),
+            ("seed=0", both_seed_msg),
+            ("random_state=0", both_rs_msg),
+        ],
     );
-    assert!(hits[1].fix.is_none());
+}
 
-    let source = "\
+#[test]
+fn rng_keyword_aliased_and_full_pack() {
+    let sobol_msg = "qmc.Sobol accepts rng= for new code. Keep seed= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let rand_arr_msg = "s.random_array accepts rng= for new code. Keep random_state= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let both_seed_msg = "Both seed= and rng= are present. Choose the stream you intend; do not rename seed= to a second rng=.";
+    let aliased = "\
 from scipy import sparse as s
 from scipy.stats import qmc
 s.random_array((rows, cols), density=.05, random_state=rng, format='csc')
@@ -1826,39 +1887,163 @@ def shadow(s, qmc):
     s.random_array((3, 3), random_state=0)
     qmc.Sobol(d=2, seed=0)
 ";
-    let hits = scipy_rule("rng-keyword", source);
-    assert_eq!(hits.len(), 4);
-    for (hit, highlighted) in
-        hits.iter()
-            .zip(["random_state=rng", "random_state=42", "seed = 0", "seed=0"])
-    {
-        assert_eq!(&source[hit.range], highlighted);
-        assert!(hit.message.contains(
-            "Switching to rng= can change the random stream, especially with an integer seed."
-        ));
-    }
-    assert!(
-        hits[0]
-            .message
-            .contains("s.random_array takes rng= since SciPy 1.15")
+    assert_rng_keyword_hits(
+        aliased,
+        &[
+            ("random_state=rng", rand_arr_msg),
+            ("random_state=42", rand_arr_msg),
+            ("seed = 0", sobol_msg),
+            ("seed=0", both_seed_msg),
+        ],
     );
-    assert!(
-        hits[0]
-            .message
-            .contains("Keep random_state= for compatibility")
-    );
-    assert!(hits[2].message.contains("Keep seed= for compatibility"));
-    assert!(hits[3].fix.is_none());
-    assert_eq!(apply_fixes(source, &hits, false), (source.to_string(), 0));
-    let (fixed, count) = apply_fixes(source, &hits, true);
-    assert_eq!(count, 3);
+
+    let pack_rules =
+        RuleSet::from_selectors(&["scipy".into()], &[]).expect("registered SciPy pack");
+    let pack_result = xpx::check_source(aliased, Path::new("sample.py"), &pack_rules);
+    assert!(pack_result.syntax_error.is_none());
+    let pack_hits: Vec<_> = pack_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule.id == "scipy/rng-keyword")
+        .collect();
+    assert_eq!(pack_hits.len(), 4);
+    assert!(pack_hits.iter().all(|d| d.fix.is_none()));
     assert_eq!(
-        fixed,
-        source
-            .replace("random_state=rng", "rng=rng")
-            .replace("random_state=42", "rng=42")
-            .replace("seed = 0", "rng = 0")
+        apply_fixes(aliased, &pack_result.diagnostics, false),
+        (aliased.to_string(), 0)
     );
+    assert_eq!(
+        apply_fixes(aliased, &pack_result.diagnostics, true),
+        (aliased.to_string(), 0)
+    );
+}
+
+#[test]
+fn rng_keyword_binding_invalidation() {
+    let clean_module = "\
+from scipy import stats
+stats.qmc.Sobol(1, seed=42)
+def with_shadowed_builtins(set, frozenset, list, format):
+    return stats.qmc.Sobol(1, seed=7)
+";
+    let stats_msg = "stats.qmc.Sobol accepts rng= for new code. Keep seed= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    assert_rng_keyword_hits(
+        clean_module,
+        &[("seed=42", stats_msg), ("seed=7", stats_msg)],
+    );
+
+    let clean_alias = "\
+from scipy.stats.qmc import Sobol as make_sobol
+make_sobol(1, seed=42)
+";
+    assert_rng_keyword_hits(
+        clean_alias,
+        &[(
+            "seed=42",
+            "make_sobol accepts rng= for new code. Keep seed= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.",
+        )],
+    );
+
+    let invalidated_modules = [
+        "from scipy import stats\nfrom m import *\nstats.qmc.Sobol(1, seed=42)\n",
+        "from scipy import stats\ndef run(stats):\n    stats.qmc.Sobol(1, seed=42)\n",
+        "if cond:\n    from other import stats\nelse:\n    from scipy import stats\nstats.qmc.Sobol(1, seed=42)\n",
+        "if cond:\n    from scipy import stats\nelse:\n    from other import stats\nstats.qmc.Sobol(1, seed=42)\n",
+        "from scipy import stats\ndef rebind():\n    global stats\n    stats = other\nstats.qmc.Sobol(1, seed=42)\n",
+        "def outer():\n    from scipy import stats\n    def inner():\n        nonlocal stats\n        stats = other\n    stats.qmc.Sobol(1, seed=42)\n",
+        "from scipy.stats.qmc import Sobol as make_sobol\nfrom m import *\nmake_sobol(1, seed=42)\n",
+        "from scipy.stats.qmc import Sobol as make_sobol\ndef run(make_sobol):\n    make_sobol(1, seed=42)\n",
+        "if cond:\n    from other import Sobol as make_sobol\nelse:\n    from scipy.stats.qmc import Sobol as make_sobol\nmake_sobol(1, seed=42)\n",
+        "from scipy.stats.qmc import Sobol as make_sobol\ndef rebind():\n    global make_sobol\n    make_sobol = other\nmake_sobol(1, seed=42)\n",
+        "def outer():\n    from scipy.stats.qmc import Sobol as make_sobol\n    def inner():\n        nonlocal make_sobol\n        make_sobol = other\n    make_sobol(1, seed=42)\n",
+    ];
+    for source in invalidated_modules {
+        assert_rng_keyword_hits(source, &[]);
+    }
+}
+
+#[test]
+fn rng_keyword_lookalike_objects_and_stdlib_negatives() {
+    let negative_modules = [
+        "\
+from scipy import stats
+a = {1} | {2}
+b = frozenset({1}) & frozenset({2})
+c = flags & 4
+table = {'Sobol': factory}
+table['Sobol'](1, seed=42)
+def factories(set, frozenset, list, format):
+    set(seed=1)
+    frozenset(random_state=2)
+    list(seed=3)
+    format(random_state=4)
+",
+        "\
+from scipy import stats
+class UserQmc:
+    def Sobol(self, d, seed=None):
+        return d, seed
+class UserStats:
+    qmc = UserQmc()
+stats = UserStats()
+stats.qmc.Sobol(1, seed=42)
+",
+        "\
+from scipy import stats as _scipy_stats
+class BaseQmc:
+    @staticmethod
+    def Sobol(d, seed=None):
+        return _scipy_stats.qmc.Sobol(d, rng=seed)
+class OverrideQmc(BaseQmc):
+    @staticmethod
+    def Sobol(d, seed=None):
+        return (d, seed)
+class BaseStats:
+    qmc = BaseQmc()
+class OverrideStats(BaseStats):
+    qmc = OverrideQmc()
+OverrideQmc().Sobol(1, seed=42)
+OverrideStats().qmc.Sobol(1, seed=42)
+",
+        "\
+from scipy.spatial.transform import Rotation
+class CustomRotation(Rotation):
+    @classmethod
+    def random(cls, num=None, random_state=None):
+        return (num, random_state)
+CustomRotation.random(2, random_state=9)
+",
+        "\
+from scipy import stats as _scipy_stats
+class ProxyQmc:
+    def __getattr__(self, name):
+        return lambda d, seed=None: (name, d, seed)
+class ProxyStats:
+    def __getattr__(self, name):
+        return ProxyQmc()
+proxy = ProxyStats()
+proxy.qmc.Sobol(1, seed=42)
+",
+        "\
+from scipy import stats as _scipy_stats
+class DisabledDescriptor:
+    def __get__(self, instance, owner):
+        if instance is None:
+            raise AttributeError('disabled')
+        return lambda d, seed=None: (d, seed)
+class ConditionalQmc:
+    Sobol = DisabledDescriptor()
+ConditionalQmc().Sobol(1, seed=42)
+",
+        "\
+from scipy import stats
+def annotated(obj: stats.qmc.Sobol):
+    obj(1, seed=42)
+",
+    ];
+    for source in negative_modules {
+        assert_rng_keyword_hits(source, &[]);
+    }
 }
 
 #[test]

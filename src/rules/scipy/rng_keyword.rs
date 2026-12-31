@@ -1,18 +1,17 @@
+use ruff_python_ast::{ExprCall, Stmt};
+use ruff_text_size::Ranged;
+
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use ruff_text_size::Ranged;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "scipy/rng-keyword",
     name: "rng-keyword",
     pack: Pack::Scipy,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Unsafe,
-    summary: "Use rng= for SciPy functions that support it since 1.15.",
+    fix_safety: FixSafety::None,
+    summary: "Prefer rng= for new code in SciPy functions that support it since 1.15.",
 };
-
-use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{ExprCall, Stmt};
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
     let key = match path {
@@ -50,13 +49,17 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, path: &[&str]) {
     if version_guard(checker) {
         return;
     }
-    let fix = kw
-        .arg
-        .as_ref()
-        .filter(|_| call.arguments.find_keyword("rng").is_none())
-        .map(|arg| Fix::unsafe_edit(Edit::range_replacement("rng".into(), arg.range())));
-    let function = checker.slice(&*call.func);
-    checker.report_full(&RULE,RULE.severity,kw.range(),format!("{function} takes rng= since SciPy 1.15. Use rng= instead of {key}= for new code. Switching to rng= can change the random stream, especially with an integer seed. Keep {key}= for compatibility with older SciPy versions."),fix);
+    let message = if call.arguments.find_keyword("rng").is_some() {
+        format!(
+            "Both {key}= and rng= are present. Choose the stream you intend; do not rename {key}= to a second rng=."
+        )
+    } else {
+        let function = checker.slice(&*call.func);
+        format!(
+            "{function} accepts rng= for new code. Keep {key}= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState."
+        )
+    };
+    checker.report(&RULE, kw.range(), message);
 }
 
 fn version_guard(checker: &Checker<'_>) -> bool {
@@ -68,7 +71,7 @@ fn version_guard(checker: &Checker<'_>) -> bool {
     let semantic = checker.semantic();
     semantic
         .current_statements()
-        .any(|stmt| matches!(stmt,Stmt::If(branch) if version(checker.slice(&*branch.test))))
+        .any(|stmt| matches!(stmt, Stmt::If(branch) if version(checker.slice(&*branch.test))))
         || semantic
             .current_expressions()
             .any(|expr| expr.is_if_expr() && version(checker.slice(expr)))

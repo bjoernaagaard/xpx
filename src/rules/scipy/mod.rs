@@ -110,6 +110,11 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         FixSafety::Unsafe,
         "freqz_sos requires SciPy 1.15+, so the fix is unsafe.",
     ),
+    (
+        "scipy/rng-keyword",
+        FixSafety::None,
+        "Renaming seed=/random_state= to rng= changes Sobol and bootstrap streams for integer seeds and raises AttributeError when Sobol receives a RandomState, so no autofix is emitted.",
+    ),
 ];
 
 #[inline]
