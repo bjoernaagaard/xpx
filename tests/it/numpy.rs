@@ -2569,6 +2569,10 @@ def f(data, buf, cond, other):
     res1 = (buf(z15), np.diagonal(z15, axis1=-2, axis2=-1))
     z16 = np.asarray(data, dtype=np.float64)
     res2 = np.diagonal(z16, axis1=-2, axis2=-1) if buf(z16) else None
+    z16b = np.asarray(data, dtype=np.float64)
+    res2b = dict(value=np.trace(z16b, axis1=-2, axis2=-1), *buf(z16b))
+    z16c = np.asarray(data, dtype=np.float64)
+    res2c = dict(value=np.trace(z16c, axis1=-2, axis2=-1), **buf(z16c))
     z17 = np.asarray(data, dtype=np.float64)
     z17[0] = np.trace(z17, axis1=-2, axis2=-1)
     z18 = np.asarray(data, dtype=np.float64)

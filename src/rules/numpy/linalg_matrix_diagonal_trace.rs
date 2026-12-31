@@ -1,4 +1,3 @@
-use ruff_python_ast::helpers::{any_over_expr, any_over_stmt};
 use ruff_python_ast::{Expr, ExprCall, Number, Stmt, UnaryOp};
 use ruff_python_semantic::{BindingId, ScopeKind};
 use ruff_text_size::Ranged;
@@ -62,27 +61,18 @@ fn match_call(checker: &Checker<'_>, call: &ExprCall, func: &str) -> Option<Stri
 fn has_asarray_origin(checker: &Checker<'_>, call: &ExprCall, mod_id: BindingId) -> Option<()> {
     let op = call.arguments.args[0].as_name_expr()?;
     let sem = checker.semantic();
+    let stmt = sem.current_statement();
+    if !matches!(sem.current_scope().kind, ScopeKind::Function(_)) || matches!(stmt, Stmt::While(_))
+    {
+        return None;
+    }
     let id = sem.resolve_name(op)?;
     let binding = sem.binding(id);
     let mut all = sem.current_scope().get_all(op.id.as_str());
-    let suite = current_suite(checker)?;
-    let uses = |e: &Expr| {
-        e.as_name_expr()
-            .is_some_and(|n| sem.resolve_name(n) == Some(id))
-    };
-    let stmt = sem.current_statement();
-    let earlier_use = matches!(stmt, Stmt::While(_))
-        || any_over_stmt(stmt, |e| e.start() < call.start() && uses(e))
-        || sem.current_expressions().any(|e| {
-            matches!(e, Expr::If(i) if !i.test.range().contains_range(call.range()) && any_over_expr(&i.test, uses))
-        });
-    (matches!(sem.current_scope().kind, ScopeKind::Function(_))
-        && sem.only_binding(op) == Some(id)
+    (sem.only_binding(op) == Some(id)
         && binding.scope == sem.scope_id
         && all.next() == Some(id)
         && all.next().is_none()
-        && previous_siblings(&suite).last()?.range() == binding.statement(sem)?.range()
-        && !earlier_use
         && checker.all_assignments_match(&call.arguments.args[0], |rhs| {
             rhs.as_call_expr().is_some_and(|c| {
                 matches!(c.arguments.args.as_ref(), [a] if !a.is_starred_expr())
@@ -93,7 +83,13 @@ fn has_asarray_origin(checker: &Checker<'_>, call: &ExprCall, mod_id: BindingId)
                         .and_then(|kw| np_member(checker, &kw.value, "float64"))
                         .is_some_and(|(_, m)| m == mod_id)
             })
-        }))
+        })
+        && !binding.references().any(|ref_id| {
+            let range = sem.reference(ref_id).range();
+            stmt.range().contains_range(range) && range != op.range()
+        })
+        && previous_siblings(&current_suite(checker)?).last()?.range()
+            == binding.statement(sem)?.range())
     .then_some(())
 }
 
