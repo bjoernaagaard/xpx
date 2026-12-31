@@ -3431,6 +3431,51 @@ fn sort_then_reset_index_rejects_lookalikes_and_shadowing() {
 }
 
 #[test]
+fn sort_then_reset_index_resolves_returns_in_the_helpers_scope() {
+    let rule = "sort-then-reset-index";
+    assert_clean(
+        rule,
+        "def make():
+    out = Fake()
+    return out
+
+def caller():
+    out = pd.DataFrame()
+    return make().sort_values('a').reset_index(drop=True)",
+    );
+    assert_clean(
+        rule,
+        "def make(pd):
+    return pd.DataFrame()
+
+def caller():
+    import pandas as pd
+    return make(Fake()).sample().reset_index(drop=True)",
+    );
+    for source in [
+        "def make():
+    out = pd.DataFrame()
+    return out
+
+def caller():
+    out = Fake()
+    return make()",
+        "def make():
+    return pd.DataFrame()
+
+def caller(pd):
+    return make()",
+    ] {
+        assert_fix(
+            rule,
+            &format!("{source}.sort_index().reset_index(drop=True)"),
+            &format!("{source}.sort_index(ignore_index=True)"),
+            "Pass ignore_index=True to sort_index",
+        );
+    }
+}
+
+#[test]
 fn groupby_then_reset_index() {
     let rule = "groupby-then-reset-index";
     for (before, after) in [

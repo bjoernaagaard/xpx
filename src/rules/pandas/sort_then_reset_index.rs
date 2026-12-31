@@ -146,7 +146,7 @@ fn frame_source<'a>(checker: &Checker<'a>, expr: &'a Expr) -> bool {
         && body.iter().all(Stmt::is_assign_stmt)
         && let Some(value) = &ret.value
     {
-        return is_proven_pandas_receiver(checker, value);
+        return checker.with_eval_scope(scope, || is_proven_pandas_receiver(checker, value));
     }
     false
 }
