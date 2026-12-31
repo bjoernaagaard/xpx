@@ -48,13 +48,11 @@ pub fn check(checker: &mut Checker<'_>, class: &StmtClassDef) {
 
 // NamedTuple would drop validation even if a different decorator supplies `frozen`.
 fn is_pydantic_dataclass(checker: &Checker<'_>, decorator: &Expr) -> bool {
-    let Expr::Call(call) = decorator else {
-        return false;
-    };
+    let callable = map_callable(decorator);
     checker
         .semantic()
-        .matches_qualified_name(&call.func, &["pydantic", "dataclasses", "dataclass"])
-        && checker.resolves_unambiguously_to_module(&call.func, "pydantic")
+        .matches_qualified_name(callable, &["pydantic", "dataclasses", "dataclass"])
+        && checker.resolves_unambiguously_to_module(callable, "pydantic")
 }
 
 fn frozen(checker: &Checker<'_>, decorator: &Expr) -> bool {

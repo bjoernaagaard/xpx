@@ -2,7 +2,7 @@ use ruff_python_ast::{Expr, ExprBinOp, InterpolatedStringElements, Number, Unary
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::{Checker, expr_head_name};
-use crate::edits::is_unconditional_in_scope;
+use crate::edits::{has_class_scope_name_collision, is_unconditional_in_scope};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -63,8 +63,7 @@ fn is_math_exp(checker: &Checker<'_>, func: &Expr) -> bool {
         .zip(checker.eager_head_binding_scope(func))
         .is_some_and(|(head, scope)| {
             let sem = checker.semantic();
-            let mangled = head.id.starts_with('_') && head.id.contains("__");
-            !(mangled && sem.current_scopes().any(|s| s.kind.is_class()))
+            !has_class_scope_name_collision(sem, &head.id)
                 && sem.matches_qualified_name(func, &["math", "exp"])
                 && checker.resolves_unambiguously_to_module(func, "math")
                 && !checker.is_shadowed_by_active_type_param(&head.id, Some(scope))

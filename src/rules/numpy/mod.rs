@@ -746,6 +746,21 @@ fn numpy_attr<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a ExprAttri
     .then_some(attr)
 }
 
+fn numpy_member<'a>(
+    checker: &Checker<'a>,
+    expr: &Expr,
+    member: &str,
+) -> Option<(&'a str, ruff_python_semantic::BindingId)> {
+    let attr = numpy_attr(checker, expr)?;
+    let module = attr.value.as_name_expr()?;
+    let sem = checker.semantic();
+    let id = sem.resolve_name(module)?;
+    (attr.attr.as_str() == member
+        && !sem.scopes[sem.binding(id).scope].kind.is_class()
+        && checker.resolves_unambiguously_to_module(expr, "numpy"))
+    .then_some((checker.slice(module), id))
+}
+
 fn argument_range(
     checker: &Checker<'_>,
     expr: &Expr,

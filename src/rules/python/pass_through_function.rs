@@ -1,14 +1,14 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{
     Expr, ExprCall, Parameters, Stmt, StmtFunctionDef,
-    helpers::{any_over_expr, is_docstring_stmt, is_dunder, map_callable},
+    helpers::{any_over_expr, is_docstring_stmt, is_dunder},
 };
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::last_identifier;
+use crate::rules::{is_deprecated_decorator, last_identifier};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/pass-through-function",
@@ -25,12 +25,11 @@ pub fn check(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
         Some(Stmt::ClassDef(_)) if !is_dunder(&func.name) => true,
         _ => return,
     };
-    if !func.decorator_list.iter().all(|d| {
-        matches!(
-            checker.slice(map_callable(&d.expression)),
-            "deprecated" | "warnings.deprecated" | "typing_extensions.deprecated"
-        )
-    }) {
+    if !func
+        .decorator_list
+        .iter()
+        .all(|d| is_deprecated_decorator(checker, d))
+    {
         return;
     }
     let Some((call, warns)) = forwarding_body(func) else {

@@ -475,6 +475,8 @@ fn repeated_list_element_guards_bindings_and_builtins() {
         // Wildcard import blocks builtin trust.
         "from m import *\ndef f(rows):\n    return [None for _ in range(len(rows))]\n",
         "from m import *\ndef f(value):\n    return [value for _ in range(10)]\n",
+        // Aliased builtins import rebound via global must not receive a Safe rewrite.
+        "from builtins import range as r\ndef swap():\n    global r\n    r = object\ndef f(value):\n    return [value for _ in r(3)]\n",
         // Shadowed range or len (parameter, local, later module write, import, global in another fn, PEP 695).
         "def f(rows, range):\n    return [None for _ in range(len(rows))]\n",
         "def f(rows, len):\n    return [None for _ in range(len(rows))]\n",

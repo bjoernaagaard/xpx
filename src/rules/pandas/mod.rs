@@ -106,7 +106,6 @@ pub mod row_window_on_uneven_times;
 pub mod set_index_then_resample;
 pub mod silent_dtype_coercion;
 pub mod sort_then_head;
-pub mod sort_then_reset_index;
 pub mod stack_dropna;
 pub mod stack_then_reset_index;
 pub mod step_joins_existing_column;
@@ -268,7 +267,6 @@ pub const RULES: &[&RuleMeta] = &[
     &set_index_then_resample::RULE,
     &silent_dtype_coercion::RULE,
     &sort_then_head::RULE,
-    &sort_then_reset_index::RULE,
     &stack_dropna::RULE,
     &stack_then_reset_index::RULE,
     &step_joins_existing_column::RULE,
@@ -332,12 +330,6 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         "Scalar f-string column labels are evaluated twice after rewriting and can have side \
          effects in `__format__`, so scalar f-strings use an unsafe fix while literal strings and \
          column lists remain safe",
-    ),
-    (
-        "pandas/sort-then-reset-index",
-        FixSafety::Unsafe,
-        "drop_duplicates(ignore_index=True) retains a named empty index, pd.concat(ignore_index=True) \
-         can skip duplicate-label or mixed-index errors, and subclasses may not accept ignore_index",
     ),
 ];
 
@@ -554,7 +546,6 @@ fn check_method<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, method: &str)
         "reset_index" => {
             copy_in_chain::check(checker, call);
             groupby_then_reset_index::check(checker, call);
-            sort_then_reset_index::check(checker, call);
             stack_then_reset_index::check(checker, call);
         }
         "rename" => {

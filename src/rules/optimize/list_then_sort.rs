@@ -1,14 +1,16 @@
 //! Return `sorted(...)` directly instead of building, sorting and returning a temporary list.
 
-use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_docstring_stmt, map_callable};
+use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_docstring_stmt};
 use ruff_python_ast::{Expr, ExprContext, ExprName, Stmt, StmtFunctionDef, StmtReturn};
 use ruff_python_semantic::{BindingKind, ScopeKind};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{has_class_private_collision, is_unshadowed_builtin};
+use crate::edits::has_class_scope_name_collision;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::{current_suite, previous_siblings};
+use crate::rules::{
+    current_suite, is_deprecated_decorator, is_unshadowed_builtin, previous_siblings,
+};
 use crate::{checker::Checker, edits::has_comment};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -60,12 +62,10 @@ fn try_check<'a>(ck: &mut Checker<'a>, ret: &'a StmtReturn) -> Option<()> {
         .current_scopes()
         .nth(1)
         .is_some_and(|s| s.kind.is_class());
-    let bare_dec = func.decorator_list.iter().all(|d| {
-        matches!(
-            ck.slice(map_callable(&d.expression)),
-            "deprecated" | "warnings.deprecated" | "typing_extensions.deprecated"
-        )
-    });
+    let bare_dec = func
+        .decorator_list
+        .iter()
+        .all(|d| is_deprecated_decorator(ck, d));
     let bare = rev.is_none() && bare_dec && !in_cls && prefix.iter().all(is_docstring_stmt);
     let fwd = bare && matches!(arg, Expr::Name(nm) if func.parameters.includes(&nm.id));
     let ok_ctx = par.range() == func.range() && suite.next_siblings().is_empty() && !fwd;
@@ -96,7 +96,7 @@ fn exclusive(ck: &Checker<'_>, f: &StmtFunctionDef, a: TextRange, n: [&ExprName;
     let ok_r = (r1.scope_id(), r2.scope_id(), r1.is_load(), r2.is_load()) == (sid, sid, true, true);
     let ok_rng = [r1.range(), r2.range()] == ok || [r2.range(), r1.range()] == ok;
     let ok_s = bind.statement(sem).map(Ranged::range) == Some(a);
-    let ok_x = !has_class_private_collision(sem, name) && !ck.externally_rebound(sid, name);
+    let ok_x = !has_class_scope_name_collision(sem, name) && !ck.externally_rebound(sid, name);
     if !(ok_b && ok_k && ok_u && ok_r && ok_rng && ok_s && ok_x) {
         return None;
     }

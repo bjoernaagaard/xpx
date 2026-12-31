@@ -1,10 +1,12 @@
 use std::path::{Component, Path};
 
-use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::helpers::{any_over_expr, map_callable};
+use ruff_python_ast::name::UnqualifiedName;
 use ruff_python_ast::traversal::{self, EnclosingSuite};
 use ruff_python_ast::{
-    ArgOrKeyword, Arguments, CmpOp, Expr, ExprAttribute, ExprCall, Number, Stmt, UnaryOp,
+    ArgOrKeyword, Arguments, CmpOp, Decorator, Expr, ExprAttribute, ExprCall, Number, Stmt, UnaryOp,
 };
+use ruff_python_semantic::{Scope, ScopeId};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -333,5 +335,60 @@ fn ambiguous_class_binding(checker: &Checker<'_>, expr: &Expr) -> bool {
         binding.statement(semantic).is_none_or(|stmt| {
             stmt.end() > expr.start() || EnclosingSuite::new(&class.body, stmt.into()).is_none()
         })
+    })
+}
+
+fn is_unshadowed_builtin(checker: &Checker<'_>, name: &str) -> bool {
+    let sem = checker.semantic();
+    sem.has_builtin_binding(name)
+        && !checker.is_shadowed_by_active_type_param(name, None)
+        && !sem.current_scopes().any(Scope::uses_star_imports)
+        && !sem
+            .current_scopes()
+            .filter(|s| !s.kind.is_class())
+            .flat_map(|s| s.get_all(name))
+            .any(|bid| !sem.binding(bid).kind.is_builtin())
+        && !checker.externally_rebound(ScopeId::global(), name)
+}
+
+fn is_deprecated_decorator(checker: &Checker<'_>, decorator: &Decorator) -> bool {
+    let callee = map_callable(&decorator.expression);
+    let sem = checker.semantic();
+    if let Some(qn) = sem.resolve_qualified_name(callee) {
+        if !matches!(
+            qn.segments(),
+            ["warnings" | "typing_extensions", "deprecated"]
+        ) {
+            return false;
+        }
+        if checker.resolves_unambiguously_to_any_module(callee, &["warnings", "typing_extensions"])
+        {
+            return true;
+        }
+        return UnqualifiedName::from_expr(callee).is_some_and(|name| {
+            matches!(
+                name.segments(),
+                ["warnings" | "typing_extensions", "deprecated"]
+            )
+        }) && crate::checker::expr_head_name(callee).is_some_and(|head| {
+            sem.only_binding(head).is_some_and(|bid| {
+                let b = sem.binding(bid);
+                sem.rebinding_scopes(bid).is_none()
+                    && !checker.externally_rebound(b.scope, head.id.as_str())
+                    && sem.scopes[b.scope].get(head.id.as_str()) == Some(bid)
+            })
+        });
+    }
+    if crate::checker::expr_head_name(callee)
+        .and_then(|head| sem.resolve_name(head))
+        .is_some()
+    {
+        return false;
+    }
+    UnqualifiedName::from_expr(callee).is_some_and(|name| {
+        matches!(
+            name.segments(),
+            ["deprecated"] | ["warnings" | "typing_extensions", "deprecated"]
+        )
     })
 }

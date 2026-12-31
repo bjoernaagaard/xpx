@@ -1,9 +1,9 @@
 use ruff_python_ast::{Expr, Stmt, StmtWith};
-use ruff_python_semantic::{BindingKind, ScopeId, ScopeKind};
+use ruff_python_semantic::{BindingKind, ScopeKind};
 use ruff_text_size::Ranged;
 
 use crate::checker::{Checker, expr_head_name};
-use crate::edits::is_unconditional_in_scope;
+use crate::edits::{has_class_scope_name_collision, is_unconditional_in_scope};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -84,22 +84,14 @@ fn parse_filter_args(
     let cat_id = expr.as_name_expr()?.id.as_str();
     let cat = CATEGORIES.into_iter().find(|&c| c == cat_id)?;
     let sem = checker.semantic();
-    (sem.match_builtin_expr(expr, cat)
-        && sem.has_builtin_binding(cat)
-        && !checker.externally_rebound(ScopeId::global(), cat)
-        && !checker.is_shadowed_by_active_type_param(cat, None))
-    .then_some((action, Some(cat)))
-}
-
-fn has_class_mangle_collision(checker: &Checker<'_>, name: &str) -> bool {
-    let sem = checker.semantic();
-    name.starts_with('_') && name.contains("__") && sem.current_scopes().any(|s| s.kind.is_class())
+    (sem.match_builtin_expr(expr, cat) && crate::rules::is_unshadowed_builtin(checker, cat))
+        .then_some((action, Some(cat)))
 }
 
 fn warnings_callee<'a>(checker: &Checker<'_>, func: &'a Expr, member: &str) -> Option<&'a str> {
     let (head, scope) = expr_head_name(func).zip(checker.eager_head_binding_scope(func))?;
     let sem = checker.semantic();
-    if has_class_mangle_collision(checker, &head.id)
+    if has_class_scope_name_collision(sem, &head.id)
         || !sem.matches_qualified_name(func, &["warnings", member])
         || !checker.resolves_unambiguously_to_module(func, "warnings")
         || checker.is_shadowed_by_active_type_param(&head.id, Some(scope))
@@ -127,7 +119,7 @@ fn valid_target(checker: &Checker<'_>, target: &Expr, disallow: [Option<&str>; 3
     let mut bindings = scope.get_all(id);
     matches!(scope.kind, ScopeKind::Function(_))
         && !checker.in_loop()
-        && !has_class_mangle_collision(checker, id)
+        && !has_class_scope_name_collision(sem, id)
         && !disallow.contains(&Some(id))
         && !checker.externally_rebound(sem.scope_id, id)
         && matches!(

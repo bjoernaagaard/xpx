@@ -7,11 +7,10 @@ use ruff_python_semantic::{BindingKind as BK, ScopeKind};
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
-use super::{has_class_private_collision, is_unshadowed_builtin};
 use crate::checker::Checker;
-use crate::edits::{expression_edit, has_comment};
+use crate::edits::{expression_edit, has_class_scope_name_collision, has_comment};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::int_value;
+use crate::rules::{builtin_argument, int_value, is_unshadowed_builtin};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "optimize/repeated-list-element",
@@ -91,20 +90,15 @@ fn repeat_count<'a>(checker: &Checker<'_>, iter: &'a Expr, elt: &Expr) -> Option
             b.kind,
             BK::Annotation | BK::Deletion | BK::Global(None) | BK::UnboundException(_)
         )
-        || has_class_private_collision(sem, rows.id.as_str())
+        || has_class_scope_name_collision(sem, rows.id.as_str())
         || checker.is_shadowed_by_active_type_param(rows.id.as_str(), Some(b.scope))
         || (b.scope != sem.scope_id && sem.current_scope().has(rows.id.as_str()))))
     .then_some((arg, true))
 }
 
 fn single_builtin_arg<'a>(checker: &Checker<'_>, expr: &'a Expr, name: &str) -> Option<&'a Expr> {
-    let call = expr.as_call_expr()?;
-    let [arg] = call.arguments.args.as_ref() else {
-        return None;
-    };
-    (call.arguments.keywords.is_empty()
-        && matches!(call.func.as_ref(), Expr::Name(id) if id.id.as_str() == name)
-        && checker.semantic().match_builtin_expr(&call.func, name)
+    let arg = builtin_argument(checker, expr, name)?;
+    (matches!(expr.as_call_expr()?.func.as_ref(), Expr::Name(id) if id.id.as_str() == name)
         && is_unshadowed_builtin(checker, name))
     .then_some(arg)
 }
@@ -125,7 +119,7 @@ fn is_stable_local(
             .filter(|&id| !matches!(sem.binding(id).kind, BK::Annotation));
         if binding.scope != sem.scope_id
             || elt.id == target
-            || has_class_private_collision(sem, elt.id.as_str())
+            || has_class_scope_name_collision(sem, elt.id.as_str())
             || checker.externally_rebound(sem.scope_id, elt.id.as_str())
             || sem.rebinding_scopes(elt_bid).is_some()
             || bindings.next() != Some(elt_bid)

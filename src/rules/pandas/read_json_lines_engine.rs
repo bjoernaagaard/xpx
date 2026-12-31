@@ -1,10 +1,10 @@
 use ruff_python_ast::helpers::{any_over_expr, is_const_true};
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_python_semantic::{BindingKind, ScopeId};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::is_unshadowed_builtin;
 
 use super::{append_argument, is_name, is_pandas_function, lists_every_argument, qualified_in};
 
@@ -117,41 +117,9 @@ fn is_builtin_open(checker: &Checker<'_>, func: &Expr) -> bool {
     let Expr::Name(name) = func else {
         return false;
     };
-    let semantic = checker.semantic();
-    if !semantic.match_builtin_expr(func, "open") {
-        return false;
-    }
-    if name.id.as_str() == "open"
-        && semantic.has_builtin_binding("open")
-        && !semantic.global_scope().uses_star_imports()
-        && !checker.externally_rebound(ScopeId::global(), "open")
-    {
-        return true;
-    }
-    let Some(scope) = checker.eager_head_binding_scope(func) else {
-        return false;
-    };
-    if semantic.scopes[scope].uses_star_imports()
-        || checker.externally_rebound(scope, name.id.as_str())
-    {
-        return false;
-    }
-    let mut saw_import = false;
-    for id in semantic.scopes[scope].get_all(name.id.as_str()) {
-        if semantic.rebinding_scopes(id).is_some() {
-            return false;
-        }
-        match &semantic.binding(id).kind {
-            BindingKind::Annotation | BindingKind::Builtin => {}
-            BindingKind::FromImport(import)
-                if import.qualified_name.segments() == ["builtins", "open"] =>
-            {
-                saw_import = true;
-            }
-            _ => return false,
-        }
-    }
-    saw_import
+    checker.semantic().match_builtin_expr(func, "open")
+        && ((name.id.as_str() == "open" && is_unshadowed_builtin(checker, "open"))
+            || checker.resolves_unambiguously_to_module(func, "builtins"))
 }
 
 /// Returns `true` for `json.loads(line) for line in file` as a list or a generator.

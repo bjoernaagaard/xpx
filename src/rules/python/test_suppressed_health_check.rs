@@ -1,12 +1,11 @@
 use ruff_diagnostics::Fix;
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_python_semantic::ScopeId;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::{builtin_argument, has_keyword_unpacking};
+use crate::rules::{builtin_argument, is_unshadowed_builtin, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/test-suppressed-health-check",
@@ -45,10 +44,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if targeted == 0 {
         return;
     }
-    let fix = if targeted == elements.len()
-        && !has_keyword_unpacking(&call.arguments)
-        && !call.arguments.args.iter().any(Expr::is_starred_expr)
-    {
+    let fix = if targeted == elements.len() && lists_every_argument(&call.arguments) {
         remove_keyword_argument(&call.arguments, kw, checker.tokens(), checker.source())
             .map(Fix::unsafe_edit)
     } else {
@@ -81,11 +77,8 @@ fn suppresses_all(checker: &Checker<'_>, value: &Expr) -> bool {
         return false;
     };
     if let Some(arg) = builtin_argument(checker, value, "list") {
-        let sem = checker.semantic();
         let builtin = matches!(call.func.as_ref(), Expr::Name(name) if name.id == "list")
-            && sem.has_builtin_binding("list")
-            && !sem.global_scope().uses_star_imports()
-            && !checker.externally_rebound(ScopeId::global(), "list");
+            && is_unshadowed_builtin(checker, "list");
         return (builtin || checker.resolves_unambiguously_to_module(&call.func, "builtins"))
             && matches_hypothesis(checker, arg, &["hypothesis", "HealthCheck"]);
     }
