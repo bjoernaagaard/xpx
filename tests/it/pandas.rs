@@ -3255,6 +3255,182 @@ summary = pd.DataFrame(rows, columns=["region", "offers", "median_price"])"#,
 }
 
 #[test]
+fn sort_then_reset_index() {
+    let rule = "sort-then-reset-index";
+    for (before, after) in [
+        ("pd.concat(parts)", "pd.concat(parts, ignore_index=True)"),
+        (
+            "df.sort_values('k',)",
+            "df.sort_values('k', ignore_index=True,)",
+        ),
+        ("df.sort_index()", "df.sort_index(ignore_index=True)"),
+        (
+            "df.mask(bad).dropna()",
+            "df.mask(bad).dropna(ignore_index=True)",
+        ),
+        (
+            "df['k'].drop_duplicates()",
+            "df['k'].drop_duplicates(ignore_index=True)",
+        ),
+        (
+            "df.explode('tags')",
+            "df.explode('tags', ignore_index=True)",
+        ),
+        (
+            "df.sample(10, random_state=0)",
+            "df.sample(10, random_state=0, ignore_index=True)",
+        ),
+        (
+            "pd.Series(xs).sort_values()",
+            "pd.Series(xs).sort_values(ignore_index=True)",
+        ),
+        ("s.explode()", "s.explode(ignore_index=True)"),
+        ("df.dropna(axis=0)", "df.dropna(axis=0, ignore_index=True)"),
+        (
+            "df.sort_index(axis='rows')",
+            "df.sort_index(axis='rows', ignore_index=True)",
+        ),
+        (
+            "from pandas import concat as join\njoin(xs, axis='index')",
+            "from pandas import concat as join\njoin(xs, axis='index', ignore_index=True)",
+        ),
+        (
+            "import pandas as p\ndata = p.DataFrame(xs)\ndata.dropna()",
+            "import pandas as p\ndata = p.DataFrame(xs)\ndata.dropna(ignore_index=True)",
+        ),
+        (
+            "def f(data: pd.Series):\n    return data.sort_values()",
+            "def f(data: pd.Series):\n    return data.sort_values(ignore_index=True)",
+        ),
+    ] {
+        assert_fix(
+            rule,
+            &format!("{before}.reset_index(drop=True)"),
+            after,
+            "Pass ignore_index=True to",
+        );
+    }
+    for melt in [
+        "df.melt(id_vars='id')",
+        "pd.melt(df)",
+        "from pandas import melt as reshape\nreshape(df)",
+    ] {
+        assert_fix(
+            rule,
+            &format!("{melt}.reset_index(drop=True)"),
+            melt,
+            "melt already resets the index by default",
+        );
+    }
+    let chain = "df.sort_values('a').reset_index(drop=True)";
+    let source = format!("{IMPORTS}result = {chain}.head()\n");
+    let diagnostics = check(rule, &source);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(
+        diagnostic.message,
+        "Pass ignore_index=True to sort_values instead of calling .reset_index(drop=True) afterwards."
+    );
+    assert_eq!(&source[diagnostic.range], chain);
+    for line in [
+        "(df.sort_index().reset_index)(drop=True)",
+        "(df.dropna()  # keep\n .reset_index(drop=True))",
+        "df.melt().reset_index(  # keep\n drop=True)",
+        "pd.concat(x for x in frames).reset_index(drop=True)",
+    ] {
+        assert_manual(rule, line);
+    }
+}
+
+#[test]
+fn sort_then_reset_index_preserves_index_options() {
+    let rule = "sort-then-reset-index";
+    for args in [
+        "",
+        "True",
+        "drop=False",
+        "drop=flag",
+        "drop=1",
+        "drop=True, names='idx'",
+        "level=0, drop=True",
+        "drop=True, inplace=True",
+        "drop=True, **opts",
+    ] {
+        assert_clean(rule, &format!("df.sort_values('a').reset_index({args})"));
+    }
+    for inner in [
+        "pd.concat(xs, axis=1)",
+        "pd.concat(xs, keys=labels)",
+        "pd.concat(xs, verify_integrity=True)",
+        "pd.concat(xs, verify_integrity=flag)",
+        "pd.concat(xs, 1)",
+        "df.sort_index(axis='columns')",
+        "df.sort_values('k', axis=axis)",
+        "df.dropna(axis=1)",
+        "df.sample(1, axis=1)",
+        "df.sample(1, None, False, None, None, 1)",
+        "df.explode('k', False)",
+        "s.explode(False)",
+        "df.melt(None, None, None, 'v', None, False)",
+        "pd.melt(df, None, None, None, 'v', None, False)",
+        "df.groupby('k').sample(2)",
+        "df.groupby('k')['a'].sample(1)",
+        "df = df.groupby('k')\ndf.sample(1)",
+        "df.sort_values([])",
+        "df.sort_values(by=[])",
+        "keys = []\ndf.sort_values(keys)",
+        "df.sort_values('k', inplace=False)",
+        "df.sort_values('k', **opts)",
+        "df.sort_values(*keys)",
+        "df.dropna(ignore_index=True)",
+        "df.melt(ignore_index=False)",
+        "df.head()",
+        "df.tail()",
+        "df.pipe(f)",
+        "df.join(other)",
+        "df.merge(other)",
+        "df.groupby('k').sum()",
+    ] {
+        assert_clean(rule, &format!("{inner}.reset_index(drop=True)"));
+    }
+}
+
+#[test]
+fn sort_then_reset_index_rejects_lookalikes_and_shadowing() {
+    let rule = "sort-then-reset-index";
+    for inner in [
+        "from compat import *\npd.concat(xs)",
+        "from pandas import *\nconcat(xs)",
+        "from compat import *\ndf.dropna()",
+        "pd = other\npd.melt(df)",
+        "def f(pd): return pd.concat(xs)",
+        "from pandas import concat\nconcat = other\nconcat(xs)",
+        "from pandas import melt as reshape\ndef f(reshape): return reshape(df)",
+        "import dask.dataframe as dd\ndf = dd.read_csv(path)\ndf.dropna()",
+        "import polars as pl\npl.DataFrame(xs).sample(1)",
+        "import narwhals as nw\nnw.concat(xs)",
+        "df = np.array(xs)\ndf.sort_index()",
+        "from other import df\ndf.melt()",
+        "from other import Frame\ndef f(df: Frame): return df.dropna()",
+        "from other import Frame\ndef f(df=Frame()): return df.dropna()",
+        "def make():\n    if flag: return Custom()\n    return pd.DataFrame()\nmake().dropna()",
+        "def make(pd): return pd.DataFrame()\nmake(fake).sample()",
+        "df = pd.DataFrame()\nif flag: df = Fake()\ndf.sort_index()",
+        "def f():\n    global pd\n    pd = other\npd.concat(xs)",
+        "class Fake:\n    def sort_values(self, key): return self\nFake().sort_values('k')",
+        "class Custom(pd.DataFrame):\n    def dropna(self): return self\nclass Child(Custom): pass\ndf = Child()\ndf.dropna()",
+        "class Custom(pd.DataFrame):\n    def reset_index(self, **kw): return self\n    def f(self): return self.sort_index()",
+        "class Proxy:\n    def __getattr__(self, attr): return getattr(other, attr)\ndf = Proxy()\ndf.melt()",
+        "class Custom:\n    @available_if(ok)\n    def sample(self): return self\ndf = Custom()\ndf.sample()",
+        "df = set()\ndf.dropna()",
+        "df = frozenset(xs)\ndf.sort_index()",
+        "df = 1 | 2\ndf.sample()",
+        "df = {}\ndf.melt()",
+    ] {
+        assert_clean(rule, &format!("{inner}.reset_index(drop=True)"));
+    }
+}
+
+#[test]
 fn groupby_then_reset_index() {
     let rule = "groupby-then-reset-index";
     for (before, after) in [
