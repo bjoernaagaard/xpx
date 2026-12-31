@@ -27,6 +27,7 @@ pub mod iterator_to_array;
 pub mod legacy_polynomial;
 pub mod legacy_random;
 pub mod legacy_testing_helper;
+pub mod linalg_matrix_diagonal_trace;
 pub mod log_of_det;
 pub mod log_of_product;
 pub mod logaddexp;
@@ -108,6 +109,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_polynomial::RULE,
     &legacy_random::RULE,
     &legacy_testing_helper::RULE,
+    &linalg_matrix_diagonal_trace::RULE,
     &log_of_det::RULE,
     &log_of_product::RULE,
     &logaddexp::RULE,
@@ -636,6 +638,11 @@ fn check_array_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     }
     if name == "tril" && checker.is_rule_enabled(&triangular_ones::RULE) {
         triangular_ones::check(checker, call);
+    }
+    if matches!(name, "diagonal" | "trace")
+        && checker.is_rule_enabled(&linalg_matrix_diagonal_trace::RULE)
+    {
+        linalg_matrix_diagonal_trace::check(checker, call, name);
     }
 }
 

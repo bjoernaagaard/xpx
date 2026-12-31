@@ -137,6 +137,13 @@
       "pack": "numpy",
       "severity": "info",
       "variants": [{"fix_safety": null}]
+    },
+    {
+      "full_id": "numpy/linalg-matrix-diagonal-trace",
+      "id": "linalg-matrix-diagonal-trace",
+      "pack": "numpy",
+      "severity": "info",
+      "variants": [{"fix_safety": null}]
     }
   ]
 }
