@@ -76,6 +76,84 @@ fn binds_a_repeated_mask_once() {
 }
 
 #[test]
+fn local_tuple_lookups_do_not_count_as_masks() {
+    for body in [
+        "labels = ('no', 'yes')\nreturn labels[x > 1] + labels[x > 1]",
+        "labels: tuple[str, str] = ('no', 'yes')\nreturn labels[x > 1], labels[x > 1]",
+        "if g:\n    labels = (1, 2)\nelse:\n    labels = (3, 4)\nreturn labels[x > 1], labels[x > 1]",
+        "labels = (y, z)\nreturn labels[x > 1], y[x > 1]",
+        // A reduction on a single tuple element is still a call barrier.
+        "labels = (y, z)\na = y[x > 1]\nlabels[x > 1].sum()\nreturn z[x > 1]",
+    ] {
+        assert_clean(body);
+    }
+    let source = "from compat import *
+import numpy as np
+labels = np.array([0, 1])
+
+def label(count):
+    labels = ('no', 'yes')
+    return labels[count > 1] + labels[count > 1]
+";
+    assert!(run(source).is_empty());
+}
+
+#[test]
+fn binds_only_the_surviving_row_selections() {
+    let source = "def select(source, sink, period, when):
+    return source[period == when], sink[period == when]
+";
+    let fixed = "def select(source, sink, period, when):
+    mask = period == when
+    return source[mask], sink[mask]
+";
+    let diagnostics = run(source);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(&source[diagnostics[0].range], "period == when");
+    assert_eq!(apply_fixes(source, &diagnostics, false).1, 0);
+    assert_eq!(apply_fixes(source, &diagnostics, true).0, fixed);
+
+    let before = "labels = (y, z)\nreturn labels[x > 1], y[x > 1], z[x > 1]";
+    let (source, diagnostics) = check(before);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(&source[diagnostics[0].range], "x > 1");
+    assert!(source[..usize::from(diagnostics[0].range.start())].ends_with("y["));
+    assert_fix(
+        before,
+        "labels = (y, z)\nmask = x > 1\nreturn labels[x > 1], y[mask], z[mask]",
+    );
+    assert_fix(
+        "labels = (y, z)\nreturn labels[0][x > 1].sum(), labels[1][x > 1].mean()",
+        "labels = (y, z)\nmask = x > 1\nreturn labels[0][mask].sum(), labels[1][mask].mean()",
+    );
+    // The skipped scalar key can itself contain a row selection.
+    assert_fix(
+        "labels = (y, z)\nreturn labels[y[x > 1] > 0], z[x > 1]",
+        "labels = (y, z)\nmask = x > 1\nreturn labels[y[mask] > 0], z[mask]",
+    );
+}
+
+#[test]
+fn requires_tuple_displays_bound_only_in_this_function() {
+    for body in [
+        "labels = (1, 2)\nif g:\n    labels = y\nreturn labels[x > 1] + labels[x > 1]",
+        "labels = (1, 2)\ndef inner(labels):\n    return labels[x > 1], labels[x > 1]",
+        "labels = (1, 2)\ndef inner():\n    return labels[x > 1], labels[x > 1]",
+        "global labels\nlabels = (1, 2)\nreturn labels[x > 1], labels[x > 1]",
+        "labels = (1, 2)\ndef change():\n    nonlocal labels\n    labels = y\nreturn labels[x > 1], labels[x > 1]",
+        "labels, other = (y, z)\nreturn labels[x > 1], labels[x > 1]",
+        "pair = (1, 2)\nlabels = pair\nreturn labels[x > 1], labels[x > 1]",
+        "labels = tuple(y)\nreturn labels[x > 1], labels[x > 1]",
+        "class C:\n    labels = (1, 2)\nreturn C.labels[x > 1], C.labels[x > 1]",
+        "return labels[x > 1], labels[x > 1]",
+    ] {
+        let (source, diagnostics) = check(body);
+        assert_eq!(diagnostics.len(), 1, "{source}");
+        assert_eq!(&source[diagnostics[0].range], "x > 1");
+    }
+}
+
+#[test]
 fn withholds_a_fix_that_could_move_or_observe_the_mask() {
     for body in [
         // `g()` runs before the mask.
