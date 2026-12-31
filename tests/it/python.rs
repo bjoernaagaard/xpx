@@ -1458,6 +1458,122 @@ fn test_skip() {
 }
 
 #[test]
+fn test_skip_resolves_marker_aliases_and_limits_unsafe_edits() {
+    let rule_set = rules("test-skip");
+    let path = Path::new("test_aliases.py");
+    for (source, span, expected) in [
+        (
+            "import pytest as pt\n@pt.mark.skip(reason='wip')  # keep\ndef test_a(): pass\n",
+            "@pt.mark.skip(reason='wip')",
+            "import pytest as pt\n  # keep\ndef test_a(): pass\n",
+        ),
+        (
+            "from pytest import mark as m\n@m.skip\nclass TestA: pass\n",
+            "@m.skip",
+            "from pytest import mark as m\nclass TestA: pass\n",
+        ),
+        (
+            "import unittest as ut\n@ut.skip('wip')\ndef test_a(): pass\n",
+            "@ut.skip('wip')",
+            "import unittest as ut\ndef test_a(): pass\n",
+        ),
+        (
+            "import pytest as pt\n@pt.mark.xfail(reason='wip', strict=False)\ndef test_a(): pass\n",
+            "pt.mark.xfail(reason='wip', strict=False)",
+            "import pytest as pt\n@pt.mark.xfail(reason='wip', strict=True)\ndef test_a(): pass\n",
+        ),
+        (
+            "from pytest import mark as m\nm.xfail(strict=(False))\n",
+            "m.xfail(strict=(False))",
+            "from pytest import mark as m\nm.xfail(strict=(True))\n",
+        ),
+        (
+            "mark.xfail(strict=False)",
+            "mark.xfail(strict=False)",
+            "mark.xfail(strict=True)",
+        ),
+    ] {
+        let result = xpx::check_source(source, path, &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert_eq!(result.diagnostics.len(), 1, "{source}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(&source[diagnostic.range], span);
+        if span.contains("xfail") {
+            assert_eq!(
+                diagnostic.message,
+                "With strict=False an unexpected pass does not fail the run. Use strict=True to catch it."
+            );
+        }
+        assert_eq!(
+            apply_fixes(source, &result.diagnostics, false),
+            (source.to_owned(), 0)
+        );
+        assert_eq!(
+            apply_fixes(source, &result.diagnostics, true),
+            (expected.to_owned(), 1)
+        );
+        let after = xpx::check_source(expected, path, &rule_set);
+        assert!(after.syntax_error.is_none(), "{expected}");
+        assert!(after.diagnostics.is_empty(), "{expected}");
+        assert!(marked("test-skip", source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn test_skip_reports_marker_loads_without_edits() {
+    let source = "import pytest as pt
+from pytest import mark as m
+pytestmark = pt.mark.skip(reason='all')
+pt.param(1, marks=m.skip)
+m.skip = replacement
+del m.skip
+";
+    let result = xpx::check_source(source, Path::new("conftest.py"), &rules("test-skip"));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[d.range])
+        .collect();
+    assert_eq!(spans, ["pt.mark.skip", "m.skip"]);
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+}
+
+#[test]
+fn test_skip_ignores_lookalikes_and_ambiguous_origins() {
+    let rule_set = rules("test-skip");
+    let path = Path::new("test_marks.py");
+    for source in [
+        "import pytest as pt
+class LocalMarks:
+    def skip(self, fn): return fn
+    def xfail(self, *, strict): return strict
+mark = LocalMarks()
+@mark.skip
+def test_local(): assert mark.xfail(strict=False) is False
+",
+        "from pytest import mark\ndef f(mark):\n    @mark.skip\n    def test_a(): pass\n    return mark.xfail(strict=False)",
+        "import pytest\npytest = local\npytest.mark.skip\npytest.mark.xfail(strict=False)",
+        "import unittest\nunittest = local\n@unittest.skip('wip')\ndef test_b(): pass",
+        "from other import mark\nmark.skip\nmark.xfail(strict=False)",
+        "def setup_module():\n    global mark\n    mark = local\ndef test_a(): mark.xfail(strict=False)",
+        "from pytest import mark\ndel mark\nmark.xfail(strict=False)",
+        "mark = local\nclass TestA:\n    if condition: from pytest import mark\n    @mark.skip\n    def test_a(self): pass",
+        "from other import mark\nfrom pytest import mark\nmark.skip\nmark.xfail(strict=False)",
+        "from compat import *\nmark.skip\npytest.mark.xfail(strict=False)\nunittest.skip",
+        "import pytest\nfrom compat import *\n@pytest.mark.skip\ndef test_a(): pytest.mark.xfail(strict=False)",
+        "import pytest\nfrom pytest import skip, xfail\nskip('wip')\nxfail(strict=False)\npytest.xfail(strict=False)",
+        "import unittest\nunittest.xfail(strict=False)\nother.xfail(strict=False)\nother.mark.xfail(strict=False)",
+        "import pytest\nmarks = pytest.mark\nmarks.skip\nmarks.xfail(strict=False)",
+        "from pytest import mark\nmark.skipif(True)\nmark.xfail(strict=flag)\nmark.xfail(strict=0)",
+    ] {
+        let result = xpx::check_source(source, path, &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert!(result.diagnostics.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn toml_without_tomllib() {
     let rule = "toml-without-tomllib";
     assert_eq!(

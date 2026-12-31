@@ -1,5 +1,7 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Decorator, Expr, ExprAttribute, ExprCall, Stmt};
+use ruff_python_ast::name::UnqualifiedName;
+use ruff_python_ast::{Decorator, Expr, ExprAttribute, ExprCall, ExprContext, Stmt};
+use ruff_python_semantic::ScopeId;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -16,7 +18,8 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const SKIP_MESSAGE: &str =
     "This test never runs. Fix what makes it fail, or delete the test and write down why.";
-const XFAIL_MESSAGE: &str = "This test may fail and the run still passes. Fix what makes it fail, or delete the test and write down why.";
+const XFAIL_MESSAGE: &str =
+    "With strict=False an unexpected pass does not fail the run. Use strict=True to catch it.";
 
 pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
     if !super::test_path(checker.path()) {
@@ -31,10 +34,11 @@ pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
 }
 
 pub fn check_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
-    if !super::test_path(checker.path()) || !is_skip_mark(attr) {
-        return;
-    }
-    if super::is_direct_decorator_target(checker, attr.range()) {
+    if !matches!(attr.ctx, ExprContext::Load)
+        || !super::test_path(checker.path())
+        || super::is_direct_decorator_target(checker, attr.range())
+        || !is_marker_receiver(checker, attr)
+    {
         return;
     }
     checker.report(&RULE, attr.range(), SKIP_MESSAGE);
@@ -50,7 +54,10 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
     let Expr::BooleanLiteral(flag) = &kw.value else {
         return;
     };
-    if flag.value {
+    let Expr::Attribute(attr) = call.func.as_ref() else {
+        return;
+    };
+    if flag.value || !is_marker_receiver(checker, attr) {
         return;
     }
     let fix = Fix::unsafe_edit(Edit::range_replacement("True".to_owned(), kw.value.range()));
@@ -64,7 +71,8 @@ fn check_decorators(checker: &mut Checker<'_>, decorators: &[Decorator]) {
             other => other,
         };
         if let Expr::Attribute(attr) = target
-            && is_skip_mark(attr)
+            && attr.attr.as_str() == "skip"
+            && is_marker_receiver(checker, attr)
         {
             let fix = super::delete_decorator(checker, dec);
             checker.report_full(&RULE, RULE.severity, dec.range(), SKIP_MESSAGE, fix);
@@ -72,16 +80,33 @@ fn check_decorators(checker: &mut Checker<'_>, decorators: &[Decorator]) {
     }
 }
 
-fn is_skip_mark(attr: &ExprAttribute) -> bool {
-    if attr.attr.as_str() != "skip" {
-        return false;
-    }
-    match attr.value.as_ref() {
-        Expr::Name(name) => matches!(name.id.as_str(), "mark" | "unittest"),
-        Expr::Attribute(inner) => {
-            inner.attr.as_str() == "mark"
-                && matches!(inner.value.as_ref(), Expr::Name(n) if n.id == "pytest")
+fn is_marker_receiver(checker: &Checker<'_>, attr: &ExprAttribute) -> bool {
+    let receiver = attr.value.as_ref();
+    let semantic = checker.semantic();
+    let skip = attr.attr.as_str() == "skip";
+    if checker.eager_head_binding_scope(receiver).is_some() {
+        if crate::rules::ambiguous_class_binding(checker, receiver) {
+            return false;
         }
-        _ => false,
+        return semantic.matches_qualified_name(receiver, &["pytest", "mark"])
+            && checker.resolves_unambiguously_to_module(receiver, "pytest")
+            || skip
+                && semantic.matches_qualified_name(receiver, &["unittest"])
+                && checker.resolves_unambiguously_to_module(receiver, "unittest");
     }
+
+    // A deleted name or a global supplied by another scope isn't an importless snippet.
+    let Some(name) = UnqualifiedName::from_expr(receiver) else {
+        return false;
+    };
+    let head = match name.segments() {
+        ["pytest", "mark"] => "pytest",
+        ["mark"] => "mark",
+        ["unittest"] if skip => "unittest",
+        _ => return false,
+    };
+    !checker.externally_rebound(ScopeId::global(), head)
+        && !semantic
+            .current_scopes()
+            .any(|scope| scope.uses_star_imports() || scope.get(head).is_some())
 }
