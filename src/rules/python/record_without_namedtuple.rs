@@ -28,6 +28,10 @@ pub fn check(checker: &mut Checker<'_>, class: &StmtClassDef) {
             .decorator_list
             .iter()
             .any(|d| frozen(checker, &d.expression))
+        || class
+            .decorator_list
+            .iter()
+            .any(|d| is_pydantic_dataclass(checker, &d.expression))
         || !simple_fields(checker, &class.body)
     {
         return;
@@ -40,6 +44,17 @@ pub fn check(checker: &mut Checker<'_>, class: &StmtClassDef) {
     );
     let fix = convert(checker, class, range);
     checker.report_full(&RULE, RULE.severity, range, MESSAGE, fix);
+}
+
+// NamedTuple would drop validation even if a different decorator supplies `frozen`.
+fn is_pydantic_dataclass(checker: &Checker<'_>, decorator: &Expr) -> bool {
+    let Expr::Call(call) = decorator else {
+        return false;
+    };
+    checker
+        .semantic()
+        .matches_qualified_name(&call.func, &["pydantic", "dataclasses", "dataclass"])
+        && checker.resolves_unambiguously_to_module(&call.func, "pydantic")
 }
 
 fn frozen(checker: &Checker<'_>, decorator: &Expr) -> bool {

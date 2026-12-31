@@ -1,3 +1,4 @@
+pub mod catch_warnings_action;
 pub mod citation_outside_references;
 pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
@@ -9,6 +10,7 @@ pub mod dict_str_any;
 pub mod dual_key_fallback;
 pub mod elapsed_without_perf_counter;
 pub mod error_message_prefix;
+pub mod exp_minus_one;
 pub mod fallback_on_exception;
 pub mod fraction_to_float;
 pub mod front_insert_in_loop;
@@ -44,7 +46,6 @@ pub mod toml_without_tomllib;
 pub mod tuple_concat_in_loop;
 pub mod unpacked_comprehension;
 pub mod vague_module_name;
-pub mod wildcard_import;
 
 use std::fmt::Write;
 
@@ -58,6 +59,7 @@ use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::{current_suite, last_identifier, lists_every_argument};
 
 pub const RULES: &[&RuleMeta] = &[
+    &catch_warnings_action::RULE,
     &citation_outside_references::RULE,
     &comprehension_among_arguments::RULE,
     &comprehension_merges_dicts::RULE,
@@ -69,6 +71,7 @@ pub const RULES: &[&RuleMeta] = &[
     &dual_key_fallback::RULE,
     &elapsed_without_perf_counter::RULE,
     &error_message_prefix::RULE,
+    &exp_minus_one::RULE,
     &fallback_on_exception::RULE,
     &fraction_to_float::RULE,
     &front_insert_in_loop::RULE,
@@ -104,7 +107,6 @@ pub const RULES: &[&RuleMeta] = &[
     &tuple_concat_in_loop::RULE,
     &unpacked_comprehension::RULE,
     &vague_module_name::RULE,
-    &wildcard_import::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -201,11 +203,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             if checker.is_rule_enabled(&import_alias::RULE) {
                 import_alias::check(checker, stmt);
             }
-            if let Stmt::ImportFrom(import_from) = stmt
-                && checker.is_rule_enabled(&wildcard_import::RULE)
-            {
-                wildcard_import::check(checker, import_from);
-            }
             if checker.is_rule_enabled(&test_rerun::RULE) {
                 test_rerun::check_stmt(checker, stmt);
             }
@@ -244,6 +241,9 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::For(loop_stmt) => check_for(checker, loop_stmt),
         Stmt::While(loop_stmt) if checker.is_rule_enabled(&front_pop_in_loop::RULE) => {
             front_pop_in_loop::check(checker, loop_stmt);
+        }
+        Stmt::With(with_stmt) if checker.is_rule_enabled(&catch_warnings_action::RULE) => {
+            catch_warnings_action::check(checker, with_stmt);
         }
         Stmt::Raise(raise) if checker.is_rule_enabled(&error_message_prefix::RULE) => {
             error_message_prefix::check(checker, raise);
@@ -316,11 +316,13 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
                 dual_key_fallback::check(checker, expr);
             }
         }
-        Expr::BinOp(sub)
-            if sub.op == ruff_python_ast::Operator::Sub
-                && checker.is_rule_enabled(&elapsed_without_perf_counter::RULE) =>
-        {
-            elapsed_without_perf_counter::check(checker, sub);
+        Expr::BinOp(sub) if sub.op == ruff_python_ast::Operator::Sub => {
+            if checker.is_rule_enabled(&elapsed_without_perf_counter::RULE) {
+                elapsed_without_perf_counter::check(checker, sub);
+            }
+            if checker.is_rule_enabled(&exp_minus_one::RULE) {
+                exp_minus_one::check(checker, sub);
+            }
         }
         Expr::BinOp(div)
             if div.op == ruff_python_ast::Operator::Div

@@ -1,38 +1,6 @@
 {
   "rules": [
     {
-      "full_id": "python/temporary-directory-discarded-owner",
-      "id": "temporary-directory-discarded-owner",
-      "pack": "python",
-      "severity": "warning",
-      "variants": [{"fix_safety": null}]
-    },
-    {
-      "full_id": "polars/polars-list-to-struct-explicit-fields",
-      "id": "polars-list-to-struct-explicit-fields",
-      "pack": "polars",
-      "severity": "warning",
-      "variants": [{"fix_safety": null}]
-    },
-    {
-      "full_id": "python/sqlite-connect-keyword-arguments",
-      "id": "sqlite-connect-keyword-arguments",
-      "pack": "python",
-      "severity": "warning",
-      "variants": [{"fix_safety": null}]
-    },
-    {
-      "full_id": "python/front-pop-in-loop",
-      "id": "front-pop-in-loop",
-      "pack": "python",
-      "severity": "warning",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
       "full_id": "numpy/dense-identity-row",
       "id": "dense-identity-row",
       "pack": "numpy",
@@ -55,6 +23,28 @@
       ]
     },
     {
+      "full_id": "optimize/list-then-sort",
+      "id": "list-then-sort",
+      "pack": "optimize",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "optimize/repeated-list-element",
+      "id": "repeated-list-element",
+      "pack": "optimize",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": "safe"
+        }
+      ]
+    },
+    {
       "id": "eager-series-default-in-loop",
       "full_id": "pandas/eager-series-default-in-loop",
       "severity": "info"
@@ -71,16 +61,108 @@
       ]
     },
     {
+      "full_id": "polars/polars-list-to-struct-explicit-fields",
+      "id": "polars-list-to-struct-explicit-fields",
+      "pack": "polars",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "polars/polars-non-scalar-expr-argument",
+      "id": "polars-non-scalar-expr-argument",
+      "pack": "polars",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "polars/polars-search-sorted-list-target",
       "id": "polars-search-sorted-list-target",
       "pack": "polars",
       "severity": "warning",
-      "variants": [{"fix_safety": null}]
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     },
     {
       "full_id": "polars/single-row-materialization",
       "id": "single-row-materialization",
       "pack": "polars",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/catch-warnings-action",
+      "id": "catch-warnings-action",
+      "pack": "python",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/exp-minus-one",
+      "id": "exp-minus-one",
+      "pack": "python",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/front-pop-in-loop",
+      "id": "front-pop-in-loop",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/sqlite-connect-keyword-arguments",
+      "id": "sqlite-connect-keyword-arguments",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/temporary-directory-discarded-owner",
+      "id": "temporary-directory-discarded-owner",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/tuple-concat-in-loop",
+      "id": "tuple-concat-in-loop",
+      "pack": "python",
       "severity": "warning",
       "variants": [
         {
@@ -104,20 +186,6 @@
       "id": "pairwise-distance-reduction",
       "pack": "sklearn",
       "severity": "info",
-      "variants": [{"fix_safety": null}]
-    },
-    {
-      "full_id": "sklearn/target-encoder-fit-then-transform",
-      "id": "target-encoder-fit-then-transform",
-      "pack": "sklearn",
-      "severity": "warning",
-      "variants": [{"fix_safety": null}]
-    },
-    {
-      "full_id": "python/tuple-concat-in-loop",
-      "id": "tuple-concat-in-loop",
-      "pack": "python",
-      "severity": "warning",
       "variants": [
         {
           "fix_safety": null
@@ -125,25 +193,15 @@
       ]
     },
     {
-      "full_id": "polars/polars-non-scalar-expr-argument",
-      "id": "polars-non-scalar-expr-argument",
-      "pack": "polars",
+      "full_id": "sklearn/target-encoder-fit-then-transform",
+      "id": "target-encoder-fit-then-transform",
+      "pack": "sklearn",
       "severity": "warning",
-      "variants": [{"fix_safety": null}]
-    },
-    {
-      "full_id": "optimize/repeated-list-element",
-      "id": "repeated-list-element",
-      "pack": "optimize",
-      "severity": "info",
-      "variants": [{"fix_safety": "safe"}]
-    },
-    {
-      "full_id": "optimize/list-then-sort",
-      "id": "list-then-sort",
-      "pack": "optimize",
-      "severity": "info",
-      "variants": [{"fix_safety": null}]
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }
