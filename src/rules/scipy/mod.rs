@@ -36,6 +36,7 @@ mod removed_keyword;
 mod removed_members;
 mod rng_keyword;
 mod row_wise_spearman;
+mod single_use_frozen;
 mod solve_in_loop;
 mod sparse_inv_then_multiply;
 mod sparse_matrix_api;
@@ -91,6 +92,7 @@ pub const RULES: &[&RuleMeta] = &[
     &removed_keyword::RULE,
     &rng_keyword::RULE,
     &row_wise_spearman::RULE,
+    &single_use_frozen::RULE,
     &solve_in_loop::RULE,
     &sparse_inv_then_multiply::RULE,
     &sparse_matrix_api::RULE,
@@ -249,6 +251,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&removed_keyword::RULE) {
         removed_keyword::check(checker, call);
+    }
+    if let Expr::Attribute(attr) = &*call.func
+        && matches!(attr.attr.as_str(), "sf" | "ppf" | "var")
+        && let Expr::Call(frozen) = &*attr.value
+        && checker.is_rule_enabled(&single_use_frozen::RULE)
+    {
+        single_use_frozen::check(checker, call, attr, frozen);
     }
 }
 

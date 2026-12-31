@@ -130,6 +130,13 @@
       "pack": "polars",
       "severity": "warning",
       "variants": [{"fix_safety": null}]
+    },
+    {
+      "full_id": "scipy/single-use-frozen",
+      "id": "single-use-frozen",
+      "pack": "scipy",
+      "severity": "info",
+      "variants": [{"fix_safety": null}]
     }
   ]
 }
