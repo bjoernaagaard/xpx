@@ -3,7 +3,7 @@
 use ruff_diagnostics::Fix;
 use ruff_python_ast::traversal::EnclosingSuite;
 use ruff_python_ast::{Expr, ExprListComp, ExprName, Stmt, StmtFunctionDef};
-use ruff_python_semantic::{BindingKind as BK, Scope, ScopeId, ScopeKind};
+use ruff_python_semantic::{BindingKind as BK, Scope, ScopeId, ScopeKind, SemanticModel};
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
@@ -39,18 +39,14 @@ fn try_check<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) -> Option<()> {
     {
         return None;
     }
-    let replacement = format!(
-        "[{}] * {}",
-        checker.slice(comp.elt.as_ref()),
-        checker.slice(count)
-    );
+    let (elt_src, count_src) = (checker.slice(comp.elt.as_ref()), checker.slice(count));
+    let replacement = format!("[{elt_src}] * {count_src}");
     let message = if is_placeholder {
         format!("Use `{replacement}` to make one placeholder per row.")
     } else {
         format!("This comprehension repeats the same reference. Use `{replacement}`.")
     };
-    let src = checker.slice(comp);
-    let fix = (!has_comment(checker, comp.range()) && src.starts_with('[') && src.ends_with(']'))
+    let fix = (!has_comment(checker, comp.range()))
         .then(|| Fix::safe_edit(expression_edit(checker, comp.range(), replacement)));
     checker.report_full(&RULE, RULE.severity, comp.range(), message, fix);
     Some(())
@@ -89,14 +85,19 @@ fn repeat_count<'a>(checker: &Checker<'_>, iter: &'a Expr, elt: &Expr) -> Option
         .flatten()?;
     let sem = checker.semantic();
     let b = sem.binding(sem.resolve_name(rows)?);
-    let bound = !(b.kind.is_builtin()
+    (!(b.kind.is_builtin()
         || matches!(
             b.kind,
             BK::Annotation | BK::Deletion | BK::Global(None) | BK::UnboundException(_)
         )
+        || has_class_private_collision(sem, rows.id.as_str())
         || checker.is_shadowed_by_active_type_param(rows.id.as_str(), Some(b.scope))
-        || (b.scope != sem.scope_id && sem.current_scope().has(rows.id.as_str())));
-    bound.then_some((arg, true))
+        || (b.scope != sem.scope_id && sem.current_scope().has(rows.id.as_str()))))
+    .then_some((arg, true))
+}
+
+fn has_class_private_collision(sem: &SemanticModel<'_>, name: &str) -> bool {
+    name.starts_with('_') && name.contains("__") && sem.current_scopes().any(|s| s.kind.is_class())
 }
 
 fn single_builtin_arg<'a>(checker: &Checker<'_>, expr: &'a Expr, name: &str) -> Option<&'a Expr> {
@@ -136,6 +137,7 @@ fn is_stable_local(
             .filter(|&id| !matches!(sem.binding(id).kind, BK::Annotation));
         if binding.scope != sem.scope_id
             || elt.id == target
+            || has_class_private_collision(sem, elt.id.as_str())
             || checker.externally_rebound(sem.scope_id, elt.id.as_str())
             || sem.rebinding_scopes(elt_bid).is_some()
             || bindings.next() != Some(elt_bid)

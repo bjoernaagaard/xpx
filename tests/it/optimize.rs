@@ -355,7 +355,19 @@ fn repeated_list_element_positive_and_autofix() {
         "[proxy for _ in range(3)]",
         "This comprehension repeats the same reference. Use `[proxy] * 3`.",
     );
-    // Class attribute `range` does not shadow builtin `range` inside a method body.
+    // Ordinary method positives (including single-underscore private names) and class attribute `range`.
+    assert_repeat_fix(
+        "class C:\n    def f(self, value):\n        return [value for _ in range(3)]\n",
+        "class C:\n    def f(self, value):\n        return [value] * 3\n",
+        "[value for _ in range(3)]",
+        "This comprehension repeats the same reference. Use `[value] * 3`.",
+    );
+    assert_repeat_fix(
+        "class C:\n    def f(self, _value):\n        return [_value for _ in range(3)]\n",
+        "class C:\n    def f(self, _value):\n        return [_value] * 3\n",
+        "[_value for _ in range(3)]",
+        "This comprehension repeats the same reference. Use `[_value] * 3`.",
+    );
     assert_repeat_fix(
         "class Holder:\n    range = object\n    def method(self, value):\n        return [value for _ in range(3)]\n",
         "class Holder:\n    range = object\n    def method(self, value):\n        return [value] * 3\n",
@@ -490,6 +502,12 @@ fn repeated_list_element_guards_bindings_and_builtins() {
         "def f():\n    global value\n    value = 1\n    return [value for _ in range(10)]\n",
         "def outer():\n    value = 1\n    def inner():\n        nonlocal value\n        return [value for _ in range(10)]\n    return inner()\n",
         "def f(𝐱):\n    return [𝐱 for x in range(10)]\n",
+        // Class-private name mangling collisions in both directions (and nested/delete variants).
+        "class C:\n    def f(self, __x):\n        return [__x for _C__x in range(3)]\n",
+        "class C:\n    def f(self, _C__x):\n        return [_C__x for __x in range(3)]\n",
+        "class C:\n    def f(self, __x):\n        del _C__x\n        return [__x for _ in range(3)]\n",
+        "class C:\n    def f(self):\n        def inner(__x):\n            return [__x for _C__x in range(3)]\n        return inner(42)\n",
+        "class C:\n    def f(self, _C__rows):\n        del __rows\n        return [None for _ in range(len(_C__rows))]\n",
     ] {
         assert_repeat_clean(source);
     }
