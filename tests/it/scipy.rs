@@ -1775,43 +1775,104 @@ fn scipy_rewrites_preserve_multiline_expressions() {
     );
 }
 
+fn assert_rng_keyword_hits(source: &str, expected: &[(&str, &str)]) {
+    let hits = scipy_rule("rng-keyword", source);
+    assert_eq!(
+        hits.len(),
+        expected.len(),
+        "source:\n{source}\nhits: {hits:?}"
+    );
+    for (hit, &(slice, msg)) in hits.iter().zip(expected) {
+        assert_eq!(hit.severity, Severity::Warning);
+        assert_eq!(&source[hit.range], slice);
+        assert_eq!(hit.message, msg);
+        assert!(hit.fix.is_none());
+    }
+    assert_eq!(apply_fixes(source, &hits, false), (source.to_string(), 0));
+    assert_eq!(apply_fixes(source, &hits, true), (source.to_string(), 0));
+}
+
 #[test]
 fn rng_keyword_examples_and_guards() {
-    let imports = "from scipy.stats import qmc\nfrom scipy.sparse.linalg import svds";
-    scipy_rewrite(
-        "rng-keyword",
-        imports,
-        "engine = qmc.Sobol(d=2, seed=0)",
-        "engine = qmc.Sobol(d=2, rng=0)",
+    let sobol_msg = "qmc.Sobol accepts rng= for new code. Keep seed= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let svds_msg = "svds accepts rng= for new code. Keep random_state= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let boot_msg = "stats.bootstrap accepts rng= for new code. Keep random_state= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let both_seed_msg = "Both seed= and rng= are present. Choose the stream you intend; do not rename seed= to a second rng=.";
+    let both_rs_msg = "Both random_state= and rng= are present. Choose the stream you intend; do not rename random_state= to a second rng=.";
+
+    let examples = "\
+import numpy as np
+from scipy import stats
+from scipy.stats import qmc
+from scipy.sparse.linalg import svds
+engine = qmc.Sobol(d=2, seed=0)
+U, s, Vt = svds(A, k=3, random_state=0)
+qmc.Sobol(1, seed=42).random(2)
+stats.bootstrap((x,), np.mean, random_state=seed)
+qmc.Sobol(2, seed = np.random.default_rng(42))
+qmc.Sobol(2, seed=None)
+qmc.Sobol(2, seed=np.random.RandomState(42))
+stats.bootstrap((x,), np.mean, random_state=None)
+stats.bootstrap((x,), np.mean, random_state=np.random.RandomState(42))
+stats.bootstrap((x,), np.mean, random_state=np.random.default_rng(42))
+qmc.Sobol(2, seed=42, **opts)
+qmc.Sobol(2, **opts)
+qmc.Sobol(2, True, 42)
+class Child(qmc.Sobol):
+    def __init__(self, d, *, seed=None):
+        super().__init__(d, seed=seed)
+Child(1, seed=42)
+";
+    assert_rng_keyword_hits(
+        examples,
+        &[
+            ("seed=0", sobol_msg),
+            ("random_state=0", svds_msg),
+            ("seed=42", sobol_msg),
+            ("random_state=seed", boot_msg),
+            ("seed = np.random.default_rng(42)", sobol_msg),
+            ("seed=None", sobol_msg),
+            ("seed=np.random.RandomState(42)", sobol_msg),
+            ("random_state=None", boot_msg),
+            ("random_state=np.random.RandomState(42)", boot_msg),
+            ("random_state=np.random.default_rng(42)", boot_msg),
+            ("seed=42", sobol_msg),
+        ],
     );
-    scipy_rewrite(
-        "rng-keyword",
-        imports,
-        "U, s, Vt = svds(A, k=3, random_state=0)",
-        "U, s, Vt = svds(A, k=3, rng=0)",
-    );
-    let source = "
+
+    let guarded = "\
 import scipy as sp
 from scipy.stats import PermutationMethod as method
 method(random_state = 1)
 sp.stats.qmc.Halton(d=2, seed=0, rng=r)
+sp.stats.bootstrap((x,), f, random_state=0, rng=r)
 sp.stats.qmc.Halton(d=2, random_state=0)
+sp.stats.bootstrap((x,), f, seed=0)
 if sp_base_version < minimum:
     sp.optimize.check_grad(f, g, x, seed=0)
 method(random_state=0) if NumpyVersion(v) < minimum else method(rng=0)
 def f(method):
     method(random_state=0)
 ";
-    let hits = scipy_rule("rng-keyword", source);
-    assert_eq!(hits.len(), 2);
-    assert_eq!(&source[hits[0].range], "random_state = 1");
-    assert_eq!(
-        apply_fixes(source, &hits, true).0,
-        source.replace("random_state =", "rng =")
+    assert_rng_keyword_hits(
+        guarded,
+        &[
+            (
+                "random_state = 1",
+                "method accepts rng= for new code. Keep random_state= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.",
+            ),
+            ("seed=0", both_seed_msg),
+            ("random_state=0", both_rs_msg),
+        ],
     );
-    assert!(hits[1].fix.is_none());
+}
 
-    let source = "\
+#[test]
+fn rng_keyword_aliased_and_full_pack() {
+    let sobol_msg = "qmc.Sobol accepts rng= for new code. Keep seed= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let rand_arr_msg = "s.random_array accepts rng= for new code. Keep random_state= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    let both_seed_msg = "Both seed= and rng= are present. Choose the stream you intend; do not rename seed= to a second rng=.";
+    let aliased = "\
 from scipy import sparse as s
 from scipy.stats import qmc
 s.random_array((rows, cols), density=.05, random_state=rng, format='csc')
@@ -1826,39 +1887,163 @@ def shadow(s, qmc):
     s.random_array((3, 3), random_state=0)
     qmc.Sobol(d=2, seed=0)
 ";
-    let hits = scipy_rule("rng-keyword", source);
-    assert_eq!(hits.len(), 4);
-    for (hit, highlighted) in
-        hits.iter()
-            .zip(["random_state=rng", "random_state=42", "seed = 0", "seed=0"])
-    {
-        assert_eq!(&source[hit.range], highlighted);
-        assert!(hit.message.contains(
-            "Switching to rng= can change the random stream, especially with an integer seed."
-        ));
-    }
-    assert!(
-        hits[0]
-            .message
-            .contains("s.random_array takes rng= since SciPy 1.15")
+    assert_rng_keyword_hits(
+        aliased,
+        &[
+            ("random_state=rng", rand_arr_msg),
+            ("random_state=42", rand_arr_msg),
+            ("seed = 0", sobol_msg),
+            ("seed=0", both_seed_msg),
+        ],
     );
-    assert!(
-        hits[0]
-            .message
-            .contains("Keep random_state= for compatibility")
-    );
-    assert!(hits[2].message.contains("Keep seed= for compatibility"));
-    assert!(hits[3].fix.is_none());
-    assert_eq!(apply_fixes(source, &hits, false), (source.to_string(), 0));
-    let (fixed, count) = apply_fixes(source, &hits, true);
-    assert_eq!(count, 3);
+
+    let pack_rules =
+        RuleSet::from_selectors(&["scipy".into()], &[]).expect("registered SciPy pack");
+    let pack_result = xpx::check_source(aliased, Path::new("sample.py"), &pack_rules);
+    assert!(pack_result.syntax_error.is_none());
+    let pack_hits: Vec<_> = pack_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule.id == "scipy/rng-keyword")
+        .collect();
+    assert_eq!(pack_hits.len(), 4);
+    assert!(pack_hits.iter().all(|d| d.fix.is_none()));
     assert_eq!(
-        fixed,
-        source
-            .replace("random_state=rng", "rng=rng")
-            .replace("random_state=42", "rng=42")
-            .replace("seed = 0", "rng = 0")
+        apply_fixes(aliased, &pack_result.diagnostics, false),
+        (aliased.to_string(), 0)
     );
+    assert_eq!(
+        apply_fixes(aliased, &pack_result.diagnostics, true),
+        (aliased.to_string(), 0)
+    );
+}
+
+#[test]
+fn rng_keyword_binding_invalidation() {
+    let clean_module = "\
+from scipy import stats
+stats.qmc.Sobol(1, seed=42)
+def with_shadowed_builtins(set, frozenset, list, format):
+    return stats.qmc.Sobol(1, seed=7)
+";
+    let stats_msg = "stats.qmc.Sobol accepts rng= for new code. Keep seed= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.";
+    assert_rng_keyword_hits(
+        clean_module,
+        &[("seed=42", stats_msg), ("seed=7", stats_msg)],
+    );
+
+    let clean_alias = "\
+from scipy.stats.qmc import Sobol as make_sobol
+make_sobol(1, seed=42)
+";
+    assert_rng_keyword_hits(
+        clean_alias,
+        &[(
+            "seed=42",
+            "make_sobol accepts rng= for new code. Keep seed= to reproduce an existing stream or support older SciPy. Renaming it can change samples or reject a RandomState.",
+        )],
+    );
+
+    let invalidated_modules = [
+        "from scipy import stats\nfrom m import *\nstats.qmc.Sobol(1, seed=42)\n",
+        "from scipy import stats\ndef run(stats):\n    stats.qmc.Sobol(1, seed=42)\n",
+        "if cond:\n    from other import stats\nelse:\n    from scipy import stats\nstats.qmc.Sobol(1, seed=42)\n",
+        "if cond:\n    from scipy import stats\nelse:\n    from other import stats\nstats.qmc.Sobol(1, seed=42)\n",
+        "from scipy import stats\ndef rebind():\n    global stats\n    stats = other\nstats.qmc.Sobol(1, seed=42)\n",
+        "def outer():\n    from scipy import stats\n    def inner():\n        nonlocal stats\n        stats = other\n    stats.qmc.Sobol(1, seed=42)\n",
+        "from scipy.stats.qmc import Sobol as make_sobol\nfrom m import *\nmake_sobol(1, seed=42)\n",
+        "from scipy.stats.qmc import Sobol as make_sobol\ndef run(make_sobol):\n    make_sobol(1, seed=42)\n",
+        "if cond:\n    from other import Sobol as make_sobol\nelse:\n    from scipy.stats.qmc import Sobol as make_sobol\nmake_sobol(1, seed=42)\n",
+        "from scipy.stats.qmc import Sobol as make_sobol\ndef rebind():\n    global make_sobol\n    make_sobol = other\nmake_sobol(1, seed=42)\n",
+        "def outer():\n    from scipy.stats.qmc import Sobol as make_sobol\n    def inner():\n        nonlocal make_sobol\n        make_sobol = other\n    make_sobol(1, seed=42)\n",
+    ];
+    for source in invalidated_modules {
+        assert_rng_keyword_hits(source, &[]);
+    }
+}
+
+#[test]
+fn rng_keyword_lookalike_objects_and_stdlib_negatives() {
+    let negative_modules = [
+        "\
+from scipy import stats
+a = {1} | {2}
+b = frozenset({1}) & frozenset({2})
+c = flags & 4
+table = {'Sobol': factory}
+table['Sobol'](1, seed=42)
+def factories(set, frozenset, list, format):
+    set(seed=1)
+    frozenset(random_state=2)
+    list(seed=3)
+    format(random_state=4)
+",
+        "\
+from scipy import stats
+class UserQmc:
+    def Sobol(self, d, seed=None):
+        return d, seed
+class UserStats:
+    qmc = UserQmc()
+stats = UserStats()
+stats.qmc.Sobol(1, seed=42)
+",
+        "\
+from scipy import stats as _scipy_stats
+class BaseQmc:
+    @staticmethod
+    def Sobol(d, seed=None):
+        return _scipy_stats.qmc.Sobol(d, rng=seed)
+class OverrideQmc(BaseQmc):
+    @staticmethod
+    def Sobol(d, seed=None):
+        return (d, seed)
+class BaseStats:
+    qmc = BaseQmc()
+class OverrideStats(BaseStats):
+    qmc = OverrideQmc()
+OverrideQmc().Sobol(1, seed=42)
+OverrideStats().qmc.Sobol(1, seed=42)
+",
+        "\
+from scipy.spatial.transform import Rotation
+class CustomRotation(Rotation):
+    @classmethod
+    def random(cls, num=None, random_state=None):
+        return (num, random_state)
+CustomRotation.random(2, random_state=9)
+",
+        "\
+from scipy import stats as _scipy_stats
+class ProxyQmc:
+    def __getattr__(self, name):
+        return lambda d, seed=None: (name, d, seed)
+class ProxyStats:
+    def __getattr__(self, name):
+        return ProxyQmc()
+proxy = ProxyStats()
+proxy.qmc.Sobol(1, seed=42)
+",
+        "\
+from scipy import stats as _scipy_stats
+class DisabledDescriptor:
+    def __get__(self, instance, owner):
+        if instance is None:
+            raise AttributeError('disabled')
+        return lambda d, seed=None: (d, seed)
+class ConditionalQmc:
+    Sobol = DisabledDescriptor()
+ConditionalQmc().Sobol(1, seed=42)
+",
+        "\
+from scipy import stats
+def annotated(obj: stats.qmc.Sobol):
+    obj(1, seed=42)
+",
+    ];
+    for source in negative_modules {
+        assert_rng_keyword_hits(source, &[]);
+    }
 }
 
 #[test]
@@ -1953,6 +2138,231 @@ sp.sparse.linalg.inv(A) @ (b # keep
     let hits = scipy_rule("sparse-inv-then-multiply", source);
     assert_eq!(hits.len(), 1);
     assert!(hits[0].fix.is_none());
+}
+
+const SPARSE_WRAPPER: &str = "redundant-sparse-array-wrapper";
+
+#[test]
+fn redundant_sparse_array_wrapper_reports_only_the_outer_call_without_edits() {
+    let source = "\
+from scipy import sparse as s
+from scipy.sparse import csr_array as wrap, kron as product, eye_array as identity
+
+def blocks(a, n, set, frozenset, list, format):
+    eye = identity(n, format='csr')
+    return wrap(product(eye, a, format='csr'))
+x = s.csc_array(s.kron(a, s.diags_array([1.0, 2.0]), format='csc'))
+y = s.csr_array(s.tril(s.csc_array(a), format='csr'))
+z = s.csc_array(s.triu(s.csr_array(a), format='csc'))
+";
+    let expected = [
+        (
+            "wrap(product(eye, a, format='csr'))",
+            "On SciPy 1.18, kron with this sparse array and format='csr' already returns a CSR array. Drop the outer csr_array call unless you need it for typing.",
+        ),
+        (
+            "s.csc_array(s.kron(a, s.diags_array([1.0, 2.0]), format='csc'))",
+            "On SciPy 1.18, kron with this sparse array and format='csc' already returns a CSC array. Drop the outer csc_array call unless you need it for typing.",
+        ),
+        (
+            "s.csr_array(s.tril(s.csc_array(a), format='csr'))",
+            "On SciPy 1.18, tril with this sparse array and format='csr' already returns a CSR array. Drop the outer csr_array call unless you need it for typing.",
+        ),
+        (
+            "s.csc_array(s.triu(s.csr_array(a), format='csc'))",
+            "On SciPy 1.18, triu with this sparse array and format='csc' already returns a CSC array. Drop the outer csc_array call unless you need it for typing.",
+        ),
+    ];
+    let hits = scipy_rule(SPARSE_WRAPPER, source);
+    assert_eq!(hits.len(), expected.len());
+    for (hit, (slice, message)) in hits.iter().zip(expected) {
+        assert_eq!(&source[hit.range], slice);
+        assert_eq!(hit.message, message);
+        assert_eq!(hit.severity, Severity::Hint);
+        assert!(hit.fix.is_none());
+    }
+    for include_unsafe in [false, true] {
+        assert_eq!(
+            apply_fixes(source, &hits, include_unsafe),
+            (source.into(), 0)
+        );
+    }
+    let pack = RuleSet::from_selectors(&["scipy".into()], &[]).unwrap();
+    let result = xpx::check_source(source, Path::new("sample.py"), &pack);
+    assert_eq!(result.diagnostics.len(), expected.len());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.rule.name == SPARSE_WRAPPER)
+    );
+    assert!(scipy_rule("sparse-matrix-api", source).is_empty());
+}
+
+#[test]
+fn redundant_sparse_array_wrapper_requires_matching_format_and_array_family() {
+    for operand in [
+        "s.eye_array(n)",
+        "s.diags_array(d)",
+        "s.csc_array(a)",
+        "s.csr_array(a)",
+    ] {
+        let source =
+            format!("import scipy.sparse as s\ns.csr_array(s.kron(x, {operand}, format='csr'))");
+        assert_eq!(scipy_rule(SPARSE_WRAPPER, &source).len(), 1, "{source}");
+    }
+    let source = "\
+from scipy import sparse as s
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), copy=True)
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), shape=(3, 3))
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), dtype=float)
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), maxprint=1)
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), (3, 3))
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), **kwargs)
+s.csr_array(s.kron(s.eye_array(3), a, format='csr', **kwargs))
+s.csr_array(s.kron(s.eye_array(3), *args, format='csr'))
+s.csr_array(s.kron(s.eye_array(*args), a, format='csr'))
+s.csr_array(s.kron(s.eye_array(3), a, 'csr'))
+s.csr_array(s.kron(s.eye_array(3), a))
+s.csr_array(s.kron(s.eye_array(3), a, format=fmt))
+s.csr_array(s.kron(s.eye_array(3), a, format='c' 'sr'))
+s.csr_array(s.kron(s.eye_array(3), a, format='csc'))
+s.csr_array(s.kron(a, b, format='csr'))
+s.csr_array(s.kron(s.eye(3), s.csr_matrix(a), format='csr'))
+s.csr_array(s.kron(s.block_array(blocks), a, format='csr'))
+s.csr_array(s.vstack([s.eye_array(3)], format='csr'))
+s.csr_array(s.triu(s.eye_array(3), format='csr'))
+s.csr_array(s.triu(s.csr_array(a), 1, format='csr'))
+s.csr_array(s.tril(s.csr_array(a), k=0, format='csr'))
+s.csr_array(s.tril(s.csr_array(a, **kwargs), format='csr'))
+if scipy_version >= (1, 18):
+    s.csr_array(s.kron(s.eye_array(3), a, format='csr'))
+try:
+    s.csr_array(s.triu(s.csr_array(a), format='csr'))
+except AttributeError:
+    pass
+";
+    assert!(scipy_rule(SPARSE_WRAPPER, source).is_empty());
+}
+
+#[test]
+fn redundant_sparse_array_wrapper_requires_one_earlier_local_eye_assignment() {
+    let source = "\
+from scipy import sparse as s
+eye = s.eye_array(2)
+def use_global(a):
+    return s.csr_array(s.kron(eye, a, format='csr'))
+def parameter(eye: s.csr_array):
+    return s.csr_array(s.kron(eye, a, format='csr'))
+def outer():
+    eye = s.eye_array(2)
+    def inner():
+        return s.csr_array(s.kron(eye, a, format='csr'))
+    return inner
+def mutable():
+    eye = s.eye_array(2)
+    def replace():
+        nonlocal eye
+        eye = other
+    return s.csr_array(s.kron(eye, a, format='csr'))
+def build():
+    s.csr_array(s.kron(eye, a, format='csr'))
+    eye = s.eye_array(2)
+    alias = eye
+    s.csr_array(s.kron(alias, a, format='csr'))
+    x = s.csr_array(a)
+    s.csr_array(s.triu(x, format='csr'))
+    s.csr_array(s.kron(x, a, format='csr'))
+    y: s.csr_array
+    s.csr_array(s.kron(y, a, format='csr'))
+    z = s.eye_array(**kwargs)
+    s.csr_array(s.kron(z, a, format='csr'))
+    mixed = other
+    mixed = s.eye_array(2)
+    s.csr_array(s.kron(mixed, a, format='csr'))
+    repeated = s.eye_array(2)
+    s.csr_array(s.kron(repeated, a, format='csr'))
+    repeated = s.eye_array(3)
+";
+    let hits = scipy_rule(SPARSE_WRAPPER, source);
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn redundant_sparse_array_wrapper_checks_each_import_in_isolation() {
+    let direct = "sparse.csr_array(sparse.kron(a, sparse.eye_array(3), format='csr'))";
+    let aliased = "wrap(product(a, identity(3), format='csr'))";
+    for (imports, expr, names) in [
+        ("from scipy import sparse", direct, &["sparse"][..]),
+        (
+            "from scipy.sparse import csr_array as wrap, kron as product, eye_array as identity",
+            aliased,
+            &["wrap", "product", "identity"][..],
+        ),
+    ] {
+        let positive = format!("{imports}\n{expr}");
+        assert_eq!(scipy_rule(SPARSE_WRAPPER, &positive).len(), 1);
+        let star = format!("{imports}\nfrom compat import *\n{expr}");
+        assert!(scipy_rule(SPARSE_WRAPPER, &star).is_empty());
+        for name in names {
+            for source in [
+                format!("{imports}\ndef f({name}):\n    return {expr}"),
+                format!("if cond:\n    from other import {name}\nelse:\n    {imports}\n{expr}"),
+                format!("{imports}\ndef rebind():\n    global {name}\n    {name} = other\n{expr}"),
+                format!(
+                    "def f():\n    {imports}\n    def rebind():\n        nonlocal {name}\n        {name} = other\n    return {expr}"
+                ),
+            ] {
+                assert!(scipy_rule(SPARSE_WRAPPER, &source).is_empty(), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn redundant_sparse_array_wrapper_ignores_lookalikes_and_subclasses() {
+    for body in [
+        "\
+class CustomCSR(s.csr_array):
+    def __init__(self, value):
+        super().__init__(value)
+        self.marker = True
+CustomCSR(s.kron(a, s.eye_array(2), format='csr'))
+s.csr_array(s.kron(a, CustomCSR(b), format='csr'))
+s.csr_array(s.triu(CustomCSR(b), format='csr'))",
+        "\
+class Base:
+    csr_array = s.csr_array
+    kron = staticmethod(s.kron)
+    eye_array = staticmethod(s.eye_array)
+class Custom(Base):
+    def csr_array(self, value): return value
+    def kron(self, a, b, format): return a
+    def eye_array(self, n): return n
+sparse = Custom()
+sparse.csr_array(s.kron(a, s.eye_array(3), format='csr'))
+s.csr_array(sparse.kron(a, s.eye_array(3), format='csr'))
+s.csr_array(s.kron(a, sparse.eye_array(3), format='csr'))
+s.csr_array(s.triu(sparse.csr_array(a), format='csr'))",
+        "\
+class Proxy:
+    def __getattr__(self, name): return getattr(s, name)
+s.csr_array(Proxy().tril(s.csr_array(a), format='csr'))",
+        "\
+class Disabled:
+    def __get__(self, instance, owner): raise AttributeError
+class Conditional:
+    csr_array = Disabled()
+Conditional().csr_array(s.kron(a, s.eye_array(2), format='csr'))",
+        "\
+def f(set, frozenset, list, format):
+    return s.csr_array(s.kron(set(a), frozenset(b), format='csr')), s.csr_array(s.kron(list(a), format(b), format='csr'))
+s.csr_array(s.kron({1} | {2}, frozenset({1}) & frozenset({2}), format='csr'))
+s.csr_array(s.kron(flags & 4, factories['eye_array'](2), format='csr'))",
+    ] {
+        let source = format!("from scipy import sparse as s\n{body}");
+        assert!(scipy_rule(SPARSE_WRAPPER, &source).is_empty(), "{source}");
+    }
 }
 
 #[test]
@@ -2708,4 +3118,348 @@ si.simps(y, x=x)
         hits[4].fix.as_ref().expect("keyword x").applicability(),
         Safe
     );
+}
+
+#[test]
+fn single_use_frozen_matches_allowlisted_forms_and_aliases() {
+    let source = "\
+import scipy as sp
+from scipy import stats, stats as st
+from scipy.stats import f, f as f_dist, chi2 as chi2_dist, gennorm as gn
+a_val = float(2 * f(a, b).sf(x))
+b_val = stats.chi2(df).sf(x)
+c_val = stats.t(5).ppf(p)
+d_val = stats.gennorm(nu).var()
+e_val = stats.gennorm(beta=nu).var()
+f_val = st.t(5).ppf(0.975)
+g_val = f_dist(3, 10).sf(2.0)
+h_val = sp.stats.chi2(3).sf(2.0)
+i_val = chi2_dist(df).sf(x)
+j_val = gn(beta=1.4).var()
+";
+    let hits = scipy_rule("single-use-frozen", source);
+    let expected = [
+        (
+            "f(a, b).sf(x)",
+            "Call f.sf(x, a, b) directly instead of freezing f for one evaluation.",
+        ),
+        (
+            "stats.chi2(df).sf(x)",
+            "Call stats.chi2.sf(x, df) directly instead of freezing stats.chi2 for one evaluation.",
+        ),
+        (
+            "stats.t(5).ppf(p)",
+            "Call stats.t.ppf(p, 5) directly instead of freezing stats.t for one evaluation.",
+        ),
+        (
+            "stats.gennorm(nu).var()",
+            "Call stats.gennorm.var(nu) directly instead of freezing stats.gennorm for one evaluation.",
+        ),
+        (
+            "stats.gennorm(beta=nu).var()",
+            "Call stats.gennorm.var(beta=nu) directly instead of freezing stats.gennorm for one evaluation.",
+        ),
+        (
+            "st.t(5).ppf(0.975)",
+            "Call st.t.ppf(0.975, 5) directly instead of freezing st.t for one evaluation.",
+        ),
+        (
+            "f_dist(3, 10).sf(2.0)",
+            "Call f_dist.sf(2.0, 3, 10) directly instead of freezing f_dist for one evaluation.",
+        ),
+        (
+            "sp.stats.chi2(3).sf(2.0)",
+            "Call sp.stats.chi2.sf(2.0, 3) directly instead of freezing sp.stats.chi2 for one evaluation.",
+        ),
+        (
+            "chi2_dist(df).sf(x)",
+            "Call chi2_dist.sf(x, df) directly instead of freezing chi2_dist for one evaluation.",
+        ),
+        (
+            "gn(beta=1.4).var()",
+            "Call gn.var(beta=1.4) directly instead of freezing gn for one evaluation.",
+        ),
+    ];
+    assert_eq!(hits.len(), expected.len());
+    for (hit, (slice, msg)) in hits.iter().zip(expected) {
+        assert_eq!(hit.severity, Severity::Info);
+        assert!(hit.fix.is_none(), "{slice}");
+        assert_eq!(&source[hit.range], slice);
+        assert_eq!(hit.message, msg);
+    }
+    assert_eq!(apply_fixes(source, &hits, false), (source.to_string(), 0));
+    assert_eq!(apply_fixes(source, &hits, true), (source.to_string(), 0));
+
+    let pack_rules = RuleSet::from_selectors(&["scipy".into()], &[]).expect("scipy pack");
+    let pack_result = xpx::check_source(source, Path::new("sample.py"), &pack_rules);
+    assert!(pack_result.syntax_error.is_none());
+    let pack_hits: Vec<_> = pack_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule.id == "scipy/single-use-frozen")
+        .collect();
+    assert_eq!(pack_hits.len(), expected.len());
+}
+
+#[test]
+fn single_use_frozen_skips_disallowed_forms_parents_and_contexts() {
+    let source = "\
+import numpy as np
+from numpy import log
+import scipy
+from scipy import stats
+from scipy.stats import f
+
+# Wrong arities, keywords, loc/scale, duplicates
+f(a).sf(x)
+f(a, b, 0).sf(x)
+f(a, b, loc=0).sf(x)
+f(a, b).sf(x, loc=0)
+f(a, b).sf()
+f(a, b).sf(x, y)
+stats.chi2(a, b).sf(x)
+stats.chi2(df=3).sf(x)
+stats.chi2(df, scale=2).sf(x)
+stats.t(df=5).ppf(p)
+stats.t(5, loc=0).ppf(p)
+stats.t(5).ppf(p, scale=1)
+stats.gennorm(nu, scale=2).var()
+stats.gennorm(nu, beta=nu).var()
+stats.gennorm(loc=0).var()
+stats.gennorm(beta=nu, loc=0).var()
+stats.gennorm(nu).var(1)
+stats.gennorm(nu).var(ddof=1)
+
+# Non-simple arguments
+stats.t(obj.df).ppf(p)
+stats.t(5).ppf(obj.p)
+stats.t(fetch()).ppf(take())
+stats.t(5).ppf(1 - p)
+stats.t(-5).ppf(p)
+f(a + 1, b).sf(x)
+stats.t(5).ppf(probs[0])
+f(*args).sf(x)
+stats.gennorm(**kw).var()
+stats.t(5j).ppf(p)
+stats.t(True).ppf(p)
+stats.t(None).ppf(p)
+stats.t('5').ppf(p)
+
+# Non-allowlisted distributions, methods, saved receivers, method references
+rv = stats.t(5)
+rv.ppf(p)
+fn = stats.t(5).ppf
+stats.t(5).rvs(10)
+stats.t(5).expect()
+stats.norm().sf(x)
+stats.t(5).sf(x)
+f(a, b).ppf(p)
+stats.t(5).var()
+
+# Comments
+stats.t(5  # df
+).ppf(p)
+stats.t(5).ppf(p  # prob
+)
+
+# Competing parents
+1 - stats.chi2(df).sf(x)
+1.0 - f(a, b).sf(x)
+a - f(a, b).sf(x)
+np.log(stats.chi2(df).sf(x))
+np.log(f(a, b).sf(x))
+log(stats.chi2(df).sf(x))
+
+# Compat guards
+if scipy.__version__ >= '1.10':
+    stats.t(5).ppf(p)
+if hasattr(stats, 't'):
+    stats.t(5).ppf(p)
+try:
+    stats.t(5).ppf(p)
+except AttributeError:
+    pass
+
+# Loops and comprehensions
+for p in ps:
+    stats.t(5).ppf(p)
+while cond:
+    stats.t(5).ppf(p)
+_ = [stats.t(5).ppf(p) for p in ps]
+_ = (stats.chi2(df).sf(x) for x in xs)
+_ = {stats.gennorm(nu).var() for nu in nus}
+_ = {k: stats.gennorm(nu).var() for k, nu in items}
+_ = [y for y in stats.t(5).ppf(probs)]
+";
+    let hits = scipy_rule("single-use-frozen", source);
+    assert!(
+        hits.is_empty(),
+        "unexpected hits: {:?}",
+        hits.iter().map(|d| &source[d.range]).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn single_use_frozen_binding_invalidation_per_module() {
+    let cases = [
+        // Star import after import
+        "from scipy import stats\nfrom m import *\nstats.t(5).ppf(p)\n",
+        "from scipy.stats import t as td\nfrom m import *\ntd(5).ppf(p)\n",
+        // Parameter shadowing
+        "from scipy import stats\ndef fn(stats):\n    return stats.t(5).ppf(p)\n",
+        "from scipy.stats import f as fd\ndef fn(fd):\n    return fd(a, b).sf(x)\n",
+        // Competing imports in branches (even when last binding looks valid)
+        "if cond:\n    from other import stats\nelse:\n    from scipy import stats\nstats.t(5).ppf(p)\n",
+        "if cond:\n    from scipy import stats\nelse:\n    from other import stats\nstats.t(5).ppf(p)\n",
+        "if cond:\n    from other import t as td\nelse:\n    from scipy.stats import t as td\ntd(5).ppf(p)\n",
+        "if cond:\n    from scipy.stats import t as td\nelse:\n    from scipy.stats import chi2 as td\ntd(5).ppf(p)\n",
+        // Sibling global reassignment
+        "from scipy import stats\ndef rebind():\n    global stats\n    stats = other\nstats.t(5).ppf(p)\n",
+        "from scipy.stats import gennorm as gn\ndef rebind():\n    global gn\n    gn = other\ngn(nu).var()\n",
+        // Closure nonlocal rebinding
+        "from scipy import stats\ndef outer():\n    from scipy import stats as st\n    def inner():\n        nonlocal st\n        st = other\n    return st.t(5).ppf(p)\n",
+        "from scipy import stats\ndef outer():\n    from scipy.stats import chi2 as c2\n    def inner():\n        nonlocal c2\n        c2 = other\n    return c2(df).sf(x)\n",
+    ];
+    for source in cases {
+        let hits = scipy_rule("single-use-frozen", source);
+        assert!(hits.is_empty(), "expected no hits for:\n{source}");
+    }
+}
+
+#[test]
+fn single_use_frozen_unrelated_types_and_lookalikes() {
+    let negatives = [
+        // Unrelated stdlib operations and shadowed builtin factories
+        "\
+from scipy import stats
+a = {1} | {2}
+b = frozenset({1}) & frozenset({2})
+c = flags & 4
+d = lookup['t'](5).ppf(p)
+def fn(set, frozenset, list, format):
+    return set(5).ppf(p), frozenset(a, b).sf(x), list(nu).var(), format(df).sf(x)
+",
+        // User object replacing stats
+        "\
+import scipy
+class FakeStats:
+    def t(self, df):
+        return self
+    def ppf(self, p):
+        return p
+stats = FakeStats()
+stats.t(5).ppf(p)
+",
+        // Same-module subclass overriding t and sf
+        "\
+from scipy import stats
+class Base:
+    def t(self, df):
+        return stats.t(df)
+class Sub(Base):
+    def t(self, df):
+        return Custom()
+Sub().t(5).ppf(p)
+",
+        "\
+from scipy import stats
+class CustomF(stats.rv_continuous):
+    def sf(self, x, *args):
+        return x
+cf = CustomF()
+cf(a, b).sf(x)
+CustomF()(a, b).sf(x)
+",
+        // __getattr__ proxy
+        "\
+from scipy import stats
+class Proxy:
+    def __getattr__(self, attr):
+        return lambda df: Custom()
+Proxy().t(5).ppf(p)
+",
+        // Descriptor raising AttributeError when disabled
+        "\
+from scipy import stats
+class Disabled:
+    def __get__(self, instance, owner):
+        raise AttributeError('unavailable')
+class Conditional:
+    t = Disabled()
+Conditional().t(5).ppf(p)
+",
+        // Annotation does not prove SciPy binding
+        "\
+from scipy import stats
+def fn(s: stats.rv_continuous):
+    return s(5).ppf(p)
+",
+    ];
+    for source in negatives {
+        let hits = scipy_rule("single-use-frozen", source);
+        assert!(hits.is_empty(), "expected no hits for:\n{source}");
+    }
+
+    // Shadowing unrelated builtins must not silence an otherwise valid match.
+    let shadowed_builtins = "\
+from scipy import stats
+def fn(set, frozenset, list, format):
+    return stats.t(5).ppf(p)
+";
+    let hits = scipy_rule("single-use-frozen", shadowed_builtins);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&shadowed_builtins[hits[0].range], "stats.t(5).ppf(p)");
+}
+
+#[test]
+fn single_use_frozen_multiline_paths_and_argument_lists() {
+    for multiline_path in [
+        "from scipy import stats\nx = (stats\n     .t)(5).ppf(0.9)\n",
+        "from scipy import stats\nx = (stats\n    .gennorm(1.4)).var()\n",
+    ] {
+        let hits = scipy_rule("single-use-frozen", multiline_path);
+        assert!(
+            hits.is_empty(),
+            "multiline distribution path should be skipped:\n{multiline_path}"
+        );
+    }
+
+    let multiline_args = "\
+from scipy import stats
+a = stats.f(
+    3,
+    10,
+).sf(
+    2.0,
+)
+b = stats.gennorm(
+    beta=1.4,
+).var()
+c = (
+    stats.t(5)
+    .ppf(0.9)
+)
+";
+    let hits = scipy_rule("single-use-frozen", multiline_args);
+    let expected = [
+        (
+            "stats.f(\n    3,\n    10,\n).sf(\n    2.0,\n)",
+            "Call stats.f.sf(2.0, 3, 10) directly instead of freezing stats.f for one evaluation.",
+        ),
+        (
+            "stats.gennorm(\n    beta=1.4,\n).var()",
+            "Call stats.gennorm.var(beta=1.4) directly instead of freezing stats.gennorm for one evaluation.",
+        ),
+        (
+            "stats.t(5)\n    .ppf(0.9)",
+            "Call stats.t.ppf(0.9, 5) directly instead of freezing stats.t for one evaluation.",
+        ),
+    ];
+    assert_eq!(hits.len(), expected.len());
+    for (hit, (slice, msg)) in hits.iter().zip(expected) {
+        assert_eq!(hit.severity, Severity::Info);
+        assert!(hit.fix.is_none());
+        assert_eq!(&multiline_args[hit.range], slice);
+        assert_eq!(hit.message, msg);
+    }
 }

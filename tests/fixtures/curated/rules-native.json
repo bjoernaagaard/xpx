@@ -193,6 +193,28 @@
       ]
     },
     {
+      "full_id": "scipy/redundant-sparse-array-wrapper",
+      "id": "redundant-sparse-array-wrapper",
+      "pack": "scipy",
+      "severity": "hint",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "scipy/single-use-frozen",
+      "id": "single-use-frozen",
+      "pack": "scipy",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "sklearn/cross-val-predict-time-series-split",
       "id": "cross-val-predict-time-series-split",
       "pack": "sklearn",
