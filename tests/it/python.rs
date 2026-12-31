@@ -2537,6 +2537,20 @@ def cases(x: float, half_life: float) -> tuple[float, ...]:
         "For exponents near zero, `1 - exp(x)` can lose precision. Use `(-math.expm1(x))` with the same argument if rounding and the sign of zero may change. Import `expm1` from `math` if needed."
     );
     assert_eq!(result.diagnostics[6].message, result.diagnostics[0].message);
+    let summary = xpx::registry::all_rules()
+        .iter()
+        .find(|r| r.id == "python/exp-minus-one")
+        .unwrap()
+        .summary;
+    assert!(summary.contains("-math.expm1(x)"), "{summary}");
+
+    assert_eq!(
+        marked(
+            rule,
+            "import math\nclass C:\n    def f(self, x):\n        return math.exp(x) - 1\n"
+        ),
+        ["math.exp(x) - 1"]
+    );
 
     let (safe_out, safe_applied) = apply_fixes(source, &result.diagnostics, false);
     let (unsafe_out, unsafe_applied) = apply_fixes(source, &result.diagnostics, true);
@@ -2620,6 +2634,13 @@ fn exp_minus_one_stays_silent_on_adversarial_and_control_modules() {
         "from . import math\ndef f(x): return math.exp(x) - 1\n",
         "math = object()\nclass C:\n    if flag:\n        import math\n    v = math.exp(x) - 1\n",
         "from __future__ import annotations\nimport math\nx: Foo[math.exp(y) - 1]\n",
+        "import math as __m\nimport cmath as _C__m\nclass C:\n    def f(self, x):\n        return __m.exp(x) - 1\n",
+        "from math import exp as __exp\nfrom cmath import exp as _C__exp\nclass C:\n    def f(self, x):\n        return 1 - __exp(x)\n",
+        "import math as __m\nclass C:\n    v = __m.exp(x) - 1\n    def g(self, xs):\n        return [__m.exp(v) - 1 for v in xs]\n",
+        "if flag:\n    from math import exp\n    y = exp(x) - 1\n",
+        "def f(flag, x):\n    if flag:\n        import math\n        return math.exp(x) - 1\n    return 0.0\n",
+        "try:\n    import math\nexcept ImportError:\n    pass\ny = math.exp(x) - 1\n",
+        "math: object\nif flag:\n    import math\ny = math.exp(x) - 1\n",
     ] {
         assert!(marked(rule, source).is_empty(), "{source}");
     }
