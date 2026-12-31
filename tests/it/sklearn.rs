@@ -2194,3 +2194,173 @@ fn target_encoder_cross_fit_ignores_other_imports_and_rebinding() {
         assert!(marked(rule, source).is_empty(), "{source}");
     }
 }
+
+#[test]
+fn dict_vectorizer_fit_then_transform_positives_and_no_fix() {
+    let source = r#"from sklearn.feature_extraction import DictVectorizer, DictVectorizer as DV
+import sklearn.feature_extraction as fe
+
+def matrix(records):
+    dv = DictVectorizer()
+    dv.fit(records)
+    print(dv.vocabulary_)
+    return dv.transform(records)
+
+def hpp3_example():
+    dv = DV()
+    token_dict = [{"there": 1, "is": 1}, {"a": 2, "dog": 1}]
+    dv.fit(token_dict)
+    print("Vocabulary:")
+    print(dv.vocabulary_)
+    v = dict(dv.vocabulary_)
+    names = dv.get_feature_names_out()
+    return v, names, dv.transform(token_dict)
+
+def chained_and_variants(records, obj):
+    a = DictVectorizer().fit(records).transform(records)
+    b = (fe.DictVectorizer(sparse=False).fit(records)).transform(records)
+    dv = fe.DictVectorizer()
+    c = dv.fit(records).transform(records)
+    dv2 = DictVectorizer()
+    dv2.fit([{"a": 1}])
+    d = dv2.transform([{"a": 1}])
+    dv3 = DictVectorizer()
+    dv3.fit(obj.records)
+    obj.vocab = dv3.vocabulary_
+    e = dv3.transform(obj.records)
+    dv4 = DictVectorizer()
+    dv4.fit(records)
+    records = dv4.transform(records)
+    return a, b, c, d, e, records
+"#;
+    let rule = "vectorizer-fit-then-transform";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "dv.fit(records)",
+            "dv.fit(token_dict)",
+            "DictVectorizer().fit(records).transform(records)",
+            "(fe.DictVectorizer(sparse=False).fit(records)).transform(records)",
+            "dv.fit(records).transform(records)",
+            "dv2.fit([{\"a\": 1}])",
+            "dv3.fit(obj.records)",
+            "dv4.fit(records)",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("sample.py"), &rule_set(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(result.diagnostics.iter().all(|d| {
+        d.message == "DictVectorizer reads these records twice. When the records are unchanged and replayable, use fit_transform to fit and build the matrix in one pass."
+    }));
+    assert_eq!(fixed(rule, source), source);
+}
+
+#[test]
+fn dict_vectorizer_resolves_each_straight_line_assignment() {
+    let source = r"from sklearn.feature_extraction import DictVectorizer
+for batch in batches:
+    dv = DictVectorizer()
+    dv.fit(batch)
+    x = dv.transform(batch)
+    dv = DictVectorizer(sparse=False)
+    dv.fit(other)
+    y = dv.transform(other)
+    if condition:
+        dv = custom()
+    else:
+        dv = DictVectorizer()
+    dv.fit(records)
+    z = dv.transform(records)
+";
+    assert_eq!(
+        marked("vectorizer-fit-then-transform", source),
+        ["dv.fit(batch)", "dv.fit(other)"]
+    );
+}
+
+#[test]
+fn dict_vectorizer_does_not_cross_indirect_mutations() {
+    let source = r"from sklearn.feature_extraction import DictVectorizer
+from builtins import print as show
+
+def install():
+    global show
+    show = swap
+
+install()
+dv = DictVectorizer()
+dv.fit(records)
+show(dv.vocabulary_)
+x = dv.transform(records)
+row = {'a': 1}
+dv.fit([row])
+row['a'] = 2
+y = dv.transform([row])
+dv.fit(clean)
+print(dv.vocabulary_)
+z = dv.transform(clean)
+";
+    assert_eq!(
+        marked("vectorizer-fit-then-transform", source),
+        ["dv.fit(clean)"]
+    );
+}
+
+#[test]
+fn dict_vectorizer_fit_then_transform_negative_controls_and_guards() {
+    let rule = "vectorizer-fit-then-transform";
+    let setup = "from sklearn.feature_extraction import DictVectorizer\ndv = DictVectorizer()\ndv.fit(records)\n";
+    let transform = "\nX = dv.transform(records)\n";
+    for intervening in [
+        "records = other",
+        "records += extra",
+        "records[0] = {'a': 1}",
+        "row['a'] = 2",
+        "cache[records.pop()['a']] = True",
+        "obj, cache[records.pop()['a']] = pair",
+        "get_cache(records.pop()).flag = True",
+        "cache[records.pop()['a']]: bool",
+        "value: inspect(records.pop()) = 1",
+        "records.append({'a': 1})",
+        "for row in records:\n    row['a'] *= 2",
+        "if flag:\n    records = clean(records)",
+        "if (records := clean(records)):\n    pass",
+        "for records in batches:\n    pass",
+        "with load() as records:\n    pass",
+        "dv = DictVectorizer()",
+        "dv.fit(other)",
+        "dv.restrict(support)",
+        "dv.set_params(sparse=False)",
+        "dv.sparse = False",
+        "print = mutator\nprint(dv.vocabulary_)",
+    ] {
+        let source = format!("{setup}{intervening}{transform}");
+        assert!(
+            marked(rule, &source).is_empty(),
+            "unexpected hit:\n{source}"
+        );
+    }
+    for source in [
+        // Different train/test datasets and effectful arguments (standalone & chained)
+        "from sklearn.feature_extraction import DictVectorizer\ndv = DictVectorizer()\ndv.fit(train)\nX = dv.transform(test)\nY = DictVectorizer().fit(train).transform(test)\n",
+        "from sklearn.feature_extraction import DictVectorizer\ndv = DictVectorizer()\ndv.fit(next(batches))\nX = dv.transform(next(batches))\nY = dv.fit(next(batches)).transform(next(batches))\n",
+        // Deferred bodies (generator, lambda, comprehension, nested def)
+        "from sklearn.feature_extraction import DictVectorizer\ndv = DictVectorizer()\ndv.fit(records)\nmats = (dv.transform(records) for _ in range(1))\nrecords = test\nX = next(mats)\n",
+        "from sklearn.feature_extraction import DictVectorizer\ndv = DictVectorizer()\ndv.fit(records)\nmats = [dv.transform(records) for records in batches]\nfn = lambda records: dv.transform(records)\ndef inner():\n    return dv.transform(records)\n",
+        // Subclasses overriding fit (distinct or same name)
+        "from sklearn.feature_extraction import DictVectorizer\nclass CustomDV(DictVectorizer):\n    def fit(self, X, y=None):\n        return super().fit(X, y)\ndv = CustomDV()\ndv.fit(records)\nX = dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer as _DV\nclass DictVectorizer(_DV):\n    def fit(self, X, y=None):\n        return super().fit(X, y)\ndv = DictVectorizer()\ndv.fit(records)\nX = dv.transform(records)\n",
+        // Shadowing, rebinding, wildcards, PEP 695, untyped params, recursive/cyclic factories
+        "from sklearn.feature_extraction import DictVectorizer\ndef f(DictVectorizer, records):\n    dv = DictVectorizer()\n    dv.fit(records)\n    return dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer\ndef f(dv, records):\n    dv.fit(records)\n    return dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer as DV\nDV = other\ndv = DV()\ndv.fit(records)\nX = dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer as DV\ndef mutate():\n    global DV\n    DV = other\ndv = DV()\ndv.fit(records)\nX = dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer\nfrom compat import *\ndv = DictVectorizer()\ndv.fit(records)\nX = dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer\ndef f[DictVectorizer](records):\n    dv = DictVectorizer()\n    dv.fit(records)\n    return dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer\ndv = DictVectorizer()\ndef f[dv](records):\n    dv.fit(records)\n    return dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer\ndef f():\n    return f()\ndv = f()\ndv.fit(records)\nX = dv.transform(records)\n",
+        "from sklearn.feature_extraction import DictVectorizer\ndv = DictVectorizer()\ndv = dv.copy()\ndv.fit(records)\nX = dv.transform(records)\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "unexpected hit:\n{source}");
+    }
+}

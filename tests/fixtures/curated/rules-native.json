@@ -1,6 +1,50 @@
 {
   "rules": [
     {
+      "full_id": "aiohttp/client-session-in-loop",
+      "id": "client-session-in-loop",
+      "pack": "aiohttp",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "aiohttp/unclosed-client-session",
+      "id": "unclosed-client-session",
+      "pack": "aiohttp",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "asyncio/run-in-async",
+      "id": "run-in-async",
+      "pack": "asyncio",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "asyncio/unawaited-gather",
+      "id": "unawaited-gather",
+      "pack": "asyncio",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "numpy/dense-identity-row",
       "id": "dense-identity-row",
       "pack": "numpy",
@@ -127,6 +171,17 @@
       ]
     },
     {
+      "full_id": "python/any-eq-to-in",
+      "id": "any-eq-to-in",
+      "pack": "python",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/catch-warnings-action",
       "id": "catch-warnings-action",
       "pack": "python",
@@ -153,6 +208,39 @@
       "id": "front-pop-in-loop",
       "pack": "python",
       "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/int-math-sqrt",
+      "id": "int-math-sqrt",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/list-slice-on-iterator",
+      "id": "list-slice-on-iterator",
+      "pack": "python",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/list-wrapped-dict-view",
+      "id": "list-wrapped-dict-view",
+      "pack": "python",
+      "severity": "info",
       "variants": [
         {
           "fix_safety": null
@@ -215,6 +303,17 @@
       ]
     },
     {
+      "full_id": "scipy/sparse-matrix-star-matmul",
+      "id": "sparse-matrix-star-matmul",
+      "pack": "scipy",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "sklearn/cross-val-predict-time-series-split",
       "id": "cross-val-predict-time-series-split",
       "pack": "sklearn",
@@ -240,6 +339,83 @@
       "full_id": "sklearn/target-encoder-fit-then-transform",
       "id": "target-encoder-fit-then-transform",
       "pack": "sklearn",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "dask/apply-axis-0-unsupported",
+      "id": "apply-axis-0-unsupported",
+      "pack": "dask",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "multiprocessing/pool-without-main-guard",
+      "id": "pool-without-main-guard",
+      "pack": "multiprocessing",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "multiprocessing/unmanaged-pool",
+      "id": "unmanaged-pool",
+      "pack": "multiprocessing",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "multiprocessing/unused-pool",
+      "id": "unused-pool",
+      "pack": "multiprocessing",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "joblib/undelayed-parallel-call",
+      "id": "undelayed-parallel-call",
+      "pack": "joblib",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "numba/prange-without-parallel",
+      "id": "prange-without-parallel",
+      "pack": "numba",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "multiprocessing/join-before-queue-get",
+      "id": "join-before-queue-get",
+      "pack": "multiprocessing",
       "severity": "warning",
       "variants": [
         {
