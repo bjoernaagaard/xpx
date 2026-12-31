@@ -12,6 +12,28 @@
       ]
     },
     {
+      "full_id": "numpy/linalg-matrix-diagonal-trace",
+      "id": "linalg-matrix-diagonal-trace",
+      "pack": "numpy",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "numpy/triangular-ones",
+      "id": "triangular-ones",
+      "pack": "numpy",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "numpy/ufunc-where-without-out",
       "id": "ufunc-where-without-out",
       "pack": "numpy",
