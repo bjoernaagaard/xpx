@@ -57,6 +57,7 @@ pub mod same_kind_real_check;
 pub mod slice_fill_loop;
 pub mod sliding_window_loop;
 pub mod stick_breaking_loop;
+pub mod triangular_ones;
 pub mod ufunc_where_without_out;
 pub mod unpackbits_popcount;
 pub mod vecdot;
@@ -137,6 +138,7 @@ pub const RULES: &[&RuleMeta] = &[
     &slice_fill_loop::RULE,
     &sliding_window_loop::RULE,
     &stick_breaking_loop::RULE,
+    &triangular_ones::RULE,
     &ufunc_where_without_out::RULE,
     &unpackbits_popcount::RULE,
     &vecdot::RULE,
@@ -631,6 +633,9 @@ fn check_array_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
         && checker.is_rule_enabled(&legacy_testing_helper::RULE)
     {
         legacy_testing_helper::check(checker, call, name);
+    }
+    if name == "tril" && checker.is_rule_enabled(&triangular_ones::RULE) {
+        triangular_ones::check(checker, call);
     }
 }
 

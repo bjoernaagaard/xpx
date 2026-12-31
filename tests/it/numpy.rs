@@ -2060,3 +2060,268 @@ fn council_numpy_regressions() {
     assert_eq!(d_match.len(), 1);
     assert!(d_match[0].fix.is_none());
 }
+
+#[test]
+fn triangular_ones_positives() {
+    let rule = "triangular-ones";
+
+    let positive = "\
+import numpy as np
+
+def triangle(items):
+    n = len(items)
+    return np.tril(np.ones((n, n)))
+
+constant = np.tril(np.ones((32, 32)))
+";
+    let diags = check(rule, positive);
+    assert_eq!(diags.len(), 2);
+    assert_eq!(
+        &positive[usize::from(diags[0].range.start())..usize::from(diags[0].range.end())],
+        "np.tril(np.ones((n, n)))"
+    );
+    assert_eq!(
+        diags[0].message,
+        "Use `np.tri(n)` to build the lower triangle without first allocating a square of ones."
+    );
+    assert!(diags[0].fix.is_none());
+    assert_eq!(diags[0].rule.severity, xpx::registry::Severity::Info);
+    assert_eq!(
+        &positive[usize::from(diags[1].range.start())..usize::from(diags[1].range.end())],
+        "np.tril(np.ones((32, 32)))"
+    );
+    assert_eq!(
+        diags[1].message,
+        "Use `np.tri(32)` to build the lower triangle without first allocating a square of ones."
+    );
+    assert!(diags[1].fix.is_none());
+
+    // Exact span excludes `.T`, indexing, and surrounding arithmetic; preserves alias & value match.
+    let span_and_alias = "\
+import numpy as nmp
+import builtins
+
+def f(items):
+    n: int = builtins.len(items)
+    a = nmp.tril(nmp.ones((n, n))).T
+    b = nmp.tril(nmp.ones((0, 0)))[0]
+    c = nmp.tril(nmp.ones((0x10, 16))) / 2
+    d = nmp.tril(nmp.ones((16383, 16383)))
+    return a, b, c, d
+
+def unrelated_shadow(len):
+    return len(1)
+";
+    let alias_diags = check(rule, span_and_alias);
+    assert_eq!(alias_diags.len(), 4);
+    assert_eq!(
+        &span_and_alias
+            [usize::from(alias_diags[0].range.start())..usize::from(alias_diags[0].range.end())],
+        "nmp.tril(nmp.ones((n, n)))"
+    );
+    assert_eq!(
+        alias_diags[0].message,
+        "Use `nmp.tri(n)` to build the lower triangle without first allocating a square of ones."
+    );
+    assert_eq!(
+        &span_and_alias
+            [usize::from(alias_diags[1].range.start())..usize::from(alias_diags[1].range.end())],
+        "nmp.tril(nmp.ones((0, 0)))"
+    );
+    assert_eq!(
+        &span_and_alias
+            [usize::from(alias_diags[2].range.start())..usize::from(alias_diags[2].range.end())],
+        "nmp.tril(nmp.ones((0x10, 16)))"
+    );
+    assert_eq!(
+        alias_diags[2].message,
+        "Use `nmp.tri(0x10)` to build the lower triangle without first allocating a square of ones."
+    );
+    assert_eq!(
+        alias_diags[3].message,
+        "Use `nmp.tri(16383)` to build the lower triangle without first allocating a square of ones."
+    );
+
+    // Silence after recommendation, when disabled, and without numpy import.
+    assert!(
+        check(
+            rule,
+            "import numpy as np\ndef f(items):\n    n = len(items)\n    return np.tri(n)\nconstant = np.tri(32)\n"
+        )
+        .is_empty()
+    );
+    let disabled = RuleSet::from_selectors(&[], &["numpy/triangular-ones".into()]).unwrap();
+    let res = xpx::check_source(positive, Path::new("example.py"), &disabled);
+    assert!(
+        res.diagnostics
+            .iter()
+            .all(|d| d.rule.id != "numpy/triangular-ones")
+    );
+    assert!(check(rule, "x = np.tril(np.ones((4, 4)))\n").is_empty());
+}
+
+#[test]
+fn triangular_ones_boundaries() {
+    let rule = "triangular-ones";
+    let boundaries = "\
+import numpy as np
+class Sub(np.ndarray):
+    def __array_function__(self, func, types, args, kwargs):
+        return None
+class FakeModule:
+    def ones(self, shape): return shape
+    def tril(self, arr): return arr
+class FakeSub(FakeModule):
+    def ones(self, shape): return [shape]
+class StatefulIndex:
+    def __init__(self): self.i = 0
+    def __index__(self):
+        self.i += 1
+        return self.i
+def f(items, n, m, a, dtype, cond):
+    np.tril(np.ones((2, 3)))
+    np.tril(np.ones((2, 2, 2)))
+    np.tril(np.ones((-1, -1)))
+    np.tril(np.ones((True, True)))
+    np.tril(np.ones((False, False)))
+    np.tril(np.ones((2., 2.)))
+    np.tril(np.ones((16384, 16384)))
+    np.tril(np.ones((n, m)))
+    np.tril(np.ones((a(), a())))
+    np.tril(np.ones((n, n)))
+    sz = a.size
+    np.tril(np.ones((sz, sz)))
+    s = StatefulIndex()
+    np.tril(np.ones((s, s)))
+    np.triu(np.ones((4, 4)))
+    np.tril(np.ones((4, 4)), k=0)
+    np.tril(np.ones((4, 4)), 0)
+    np.tril(np.ones((4, 4), dtype=float))
+    np.tril(np.ones((4, 4), dtype=object))
+    np.tril(np.ones((4, 4), dtype='U4'))
+    np.tril(np.ones((4, 4), order='C'))
+    np.tril(np.ones((4, 4), like=Sub((1,))))
+    np.tril(np.ones((*a,)))
+    np.tril(np.ones([4, 4]))
+    np.tril(m=np.ones((4, 4)))
+    np.tril(np.ones(shape=(4, 4)))
+    fm = FakeSub()
+    fm.tril(fm.ones((4, 4)))
+    np.tril(fm.ones((4, 4)))
+    if cond:
+        c = len(items)
+    np.tril(np.ones((c, c)))
+    r = len(items)
+    r = 4
+    np.tril(np.ones((r, r)))
+    k = len(*items)
+    np.tril(np.ones((k, k)))
+";
+    assert!(check(rule, boundaries).is_empty());
+
+    let scoped_negatives: &[(&str, &str)] = &[
+        (
+            "module_level_name",
+            "import numpy as np\nn = len([1, 2])\nx = np.tril(np.ones((n, n)))\n",
+        ),
+        (
+            "different_module_bindings",
+            "import numpy as np\nimport numpy as np2\nx = np.tril(np2.ones((4, 4)))\n",
+        ),
+        (
+            "from_import_direct",
+            "from numpy import tril, ones\nx = tril(ones((4, 4)))\n",
+        ),
+        (
+            "relative_import",
+            "import numpy\nfrom . import numpy as np\nx = np.tril(np.ones((4, 4)))\n",
+        ),
+        (
+            "nonlocal_write",
+            "import numpy as np\ndef f(items):\n    n = len(items)\n    def mutate():\n        nonlocal n\n        n = 4\n    mutate()\n    return np.tril(np.ones((n, n)))\n",
+        ),
+        (
+            "global_local_dim",
+            "import numpy as np\ndef f(items):\n    global n\n    n = len(items)\n    return np.tril(np.ones((n, n)))\n",
+        ),
+        (
+            "externally_rebound_len",
+            "import numpy as np\ndef f(items):\n    n = len(items)\n    return np.tril(np.ones((n, n)))\ndef hijack():\n    global len\n    len = lambda _: -1\n",
+        ),
+        (
+            "competing_len_import",
+            "import numpy as np\nfrom builtins import len\nif flag:\n    from custom import len\ndef f(items):\n    n = len(items)\n    return np.tril(np.ones((n, n)))\n",
+        ),
+    ];
+    for (label, src) in scoped_negatives {
+        let hits = check(rule, src);
+        assert!(hits.is_empty(), "unexpected hit in `{label}`: {hits:?}");
+    }
+}
+
+#[test]
+fn triangular_ones_controls() {
+    let rule = "triangular-ones";
+    let control_modules: &[(&str, &str)] = &[
+        (
+            "wildcard",
+            "import numpy as np\nfrom m import *\ndef f():\n    return np.tril(np.ones((4, 4)))\n",
+        ),
+        (
+            "rebound",
+            "import numpy as np\nclass User:\n    def tril(self, v): return v\n    def ones(self, v): return v\ndef f():\n    return np.tril(np.ones((4, 4)))\nnp = User()\n",
+        ),
+        (
+            "global_writer",
+            "import numpy as np\nclass User:\n    def tril(self, v): return v\n    def ones(self, v): return v\ndef f():\n    return np.tril(np.ones((4, 4)))\ndef change():\n    global np\n    np = User()\n",
+        ),
+        (
+            "local_shadow",
+            "import numpy as np\ndef f(np):\n    return np.tril(np.ones((4, 4)))\n",
+        ),
+        (
+            "mixed_import",
+            "import numpy as np\nif flag:\n    import other as np\ndef f():\n    return np.tril(np.ones((4, 4)))\n",
+        ),
+        (
+            "stdlib_and_user_types",
+            "\
+import numpy as np
+class Base(np.ndarray):
+    def fill(self, v): self[:] = 1
+    def copy(self): return 'local'
+class Child(Base):
+    def fill(self, v): self[:] = 42
+    def copy(self): return None
+class Proxy:
+    def __getattr__(self, key): return lambda *args: key
+class Conditional:
+    @property
+    def tril(self): raise AttributeError
+class User:
+    def tril(self, v): return v
+    def ones(self, v): return v
+s = {1} | {2}
+f = frozenset({1}) & {1}
+ok = 0 == bits & 1 == 0
+d = {1: 2}.copy()
+np.tril(User().ones((3, 3)))
+u = User()
+u.tril(u.ones((3, 3)))
+b = Child((3,))
+b.fill(np.nan)
+b.copy()
+Proxy().tril(Proxy().ones((3, 3)))
+Conditional().tril(np.ones((3, 3)))
+",
+        ),
+        (
+            "shadowed_builtins",
+            "import numpy as np\ndef f(len, float):\n    n = len([1, 2])\n    return np.tril(np.ones((n, n)))\n",
+        ),
+    ];
+    for (label, src) in control_modules {
+        let hits = check(rule, src);
+        assert!(hits.is_empty(), "unexpected hit in `{label}`: {hits:?}");
+    }
+}
