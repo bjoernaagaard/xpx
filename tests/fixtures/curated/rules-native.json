@@ -130,6 +130,13 @@
       "pack": "polars",
       "severity": "warning",
       "variants": [{"fix_safety": null}]
+    },
+    {
+      "full_id": "optimize/repeated-list-element",
+      "id": "repeated-list-element",
+      "pack": "optimize",
+      "severity": "info",
+      "variants": [{"fix_safety": "safe"}]
     }
   ]
 }

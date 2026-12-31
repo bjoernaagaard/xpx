@@ -250,3 +250,249 @@ fn leaves_other_expressions_alone() {
         assert_clean(body);
     }
 }
+
+fn run_repeated_list_element(source: &str) -> Vec<Diagnostic> {
+    let rules =
+        RuleSet::from_selectors(&["optimize/repeated-list-element".to_string()], &[]).unwrap();
+    let result = xpx::check_source(source, Path::new("example.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{source}");
+    result.diagnostics
+}
+
+#[track_caller]
+fn assert_repeat_fix(before: &str, after: &str, expected_span: &str, expected_msg: &str) {
+    let diagnostics = run_repeated_list_element(before);
+    assert_eq!(diagnostics.len(), 1, "{before}\n{diagnostics:?}");
+    let diag = &diagnostics[0];
+    assert_eq!(&before[diag.range], expected_span, "{before}");
+    assert_eq!(diag.message, expected_msg, "{before}");
+    let (fixed, applied) = apply_fixes(before, &diagnostics, false);
+    assert_eq!(applied, 1, "expected safe fix for:\n{before}");
+    assert_eq!(fixed, after, "{before}");
+    // Verify idempotence: re-running after autofix yields zero diagnostics.
+    let rerun = run_repeated_list_element(&fixed);
+    assert!(rerun.is_empty(), "not idempotent:\n{fixed}\n{rerun:?}");
+}
+
+#[track_caller]
+fn assert_repeat_clean(source: &str) {
+    let diagnostics = run_repeated_list_element(source);
+    assert!(
+        diagnostics.is_empty(),
+        "expected clean:\n{source}\ngot: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn repeated_list_element_positive_and_autofix() {
+    assert_repeat_fix(
+        "def copies(value):\n    return [value for _ in range(10)]\n",
+        "def copies(value):\n    return [value] * 10\n",
+        "[value for _ in range(10)]",
+        "This comprehension repeats the same reference. Use `[value] * 10`.",
+    );
+    assert_repeat_fix(
+        "def slots(rows):\n    return [None for _ in range(len(rows))]\n",
+        "def slots(rows):\n    return [None] * len(rows)\n",
+        "[None for _ in range(len(rows))]",
+        "Use `[None] * len(rows)` to make one placeholder per row.",
+    );
+    assert_repeat_fix(
+        "def setup(sink, make):\n    waiting = make()\n    sink.side_effect = [waiting for _ in range(10)]\n",
+        "def setup(sink, make):\n    waiting = make()\n    sink.side_effect = [waiting] * 10\n",
+        "[waiting for _ in range(10)]",
+        "This comprehension repeats the same reference. Use `[waiting] * 10`.",
+    );
+    // Annotated assignment (both name and attribute targets) and literal spelling preservation.
+    assert_repeat_fix(
+        "def alloc(rows):\n    out: list[None] = [None for _ in range(1_000)]\n    return out\n",
+        "def alloc(rows):\n    out: list[None] = [None] * 1_000\n    return out\n",
+        "[None for _ in range(1_000)]",
+        "This comprehension repeats the same reference. Use `[None] * 1_000`.",
+    );
+    assert_repeat_fix(
+        "def fill(sink):\n    waiting: object = object()\n    sink.items: list[object] = [waiting for _ in range(0x10)]\n",
+        "def fill(sink):\n    waiting: object = object()\n    sink.items: list[object] = [waiting] * 0x10\n",
+        "[waiting for _ in range(0x10)]",
+        "This comprehension repeats the same reference. Use `[waiting] * 0x10`.",
+    );
+    // Boundary counts: 2 and i32::MAX.
+    assert_repeat_fix(
+        "def min_count(item):\n    return [item for _ in range(2)]\n",
+        "def min_count(item):\n    return [item] * 2\n",
+        "[item for _ in range(2)]",
+        "This comprehension repeats the same reference. Use `[item] * 2`.",
+    );
+    assert_repeat_fix(
+        "def max_count(item):\n    return [item for _ in range(2147483647)]\n",
+        "def max_count(item):\n    return [item] * 2147483647\n",
+        "[item for _ in range(2147483647)]",
+        "This comprehension repeats the same reference. Use `[item] * 2147483647`.",
+    );
+    // Token adjacency, outer parentheses, outer comments, Unicode names, and proxy references.
+    assert_repeat_fix(
+        "def tight(value):\n    return[value for _ in range(10)]\n",
+        "def tight(value):\n    return [value] * 10\n",
+        "[value for _ in range(10)]",
+        "This comprehension repeats the same reference. Use `[value] * 10`.",
+    );
+    assert_repeat_fix(
+        "def parens(value):\n    return ([value for _ in range(10)])  # keep comment\n",
+        "def parens(value):\n    return ([value] * 10)  # keep comment\n",
+        "[value for _ in range(10)]",
+        "This comprehension repeats the same reference. Use `[value] * 10`.",
+    );
+    assert_repeat_fix(
+        "def unicode_var(résultat):\n    return [résultat for _ in range(4)]\n",
+        "def unicode_var(résultat):\n    return [résultat] * 4\n",
+        "[résultat for _ in range(4)]",
+        "This comprehension repeats the same reference. Use `[résultat] * 4`.",
+    );
+    // A proxy held as a plain stable local reference is a positive (no attribute read).
+    assert_repeat_fix(
+        "class Proxy:\n    def __getattr__(self, name):\n        raise AssertionError(name)\n\ndef hold():\n    proxy = Proxy()\n    return [proxy for _ in range(3)]\n",
+        "class Proxy:\n    def __getattr__(self, name):\n        raise AssertionError(name)\n\ndef hold():\n    proxy = Proxy()\n    return [proxy] * 3\n",
+        "[proxy for _ in range(3)]",
+        "This comprehension repeats the same reference. Use `[proxy] * 3`.",
+    );
+    // Class attribute `range` does not shadow builtin `range` inside a method body.
+    assert_repeat_fix(
+        "class Holder:\n    range = object\n    def method(self, value):\n        return [value for _ in range(3)]\n",
+        "class Holder:\n    range = object\n    def method(self, value):\n        return [value] * 3\n",
+        "[value for _ in range(3)]",
+        "This comprehension repeats the same reference. Use `[value] * 3`.",
+    );
+}
+
+#[test]
+fn repeated_list_element_rejects_counts_iterables_and_elements() {
+    let body = r#"
+class Count(int):
+    def __rmul__(self, other):
+        return "custom"
+
+class Sensitive:
+    @property
+    def value(self):
+        return 1
+
+class Proxy:
+    def __getattr__(self, name):
+        return 1
+
+def negative_counts(n: int, args, rows, value):
+    c = Count(2)
+    a = [None for _ in range(n)]
+    b = [None for _ in range(c)]
+    d = [None for _ in range(np.array(2))]
+    e = [None for _ in range(0)]
+    f = [None for _ in range(1)]
+    g = [None for _ in range(-5)]
+    h = [None for _ in range(2147483648)]
+    i = [None for _ in range(10**100)]
+    j = [None for _ in range(2 + 3)]
+    k = [None for _ in range(*args)]
+    l = [None for _ in range(0, 10)]
+    m = [None for _ in range(stop=10)]
+    p = [value for _ in range(len(rows))]
+    q = [None for _ in range(len(rows, rows))]
+    r = [None for _ in range(len(*rows))]
+    s = [None for _ in range(len(rows.items))]
+    t = [None for _ in range(len(unbound_rows))]
+    u = [None for _ in range(len(a), len(b))]
+    return a, b, d, e, f, g, h, i, j, k, l, m, p, q, r, s, t, u
+
+def negative_iterables(mask_a, mask_b, custom_iter):
+    a = [None for _ in {1, 2, 3}]
+    b = [None for _ in frozenset([1, 2, 3])]
+    c = [None for _ in (mask_a & mask_b)]
+    d = [None for _ in custom_iter()]
+    e = [None for _ in np.arange(10)]
+    f = [None for _ in itertools.repeat(None, 10)]
+    g = [None for _ in pd.Index([1, 2, 3])]
+    return a, b, c, d, e, f, g
+
+def negative_elements(obj, xs, i, value):
+    a = [[] for _ in range(10)]
+    b = [{} for _ in range(10)]
+    c = [{1} for _ in range(10)]
+    d = [obj() for _ in range(10)]
+    e = [obj.value for _ in range(10)]
+    f = [Sensitive().value for _ in range(10)]
+    g = [Proxy().attr for _ in range(10)]
+    h = [xs[i] for _ in range(10)]
+    j = [value for value in range(10)]
+    k = [0 for _ in range(10)]
+    l = [value for _ in range(10) if value]
+    m = [value for _ in range(10) for _ in range(2)]
+    p = [None for (x,) in range(10)]
+    return a, b, c, d, e, f, g, h, j, k, l, m, p
+
+async def negative_async(value):
+    return [value async for _ in range(10)]
+
+def negative_contexts(value):
+    a = ([value for _ in range(10)],)
+    b = f"{[value for _ in range(10)]}"
+    c = (value for _ in range(10))
+    d = {value for _ in range(10)}
+    e = lambda v: [v for _ in range(10)]
+    f = [
+        value for _ in range(10)
+    ]
+    g = h = [value for _ in range(10)]
+    x, y = [value for _ in range(2)]
+    a[0] = [value for _ in range(10)]
+    [value for _ in range(10)]
+    return a, b, c, d, e, f, g, h, x, y
+
+MODULE_LEVEL = [None for _ in range(10)]
+
+class ClassLevel:
+    v = 1
+    items = [v for _ in range(10)]
+"#;
+    assert_repeat_clean(body);
+    let with_imports = format!("import itertools\nimport numpy as np\nimport pandas as pd\n{body}");
+    assert_repeat_clean(&with_imports);
+}
+
+#[test]
+fn repeated_list_element_guards_bindings_and_builtins() {
+    for source in [
+        // Wildcard import blocks builtin trust.
+        "from m import *\ndef f(rows):\n    return [None for _ in range(len(rows))]\n",
+        "from m import *\ndef f(value):\n    return [value for _ in range(10)]\n",
+        // Shadowed range or len (parameter, local, later module write, import, global in another fn, PEP 695).
+        "def f(rows, range):\n    return [None for _ in range(len(rows))]\n",
+        "def f(rows, len):\n    return [None for _ in range(len(rows))]\n",
+        "def f(rows):\n    return [None for _ in range(len(rows))]\nrange = object\n",
+        "def f(rows):\n    return [None for _ in range(len(rows))]\nlen = object\n",
+        "from m import range\ndef f(value):\n    return [value for _ in range(10)]\n",
+        "from m import len\ndef f(rows):\n    return [None for _ in range(len(rows))]\n",
+        "import builtins\ndef f(value):\n    return [value for _ in builtins.range(10)]\n",
+        "def change():\n    global range\n    range = object\ndef f(value):\n    return [value for _ in range(10)]\n",
+        "def change():\n    global len\n    len = object\ndef f(rows):\n    return [None for _ in range(len(rows))]\n",
+        "def f[range](value):\n    return [value for _ in range(10)]\n",
+        "def f[len](rows):\n    return [None for _ in range(len(rows))]\n",
+        // Value binding hazards: global, free, deleted, conditional, later, nonlocal, rebound, unpacking.
+        "GLOBAL = object()\ndef f():\n    return [GLOBAL for _ in range(10)]\n",
+        "def outer(value):\n    def inner():\n        return [value for _ in range(10)]\n    return inner()\n",
+        "def f(value):\n    del value\n    return [value for _ in range(10)]\n",
+        "def f(flag, make):\n    if flag:\n        value = make()\n    return [value for _ in range(10)]\n",
+        "def f():\n    out = [value for _ in range(10)]\n    value = 1\n    return out\n",
+        "def f(make):\n    value = make()\n    def change():\n        nonlocal value\n        value = make()\n    change()\n    return [value for _ in range(10)]\n",
+        "def f(value):\n    value = 2\n    return [value for _ in range(10)]\n",
+        "def f(pair):\n    value, _ = pair\n    return [value for _ in range(10)]\n",
+        "def f():\n    value = [value for _ in range(10)]\n    return value\n",
+        "def f():\n    rows = [None for _ in range(len(rows))]\n    return rows\n",
+        "rows = [1, 2]\ndef f():\n    rows = [None for _ in range(len(rows))]\n    return rows\n",
+        "def f():\n    global value\n    value = 1\n    return [value for _ in range(10)]\n",
+        "def outer():\n    value = 1\n    def inner():\n        nonlocal value\n        return [value for _ in range(10)]\n    return inner()\n",
+        "def f(𝐱):\n    return [𝐱 for x in range(10)]\n",
+    ] {
+        assert_repeat_clean(source);
+    }
+    // Check `t"..."` template string if supported by parser (Python 3.14).
+    assert_repeat_clean("def f(value):\n    return t\"{[value for _ in range(10)]}\"\n");
+}
