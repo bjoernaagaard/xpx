@@ -5733,10 +5733,30 @@ fn read_json_lines_engine_open_text_streams() {
         "pd.read_json(open(path), lines=True).to_dict()",
         "def load(flag, a, b):\n    if flag:\n        stream = open(a, \"r\")\n    else:\n        stream = open(b, encoding=\"utf-8\")\n    return pd.read_json(stream, lines=True)",
         "import io\ndef load(flag, path, text):\n    if flag:\n        stream = io.StringIO(text)\n    else:\n        stream = open(path, \"rt\")\n    return pd.read_json(stream, lines=True)",
+        "from io import StringIO as Buffer\nif local:\n    stream = open(path)\nelse:\n    stream = Buffer(text)\npd.read_json(stream, lines=True)",
+        "from io import StringIO as Buffer\npd.read_json(Buffer(text), lines=True)",
         "from builtins import open\npd.read_json(open(path), lines=True)",
         "from builtins import open as my_open\npd.read_json(my_open(path), lines=True)",
     ] {
         assert_clean(rule, line);
+    }
+
+    // Mixed open(...) branches require a root call semantically resolving to io.StringIO.
+    for (before, after) in [
+        (
+            "from io import BytesIO as StringIO\nif local:\n    stream = open(path)\nelse:\n    stream = StringIO(text.encode())\npd.read_json(stream, lines=True)",
+            "from io import BytesIO as StringIO\nif local:\n    stream = open(path)\nelse:\n    stream = StringIO(text.encode())\npd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "import io\nif local:\n    stream = open(path)\nelse:\n    stream = io.BytesIO(io.StringIO(text).read().encode())\npd.read_json(stream, lines=True)",
+            "import io\nif local:\n    stream = open(path)\nelse:\n    stream = io.BytesIO(io.StringIO(text).read().encode())\npd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "class StringIO:\n    pass\nif local:\n    stream = open(path)\nelse:\n    stream = StringIO(text)\npd.read_json(stream, lines=True)",
+            "class StringIO:\n    pass\nif local:\n    stream = open(path)\nelse:\n    stream = StringIO(text)\npd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Pass engine=\"pyarrow\" to parse");
     }
 
     // Span covers only the read_json(...) call and excludes trailing .to_dict().

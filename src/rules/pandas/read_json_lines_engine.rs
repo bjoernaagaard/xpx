@@ -65,14 +65,15 @@ fn reads_lines_without_engine<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> 
             .is_some_and(|source| is_known_text_source(checker, source))
 }
 
-fn is_known_text_source(checker: &Checker<'_>, source: &Expr) -> bool {
-    if makes_text_buffer(source) || opens_text_file(checker, source) {
-        return true;
-    }
-    let same_scope = checker.eager_head_binding_scope(source) == Some(checker.semantic().scope_id);
-    checker.all_assignments_match(source, |assigned| {
-        makes_text_buffer(assigned) || (same_scope && opens_text_file(checker, assigned))
-    })
+fn is_known_text_source<'a>(checker: &Checker<'a>, source: &'a Expr) -> bool {
+    makes_text_buffer(source)
+        || opens_text_file(checker, source)
+        || makes_io_string_io(checker, source)
+        || checker.all_assignments_match(source, makes_text_buffer)
+        || (checker.eager_head_binding_scope(source) == Some(checker.semantic().scope_id)
+            && checker.all_assignments_match(source, |assigned| {
+                opens_text_file(checker, assigned) || makes_io_string_io(checker, assigned)
+            }))
 }
 
 fn makes_text_buffer(source: &Expr) -> bool {
@@ -81,6 +82,15 @@ fn makes_text_buffer(source: &Expr) -> bool {
         Expr::Attribute(attr) => attr.attr.as_str() == "StringIO",
         _ => false,
     })
+}
+
+fn makes_io_string_io<'a>(checker: &Checker<'a>, source: &'a Expr) -> bool {
+    matches!(
+        source,
+        Expr::Call(call)
+            if qualified_in(checker, &call.func, "io")
+                .is_some_and(|name| matches!(name.segments(), ["io", "StringIO"]))
+    )
 }
 
 /// Returns `true` for a direct bare builtin `open(...)` call proven to open a text stream.
