@@ -591,8 +591,9 @@ fn list_then_sort_positive_messages_and_spans() {
         "out.sort()",
         "Return `sorted(source)` directly instead of building, sorting and returning a temporary list.",
     );
+    // Helper parameter named `eval` does not suppress a valid hit.
     assert_sort_hit(
-        "def varargs(*source):\n    out = list(source)\n    out.sort()\n    return out\n",
+        "def helper_eval_param(source):\n    def helper(eval):\n        return eval\n    _ = helper(42)\n    out = list(source)\n    out.sort()\n    return out\n",
         "out.sort()",
         "Return `sorted(source)` directly instead of building, sorting and returning a temporary list.",
     );
@@ -601,10 +602,48 @@ fn list_then_sort_positive_messages_and_spans() {
         "out.sort()",
         "Return `sorted(source)` directly instead of building, sorting and returning a temporary list.",
     );
-    // Recommendations themselves are clean.
-    assert_sort_clean(
-        "def ascending(source):\n    if source is None:\n        return []\n    return sorted(source)\n\ndef descending(source):\n    return sorted(source, reverse=True)\n\ndef explicit_false(source):\n    return sorted(source, reverse=False)\n",
-    );
+    // Recommendations themselves are clean under both `optimize/list-then-sort` and `python/pass-through-function`.
+    let both = RuleSet::from_selectors(
+        &[
+            "optimize/list-then-sort".to_string(),
+            "python/pass-through-function".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let recommendations = "def ascending(source):\n    if source is None:\n        return []\n    return sorted(source)\n\ndef descending(source):\n    return sorted(source, reverse=True)\n\ndef explicit_false(source):\n    return sorted(source, reverse=False)\n\ndef attr_source(obj):\n    return sorted(obj.items)\n\n@cache\ndef decorated(source):\n    return sorted(source)\n\nclass Seq:\n    def sorted_copy(self):\n        return sorted(self)\n";
+    let res = xpx::check_source(recommendations, Path::new("example.py"), &both);
+    assert!(res.syntax_error.is_none());
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    // Bare wrappers that would trigger `python/pass-through-function` after rewriting are skipped.
+    for (before, rewritten) in [
+        (
+            "def varargs(*source):\n    out = list(source)\n    out.sort()\n    return out\n",
+            "def varargs(*source):\n    return sorted(source)\n",
+        ),
+        (
+            "def extra_default(source, extra=False):\n    out = list(source)\n    out.sort()\n    return out\n",
+            "def extra_default(source, extra=False):\n    return sorted(source)\n",
+        ),
+        (
+            "def extra_unused(source, extra):\n    out = list(source)\n    out.sort()\n    return out\n",
+            "def extra_unused(source, extra):\n    return sorted(source)\n",
+        ),
+        (
+            "@deprecated\ndef dep(source):\n    out = list(source)\n    out.sort()\n    return out\n",
+            "@deprecated\ndef dep(source):\n    return sorted(source)\n",
+        ),
+    ] {
+        assert_sort_clean(before);
+        let after_res = xpx::check_source(rewritten, Path::new("example.py"), &both);
+        assert!(
+            after_res
+                .diagnostics
+                .iter()
+                .any(|d| d.rule.id == "python/pass-through-function"),
+            "expected pass-through-function on:\n{rewritten}"
+        );
+    }
 }
 
 #[test]
@@ -939,6 +978,9 @@ fn list_then_sort_guards_builtins_and_frame_inspection() {
         "import sys\ndef f(source):\n    _ = sys._getframe()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
         "from sys import _getframe as gf\ndef f(source):\n    _ = gf()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
         "from inspect import currentframe as cf\ndef f(source):\n    _ = cf()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        // Direct `f_locals` access via aliased frame getter or `inspect.stack()`.
+        "import inspect\nframe = inspect.currentframe\ndef f():\n    seen = frame().f_locals\n    class Item(int):\n        def __lt__(self, other):\n            return super().__lt__(other) if 'out' in seen else super().__gt__(other)\n    values = [Item(2), Item(1)]\n    out = list(values)\n    out.sort()\n    return out\n",
+        "import inspect\ndef f():\n    seen = inspect.stack()[0].frame.f_locals\n    values = [2, 1]\n    out = list(values)\n    out.sort()\n    return out\n",
     ] {
         assert_sort_clean(source);
     }

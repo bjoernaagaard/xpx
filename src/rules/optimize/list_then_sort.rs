@@ -1,9 +1,7 @@
 //! Return `sorted(...)` directly instead of building, sorting and returning a temporary list.
 
-use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_docstring_stmt};
-use ruff_python_ast::{
-    Expr, ExprContext, ExprName, Stmt, StmtFunctionDef, StmtReturn, token::TokenKind,
-};
+use ruff_python_ast::helpers::{any_over_body, any_over_expr, is_docstring_stmt, map_callable};
+use ruff_python_ast::{Expr, ExprContext, ExprName, Stmt, StmtFunctionDef, StmtReturn};
 use ruff_python_semantic::{BindingKind, ScopeKind};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
@@ -58,15 +56,18 @@ fn try_check<'a>(ck: &mut Checker<'a>, ret: &'a StmtReturn) -> Option<()> {
     let kind_ok = matches!(arg, Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_));
     let clean = !ck.source().contains_line_break(arg.range()) && !has_comment(ck, arg.range());
     let ok_arg = kind_ok && clean && !any_over_expr(arg, Expr::is_named_expr);
-    let ps = &func.parameters;
     let in_cls = sem
         .current_scopes()
         .nth(1)
         .is_some_and(|s| s.kind.is_class());
-    let bare = rev.is_none() && func.decorator_list.is_empty() && !in_cls;
-    let one = ps.len() == 1 && ps.vararg.is_none() && ps.kwarg.is_none();
-    let body_ok = bare && one && prefix.iter().all(is_docstring_stmt);
-    let fwd = body_ok && matches!(arg, Expr::Name(nm) if ps.includes(&nm.id));
+    let bare_dec = func.decorator_list.iter().all(|d| {
+        matches!(
+            ck.slice(map_callable(&d.expression)),
+            "deprecated" | "warnings.deprecated" | "typing_extensions.deprecated"
+        )
+    });
+    let bare = rev.is_none() && bare_dec && !in_cls && prefix.iter().all(is_docstring_stmt);
+    let fwd = bare && matches!(arg, Expr::Name(nm) if func.parameters.includes(&nm.id));
     let ok_ctx = par.range() == func.range() && suite.next_siblings().is_empty() && !fwd;
     let ok_id = tgt.id == returned.id && recv.id == tgt.id && ok_fn && ok_arg;
     let ok_bi = is_unshadowed_builtin(ck, "list") && is_unshadowed_builtin(ck, "sorted");
@@ -120,17 +121,14 @@ fn exclusive(ck: &Checker<'_>, f: &StmtFunctionDef, a: TextRange, n: [&ExprName;
             )
         })
     };
-    let mut toks = ck.tokens().in_range(f.range()).iter();
-    if toks.any(|t| t.kind() == TokenKind::Identifier && is_f(ck.slice(t))) {
-        return None;
-    }
+    let nested_arg = |id| !anc(id) && matches!(sem.binding(id).kind, BindingKind::Argument);
     (!any_over_body(&f.body, |expr| match expr {
-        Expr::Name(nm) => {
-            let ex =
-                nm.id == name && !ok.contains(&nm.range()) && matches!(nm.ctx, ExprContext::Load);
-            is_f(&nm.id) || q_hit(expr) || (ex && sem.resolve_name(nm).is_none_or(anc))
+        Expr::Name(nm) if matches!(nm.ctx, ExprContext::Load) => {
+            let res = sem.resolve_name(nm);
+            let ex = nm.id == name && !ok.contains(&nm.range()) && res.is_none_or(anc);
+            (is_f(&nm.id) && !res.is_some_and(nested_arg)) || q_hit(expr) || ex
         }
-        Expr::Attribute(attr) => is_f(&attr.attr),
+        Expr::Attribute(attr) => is_f(&attr.attr) || attr.attr.as_str() == "f_locals",
         _ => false,
     }))
     .then_some(())
