@@ -3,10 +3,11 @@
 use ruff_diagnostics::Fix;
 use ruff_python_ast::traversal::EnclosingSuite;
 use ruff_python_ast::{Expr, ExprListComp, ExprName, Stmt, StmtFunctionDef};
-use ruff_python_semantic::{BindingKind as BK, Scope, ScopeId, ScopeKind, SemanticModel};
+use ruff_python_semantic::{BindingKind as BK, ScopeKind};
 use ruff_source_file::LineRanges;
 use ruff_text_size::Ranged;
 
+use super::{has_class_private_collision, is_unshadowed_builtin};
 use crate::checker::Checker;
 use crate::edits::{expression_edit, has_comment};
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -96,28 +97,15 @@ fn repeat_count<'a>(checker: &Checker<'_>, iter: &'a Expr, elt: &Expr) -> Option
     .then_some((arg, true))
 }
 
-fn has_class_private_collision(sem: &SemanticModel<'_>, name: &str) -> bool {
-    name.starts_with('_') && name.contains("__") && sem.current_scopes().any(|s| s.kind.is_class())
-}
-
 fn single_builtin_arg<'a>(checker: &Checker<'_>, expr: &'a Expr, name: &str) -> Option<&'a Expr> {
     let call = expr.as_call_expr()?;
-    let sem = checker.semantic();
     let [arg] = call.arguments.args.as_ref() else {
         return None;
     };
     (call.arguments.keywords.is_empty()
         && matches!(call.func.as_ref(), Expr::Name(id) if id.id.as_str() == name)
-        && sem.match_builtin_expr(&call.func, name)
-        && sem.has_builtin_binding(name)
-        && !checker.is_shadowed_by_active_type_param(name, None)
-        && !sem.current_scopes().any(Scope::uses_star_imports)
-        && !sem
-            .current_scopes()
-            .filter(|s| !s.kind.is_class())
-            .flat_map(|s| s.get_all(name))
-            .any(|bid| !sem.binding(bid).kind.is_builtin())
-        && !checker.externally_rebound(ScopeId::global(), name))
+        && checker.semantic().match_builtin_expr(&call.func, name)
+        && is_unshadowed_builtin(checker, name))
     .then_some(arg)
 }
 

@@ -137,6 +137,13 @@
       "pack": "optimize",
       "severity": "info",
       "variants": [{"fix_safety": "safe"}]
+    },
+    {
+      "full_id": "optimize/list-then-sort",
+      "id": "list-then-sort",
+      "pack": "optimize",
+      "severity": "info",
+      "variants": [{"fix_safety": null}]
     }
   ]
 }

@@ -514,3 +514,432 @@ fn repeated_list_element_guards_bindings_and_builtins() {
     // Check `t"..."` template string if supported by parser (Python 3.14).
     assert_repeat_clean("def f(value):\n    return t\"{[value for _ in range(10)]}\"\n");
 }
+
+fn run_list_then_sort(source: &str) -> Vec<Diagnostic> {
+    let rules = RuleSet::from_selectors(&["optimize/list-then-sort".to_string()], &[]).unwrap();
+    let result = xpx::check_source(source, Path::new("example.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{source}");
+    result.diagnostics
+}
+
+#[track_caller]
+fn assert_sort_hit(source: &str, expected_span: &str, expected_msg: &str) {
+    let diagnostics = run_list_then_sort(source);
+    assert_eq!(diagnostics.len(), 1, "{source}\n{diagnostics:?}");
+    let diag = &diagnostics[0];
+    assert_eq!(&source[diag.range], expected_span, "{source}");
+    assert_eq!(diag.message, expected_msg, "{source}");
+    assert!(diag.fix.is_none(), "expected no fix for:\n{source}");
+}
+
+#[track_caller]
+fn assert_sort_clean(source: &str) {
+    let diagnostics = run_list_then_sort(source);
+    assert!(
+        diagnostics.is_empty(),
+        "expected clean:\n{source}\ngot: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn list_then_sort_positive_messages_and_spans() {
+    assert_sort_hit(
+        "def ascending(source):\n    if source is None:\n        return []\n    ordered = list(source)\n    ordered.sort()\n    return ordered\n",
+        "ordered.sort()",
+        "Return `sorted(source)` directly instead of building, sorting and returning a temporary list.",
+    );
+    assert_sort_hit(
+        "def descending(source):\n    ordered = list(source)\n    ordered.sort(reverse=True)\n    return ordered\n",
+        "ordered.sort(reverse=True)",
+        "Return `sorted(source, reverse=True)` directly instead of building, sorting and returning a temporary list.",
+    );
+    assert_sort_hit(
+        "def explicit_false(source):\n    ordered = list(source)\n    ordered.sort(reverse=False)\n    return ordered\n",
+        "ordered.sort(reverse=False)",
+        "Return `sorted(source, reverse=False)` directly instead of building, sorting and returning a temporary list.",
+    );
+    // Arch corpus pattern with subscript expression.
+    assert_sort_hit(
+        "class MCS:\n    @property\n    def included(self):\n        self._has_been_computed()\n        incl_loc = self._pvalues.Pvalue >= self.size\n        included = list(self._pvalues.index[incl_loc])\n        included.sort()\n        return included\n",
+        "included.sort()",
+        "Return `sorted(self._pvalues.index[incl_loc])` directly instead of building, sorting and returning a temporary list.",
+    );
+    // Attribute iterable (even as 1-param function), custom iterable materialized by builtin list.
+    assert_sort_hit(
+        "def attr_source(obj):\n    out = list(obj.items)\n    out.sort()\n    return out\n",
+        "out.sort()",
+        "Return `sorted(obj.items)` directly instead of building, sorting and returning a temporary list.",
+    );
+    assert_sort_hit(
+        "class CustomIter:\n    def __iter__(self):\n        return iter([3, 1, 2])\n\ndef from_custom():\n    src = CustomIter()\n    out = list(src)\n    out.sort()\n    return out\n",
+        "out.sort()",
+        "Return `sorted(src)` directly instead of building, sorting and returning a temporary list.",
+    );
+    // Methods, single-underscore locals, class attributes named `list`/`sorted`, varargs, decorators, unrelated nested locals.
+    assert_sort_hit(
+        "class Holder:\n    list = object\n    sorted = object\n    def m(self, source):\n        _out = list(source)\n        _out.sort()\n        return _out\n",
+        "_out.sort()",
+        "Return `sorted(source)` directly instead of building, sorting and returning a temporary list.",
+    );
+    assert_sort_hit(
+        "class Seq:\n    def sorted_copy(self):\n        out = list(self)\n        out.sort()\n        return out\n",
+        "out.sort()",
+        "Return `sorted(self)` directly instead of building, sorting and returning a temporary list.",
+    );
+    assert_sort_hit(
+        "def with_nested_same_name(source):\n    \"\"\"Mentions locals and eval in docstring.\"\"\"\n    def helper(out):\n        return out\n    out = list(source)\n    out.sort()\n    return out\n",
+        "out.sort()",
+        "Return `sorted(source)` directly instead of building, sorting and returning a temporary list.",
+    );
+    assert_sort_hit(
+        "def varargs(*source):\n    out = list(source)\n    out.sort()\n    return out\n",
+        "out.sort()",
+        "Return `sorted(source)` directly instead of building, sorting and returning a temporary list.",
+    );
+    assert_sort_hit(
+        "@cache\ndef decorated(source):\n    out = list(source)\n    out.sort()\n    return out\n",
+        "out.sort()",
+        "Return `sorted(source)` directly instead of building, sorting and returning a temporary list.",
+    );
+    // Recommendations themselves are clean.
+    assert_sort_clean(
+        "def ascending(source):\n    if source is None:\n        return []\n    return sorted(source)\n\ndef descending(source):\n    return sorted(source, reverse=True)\n\ndef explicit_false(source):\n    return sorted(source, reverse=False)\n",
+    );
+}
+
+#[test]
+fn list_then_sort_zero_hit_controls_with_and_without_imports() {
+    let body = r#"
+class Reverse(list):
+    def sort(self):
+        self.reverse()
+
+class Proxy:
+    def __getattr__(self, name):
+        return lambda *a, **kw: None
+
+def unrelated_types(mask, bits, xs):
+    a, b = {1, 2}, frozenset({1, 3})
+    d = {"k": 1}
+    arr = np.array([3, 1, 2])
+    arr.sort()
+    p = Proxy()
+    p.sort()
+    return a & b, mask & bits, d, arr, p
+
+def custom_sort(xs):
+    out = Reverse(xs)
+    out.sort()
+    return out
+
+def passthrough(source):
+    out = list(source)
+    out.sort()
+    return out
+
+def passthrough_doc(source):
+    """Sort copy."""
+    out = list(source)
+    out.sort()
+    return out
+
+def passthrough_default(source=()):
+    out = list(source)
+    out.sort()
+    return out
+
+def annotated_assign(source):
+    out: list[int] = list(source)
+    out.sort()
+    return out
+
+def annotation_then_assign(source):
+    out: list[int]
+    out = list(source)
+    out.sort()
+    return out
+
+def chained_alias(source):
+    alias = out = list(source)
+    out.sort()
+    return out
+
+def alias_between(source):
+    out = list(source)
+    alias = out
+    out.sort()
+    return out
+
+def alias_after(source):
+    out = list(source)
+    out.sort()
+    alias = out
+    return out
+
+def use_between(source, log):
+    out = list(source)
+    log(out)
+    out.sort()
+    return out
+
+def in_try_except(source):
+    try:
+        out = list(source)
+        out.sort()
+        return out
+    except TypeError:
+        return out
+
+def in_try_finally(source):
+    try:
+        out = list(source)
+        out.sort()
+        return out
+    finally:
+        pass
+
+def in_with(source, cm):
+    with cm:
+        out = list(source)
+        out.sort()
+        return out
+
+def in_if_branch(source, flag):
+    if flag:
+        out = list(source)
+        out.sort()
+        return out
+    return []
+
+def dead_code_after_return(source):
+    if source is None:
+        return []
+    out = list(source)
+    out.sort()
+    return out
+    return []
+"#;
+    assert_sort_clean(body);
+    let with_imports = format!("import itertools\nimport numpy as np\nimport pandas as pd\n{body}");
+    assert_sort_clean(&with_imports);
+}
+
+#[test]
+fn list_then_sort_rejects_call_shapes() {
+    let body = r"
+def with_key(source):
+    out = list(source)
+    out.sort(key=len)
+    return out
+
+def key_reads_local(source):
+    out = list(source)
+    out.sort(key=lambda i: len(out) or i)
+    return out
+
+def dynamic_flag(source, flag):
+    out = list(source)
+    out.sort(reverse=flag)
+    return out
+
+def int_flag(source):
+    out = list(source)
+    out.sort(reverse=1)
+    return out
+
+def sort_variadic(source, args, kwargs):
+    out = list(source)
+    out.sort(*args, **kwargs)
+    return out
+
+def sort_assigned(source):
+    if source is None:
+        return []
+    out = list(source)
+    res = out.sort()
+    return out
+
+def list_variadic(source, kwargs):
+    if source is None:
+        return []
+    out = list(*source)
+    out.sort()
+    return out
+
+def list_kw(source, kwargs):
+    if source is None:
+        return []
+    out = list(source, **kwargs)
+    out.sort()
+    return out
+
+def list_call_arg(d):
+    if d is None:
+        return []
+    out = list(d.keys())
+    out.sort()
+    return out
+
+def list_multiline_arg(a, b):
+    if a is None:
+        return []
+    out = list(a[
+        b
+    ])
+    out.sort()
+    return out
+
+def list_walrus_arg(a, b):
+    if a is None:
+        return []
+    out = list(a[(k := b)])
+    out.sort()
+    return out
+
+def returns_other(source):
+    if source is None:
+        return []
+    out = list(source)
+    out.sort()
+    return source
+";
+    assert_sort_clean(body);
+    let with_imports = format!("import itertools\nimport numpy as np\nimport pandas as pd\n{body}");
+    assert_sort_clean(&with_imports);
+}
+
+#[test]
+fn list_then_sort_rejects_captures_and_scopes() {
+    let body = r"
+def comparator_closure():
+    class Read:
+        def __lt__(self, other):
+            return len(out) > 0
+    items = [Read(), Read()]
+    out = list(items)
+    out.sort()
+    return out
+
+def closure_capture(source):
+    def peek():
+        return out
+    out = list(source)
+    out.sort()
+    return out
+
+def lambda_capture(source):
+    peek = lambda: out
+    out = list(source)
+    out.sort()
+    return out
+
+def earlier_param(out):
+    if out is None:
+        return []
+    out = list(out)
+    out.sort()
+    return out
+
+def earlier_binding(source):
+    out = []
+    out = list(source)
+    out.sort()
+    return out
+
+def earlier_reference_unbound(source):
+    if False:
+        print(out)
+    out = list(source)
+    out.sort()
+    return out
+
+def self_reference():
+    out = list(out)
+    out.sort()
+    return out
+
+def global_output(source):
+    global out
+    out = list(source)
+    out.sort()
+    return out
+
+def nonlocal_output(source):
+    out = []
+    def inner():
+        nonlocal out
+        out = list(source)
+        out.sort()
+        return out
+    return inner()
+
+def nonlocal_rebound(source):
+    def mutate():
+        nonlocal out
+        out = []
+    out = list(source)
+    out.sort()
+    return out
+
+class MangledCapture:
+    def a(self, xs):
+        def peek():
+            return _MangledCapture__out
+        __out = list(xs)
+        __out.sort()
+        return __out
+
+    def b(self, xs):
+        def peek():
+            return __out
+        _MangledCapture__out = list(xs)
+        _MangledCapture__out.sort()
+        return _MangledCapture__out
+
+MOD_LIST = list([3, 1, 2])
+MOD_LIST.sort()
+
+class ClassScope:
+    cls_list = list([3, 1, 2])
+    cls_list.sort()
+";
+    assert_sort_clean(body);
+    let with_imports = format!("import itertools\nimport numpy as np\nimport pandas as pd\n{body}");
+    assert_sort_clean(&with_imports);
+}
+
+#[test]
+fn list_then_sort_guards_builtins_and_frame_inspection() {
+    for source in [
+        // Star imports block builtin trust.
+        "from m import *\ndef f(source):\n    if source is None:\n        return []\n    out = list(source)\n    out.sort()\n    return out\n",
+        // Shadowed/re-exported list or sorted.
+        "from m import list\ndef f(source):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "from m import sorted\ndef f(source):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "import builtins\ndef f(source):\n    out = builtins.list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def f(source):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\nlist = object\n",
+        "def f(source):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\nsorted = object\n",
+        "def f(source, list):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def f(source, sorted):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def f(flag, source):\n    if flag:\n        sorted = object\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def outer():\n    sorted = object\n    def inner(source):\n        out = list(source)\n        out.sort(reverse=True)\n        return out\n    return inner\n",
+        "def patch():\n    global sorted\n    sorted = object\ndef f(source):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def patch():\n    global list\n    list = object\ndef f(source):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def f[list](source):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def f[sorted](source):\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "class C[sorted]:\n    def m(self, source):\n        out = list(source)\n        out.sort(reverse=True)\n        return out\n",
+        // Global `out` + earlier reference before local assignment.
+        "out = [1]\ndef f(source):\n    if False:\n        print(out)\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        // Frame inspection variants.
+        "def f(source):\n    _ = locals()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def f(source):\n    _ = vars()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def f(source):\n    _ = eval('1')\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "def f(source):\n    exec('pass')\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "import inspect\ndef f(source):\n    _ = inspect.currentframe()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "import sys\ndef f(source):\n    _ = sys._getframe()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "from sys import _getframe as gf\ndef f(source):\n    _ = gf()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+        "from inspect import currentframe as cf\ndef f(source):\n    _ = cf()\n    out = list(source)\n    out.sort(reverse=True)\n    return out\n",
+    ] {
+        assert_sort_clean(source);
+    }
+}
