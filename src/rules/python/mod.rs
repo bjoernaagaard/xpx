@@ -46,7 +46,6 @@ pub mod toml_without_tomllib;
 pub mod tuple_concat_in_loop;
 pub mod unpacked_comprehension;
 pub mod vague_module_name;
-pub mod wildcard_import;
 
 use std::fmt::Write;
 
@@ -108,7 +107,6 @@ pub const RULES: &[&RuleMeta] = &[
     &tuple_concat_in_loop::RULE,
     &unpacked_comprehension::RULE,
     &vague_module_name::RULE,
-    &wildcard_import::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
@@ -204,11 +202,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         Stmt::Import(_) | Stmt::ImportFrom(_) => {
             if checker.is_rule_enabled(&import_alias::RULE) {
                 import_alias::check(checker, stmt);
-            }
-            if let Stmt::ImportFrom(import_from) = stmt
-                && checker.is_rule_enabled(&wildcard_import::RULE)
-            {
-                wildcard_import::check(checker, import_from);
             }
             if checker.is_rule_enabled(&test_rerun::RULE) {
                 test_rerun::check_stmt(checker, stmt);

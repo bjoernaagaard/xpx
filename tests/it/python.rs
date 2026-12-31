@@ -1256,28 +1256,121 @@ fn vague_module_name() {
 }
 
 #[test]
-fn wildcard_import() {
-    let rule = "wildcard-import";
-    let before = "from billing.models import *\n\nx = Order()\ny = Invoice()\n";
-    let after = "from billing.models import Invoice, Order\n\nx = Order()\ny = Invoice()\n";
-    assert_eq!(marked(rule, before), ["from billing.models import *"]);
-    assert_eq!(marked(rule, after), [""; 0]);
-    assert_eq!(fixed(rule, before), after);
+fn wildcard_import_rule_retired() {
+    use ruff_text_size::Ranged;
 
-    // NumPy star import is handled by numpy/numpy-import-alias, not python/wildcard-import.
-    assert_eq!(marked(rule, "from numpy import *\n"), [""; 0]);
+    assert!(
+        xpx::registry::all_rules()
+            .iter()
+            .all(|rule| rule.id != "python/wildcard-import")
+    );
+    for selector in ["python/wildcard-import", "wildcard-import"] {
+        assert!(RuleSet::from_selectors(&[selector.to_owned()], &[]).is_err());
+        assert!(RuleSet::from_selectors(&[], &[selector.to_owned()]).is_err());
+    }
 
-    // Relative star imports are flagged.
-    assert_eq!(
-        marked(rule, "from .models import *\n"),
-        ["from .models import *"]
+    let python_pack = RuleSet::from_selectors(&["python".to_owned()], &[]).unwrap();
+    for oracle in [
+        "from math import *\n\n\ndef value() -> float:\n    return globals()[\"sqrt\"](pi)\n",
+        "from math import *\n\ndef value() -> float:\n    return pi\n\ndef optional():\n    return totaly_a_typo\n",
+        "from math import *\n\ndef value() -> float:\n    return pi\n",
+    ] {
+        let res = xpx::check_source(oracle, Path::new("example.py"), &python_pack);
+        assert!(res.syntax_error.is_none(), "{oracle}");
+        assert!(
+            res.diagnostics
+                .iter()
+                .all(|d| d.rule.id != "python/wildcard-import")
+        );
+        assert_eq!(
+            apply_fixes(oracle, &res.diagnostics, false),
+            (oracle.to_owned(), 0)
+        );
+        assert_eq!(
+            apply_fixes(oracle, &res.diagnostics, true),
+            (oracle.to_owned(), 0)
+        );
+    }
+
+    for source in [
+        "import math\nimport numpy as np\nfrom m import *\n\ndef compute(x: float) -> float:\n    return float(np.sqrt(math.pi)) + x\n",
+        "from .models import *\n\nx = Order()\n",
+        "from a import *\nfrom b import *\n\nx = Foo()\n",
+        "import math\nfrom math import pi, sqrt\n\ndef value() -> float:\n    return sqrt(pi)\n",
+        "from math import pi as pi\nfrom m import *\n\ndef value() -> float:\n    return pi\n",
+        "from m import *\n\ndef __getattr__(name: str) -> object:\n    return globals()[name]\n",
+        "from m import *\n\ndef shadow(pi: float, list: int, set: int) -> float:\n    return pi + list + set\n\ndef rebind(value: float) -> None:\n    global pi\n    pi = value\n",
+        "import math\nimport numpy as np\nfrom m import *\n\nclass Mask(set):\n    def __and__(self, other):\n        return self\n\nclass MappingView(dict):\n    def keys(self):\n        return super().keys()\n\ndef combine(a: set[int], b: frozenset[int], bits: int) -> tuple:\n    return (a & set(b), b & frozenset({1}), bits & 0xFF, Mask({1}) & {1}, list(MappingView(a=1).keys()))\n",
+    ] {
+        let res = xpx::check_source(source, Path::new("example.py"), &python_pack);
+        assert!(res.syntax_error.is_none(), "{source}");
+        assert!(
+            res.diagnostics
+                .iter()
+                .all(|d| d.rule.id != "python/wildcard-import")
+        );
+        let star_ranges: Vec<(usize, usize)> = source
+            .match_indices("import *")
+            .map(|(idx, matched)| (idx, idx + matched.len()))
+            .collect();
+        for edit in res
+            .diagnostics
+            .iter()
+            .filter_map(|d| d.fix.as_ref())
+            .flat_map(ruff_diagnostics::Fix::edits)
+        {
+            let (start, end) = (
+                usize::from(edit.range().start()),
+                usize::from(edit.range().end()),
+            );
+            assert!(
+                star_ranges.iter().all(|&(s, e)| end <= s || start >= e),
+                "{source}"
+            );
+        }
+        let star_lines: Vec<&str> = source.lines().filter(|l| l.contains("import *")).collect();
+        for include_unsafe in [false, true] {
+            let (out, _) = apply_fixes(source, &res.diagnostics, include_unsafe);
+            let out_stars: Vec<&str> = out.lines().filter(|l| l.contains("import *")).collect();
+            assert_eq!(out_stars, star_lines, "{source}");
+        }
+    }
+
+    // NumPy wildcard import remains owned by numpy/numpy-import-alias.
+    let numpy_pack = RuleSet::from_selectors(&["numpy".to_owned()], &[]).unwrap();
+    let np_star = xpx::check_source(
+        "from numpy import *\n",
+        Path::new("example.py"),
+        &numpy_pack,
+    );
+    assert_eq!(np_star.diagnostics.len(), 1);
+    assert_eq!(np_star.diagnostics[0].rule.id, "numpy/numpy-import-alias");
+    assert!(np_star.diagnostics[0].fix.is_none());
+    assert!(
+        xpx::check_source(
+            "import numpy as np\nx = np.array([1, 2])\n",
+            Path::new("example.py"),
+            &numpy_pack
+        )
+        .diagnostics
+        .is_empty()
     );
 
-    // Multiple star imports withhold autofix.
-    let multi = "from a import *\nfrom b import *\nx = Foo()\n";
-    let res = xpx::check_source(multi, Path::new("example.py"), &rules(rule));
-    assert_eq!(res.diagnostics.len(), 2);
-    assert!(res.diagnostics.iter().all(|d| d.fix.is_none()));
+    // New Python API rules must continue rejecting names made ambiguous by star imports.
+    assert_eq!(
+        marked(
+            "exp-minus-one",
+            "import math\nfrom m import *\ndef f(x):\n    return math.exp(x) - 1\n"
+        ),
+        [""; 0]
+    );
+    assert_eq!(
+        marked(
+            "catch-warnings-action",
+            "import warnings\nfrom m import *\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        ),
+        [""; 0]
+    );
 }
 
 #[test]
