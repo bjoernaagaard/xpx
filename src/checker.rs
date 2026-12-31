@@ -577,7 +577,9 @@ impl<'a> Checker<'a> {
         let mut expected: Option<(bool, ruff_python_semantic::AnyImport<'b, 'a>)> = None;
         for candidate_id in self.semantic.scopes[owning_scope].get_all(name) {
             let b = self.semantic.binding(candidate_id);
-            if matches!(b.kind, BindingKind::Annotation) {
+            if matches!(b.kind, BindingKind::Annotation)
+                || (matches!(b.kind, BindingKind::Builtin) && root_modules.contains(&"builtins"))
+            {
                 continue;
             }
             if self.semantic.rebinding_scopes(candidate_id).is_some() {

@@ -58,7 +58,6 @@ pub mod index_loop;
 pub mod index_plus_offset;
 pub mod index_time_mask;
 pub mod index_year_mask;
-pub mod inline_column_list;
 pub mod inplace_on_column;
 pub mod inplace_result_assigned;
 pub mod integer_lag_on_datetime_index;
@@ -220,7 +219,6 @@ pub const RULES: &[&RuleMeta] = &[
     &index_plus_offset::RULE,
     &index_time_mask::RULE,
     &index_year_mask::RULE,
-    &inline_column_list::RULE,
     &inplace_on_column::RULE,
     &inplace_result_assigned::RULE,
     &integer_lag_on_datetime_index::RULE,
@@ -407,7 +405,6 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             date_range_slice::check(checker, subscript);
             index_time_mask::check(checker, subscript);
             index_year_mask::check(checker, subscript);
-            inline_column_list::check_subscript(checker, subscript);
             lambda_in_assign::check_subscript(checker, subscript);
             positional_key_on_labels::check(checker, subscript);
             read_parquet_all_columns::check(checker, subscript);
@@ -455,7 +452,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     deprecated_in_pandas_3::check(checker, call);
     filter_before_frame::check(checker, call);
     frame_rebuilt_from_columns::check(checker, call);
-    inline_column_list::check_call(checker, call);
     if is_pandas_function(checker, &call.func, "concat") {
         chunked_csv_concat::check(checker, call);
         concat_columns_unchecked::check(checker, call);
@@ -1573,10 +1569,18 @@ fn add_argument(
     argument: &str,
     rest: TextRange,
 ) -> Option<Fix> {
-    if call.arguments.is_empty() || has_comment(checker, rest) {
+    if call.arguments.is_empty() {
         return None;
     }
-    let edit = append_argument_edit(checker, &call.arguments, argument)?;
+    fold_suffix(checker, call, argument, rest)
+}
+
+/// Like `add_argument`, but also accepts calls with no required arguments.
+fn fold_suffix(checker: &Checker<'_>, call: &ExprCall, arg: &str, rest: TextRange) -> Option<Fix> {
+    if has_comment(checker, rest) {
+        return None;
+    }
+    let edit = append_argument_edit(checker, &call.arguments, arg)?;
     Some(Fix::unsafe_edits(edit, [Edit::range_deletion(rest)]))
 }
 

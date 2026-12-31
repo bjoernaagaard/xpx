@@ -1196,7 +1196,7 @@ enum ImportBindingKind {
     Submodule,
 }
 
-fn has_class_scope_name_collision(semantic: &SemanticModel<'_>, name: &str) -> bool {
+pub(crate) fn has_class_scope_name_collision(semantic: &SemanticModel<'_>, name: &str) -> bool {
     // Inside any class lexical scope (class body, methods, lambdas, comprehensions, nested
     // classes), conservatively reject private (`__foo`), dunder (`__class__`, `__firstlineno__`),
     // and potentially mangled (`_Class__foo`) aliases so name mangling or implicit class

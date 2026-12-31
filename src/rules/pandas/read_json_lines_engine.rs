@@ -4,6 +4,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::is_unshadowed_builtin;
 
 use super::{append_argument, is_name, is_pandas_function, lists_every_argument, qualified_in};
 
@@ -49,7 +50,7 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
 }
 
-/// With `chunksize` or `nrows`, or a text buffer, the pyarrow engine raises.
+/// With `chunksize` or `nrows`, or a text stream, the pyarrow engine raises.
 fn reads_lines_without_engine<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> bool {
     let arguments = &call.arguments;
     arguments
@@ -61,10 +62,18 @@ fn reads_lines_without_engine<'a>(checker: &Checker<'a>, call: &'a ExprCall) -> 
         && is_pandas_function(checker, &call.func, "read_json")
         && !arguments
             .find_argument_value("path_or_buf", 0)
-            .is_some_and(|source| {
-                makes_text_buffer(source)
-                    || checker.all_assignments_match(source, makes_text_buffer)
-            })
+            .is_some_and(|source| is_known_text_source(checker, source))
+}
+
+fn is_known_text_source<'a>(checker: &Checker<'a>, source: &'a Expr) -> bool {
+    makes_text_buffer(source)
+        || opens_text_file(checker, source)
+        || makes_io_string_io(checker, source)
+        || checker.all_assignments_match(source, makes_text_buffer)
+        || (checker.eager_head_binding_scope(source) == Some(checker.semantic().scope_id)
+            && checker.all_assignments_match(source, |assigned| {
+                opens_text_file(checker, assigned) || makes_io_string_io(checker, assigned)
+            }))
 }
 
 fn makes_text_buffer(source: &Expr) -> bool {
@@ -73,6 +82,44 @@ fn makes_text_buffer(source: &Expr) -> bool {
         Expr::Attribute(attr) => attr.attr.as_str() == "StringIO",
         _ => false,
     })
+}
+
+fn makes_io_string_io<'a>(checker: &Checker<'a>, source: &'a Expr) -> bool {
+    matches!(
+        source,
+        Expr::Call(call)
+            if qualified_in(checker, &call.func, "io")
+                .is_some_and(|name| matches!(name.segments(), ["io", "StringIO"]))
+    )
+}
+
+/// Returns `true` for a direct bare builtin `open(...)` call proven to open a text stream.
+fn opens_text_file(checker: &Checker<'_>, source: &Expr) -> bool {
+    let Expr::Call(call) = source else {
+        return false;
+    };
+    is_builtin_open(checker, &call.func)
+        && lists_every_argument(&call.arguments)
+        && call.arguments.find_argument_value("file", 0).is_some()
+        && call
+            .arguments
+            .find_argument_value("mode", 1)
+            .is_none_or(|mode| {
+                matches!(
+                    mode,
+                    Expr::StringLiteral(literal)
+                        if matches!(literal.value.to_str(), "r" | "rt" | "r+")
+                )
+            })
+}
+
+fn is_builtin_open(checker: &Checker<'_>, func: &Expr) -> bool {
+    let Expr::Name(name) = func else {
+        return false;
+    };
+    checker.semantic().match_builtin_expr(func, "open")
+        && ((name.id.as_str() == "open" && is_unshadowed_builtin(checker, "open"))
+            || checker.resolves_unambiguously_to_module(func, "builtins"))
 }
 
 /// Returns `true` for `json.loads(line) for line in file` as a list or a generator.

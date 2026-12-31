@@ -2060,3 +2060,690 @@ fn council_numpy_regressions() {
     assert_eq!(d_match.len(), 1);
     assert!(d_match[0].fix.is_none());
 }
+
+#[test]
+fn triangular_ones_positives() {
+    let rule = "triangular-ones";
+
+    let positive = "\
+import numpy as np
+
+def triangle(items):
+    n = len(items)
+    return np.tril(np.ones((n, n)))
+
+constant = np.tril(np.ones((32, 32)))
+";
+    let diags = check(rule, positive);
+    assert_eq!(diags.len(), 2);
+    assert_eq!(
+        &positive[usize::from(diags[0].range.start())..usize::from(diags[0].range.end())],
+        "np.tril(np.ones((n, n)))"
+    );
+    assert_eq!(
+        diags[0].message,
+        "Use `np.tri(n)` to build the lower triangle without first allocating a square of ones."
+    );
+    assert!(diags[0].fix.is_none());
+    assert_eq!(diags[0].rule.severity, xpx::registry::Severity::Info);
+    assert_eq!(
+        &positive[usize::from(diags[1].range.start())..usize::from(diags[1].range.end())],
+        "np.tril(np.ones((32, 32)))"
+    );
+    assert_eq!(
+        diags[1].message,
+        "Use `np.tri(32)` to build the lower triangle without first allocating a square of ones."
+    );
+    assert!(diags[1].fix.is_none());
+
+    // Exact span excludes `.T`, indexing, and surrounding arithmetic; preserves alias & value match.
+    let span_and_alias = "\
+import numpy as nmp
+import builtins
+
+def f(items):
+    n: int = builtins.len(items)
+    a = nmp.tril(nmp.ones((n, n))).T
+    b = nmp.tril(nmp.ones((0, 0)))[0]
+    c = nmp.tril(nmp.ones((0x10, 16))) / 2
+    d = nmp.tril(nmp.ones((16383, 16383)))
+    return a, b, c, d
+
+def unrelated_shadow(len):
+    return len(1)
+";
+    let alias_diags = check(rule, span_and_alias);
+    assert_eq!(alias_diags.len(), 4);
+    assert_eq!(
+        &span_and_alias
+            [usize::from(alias_diags[0].range.start())..usize::from(alias_diags[0].range.end())],
+        "nmp.tril(nmp.ones((n, n)))"
+    );
+    assert_eq!(
+        alias_diags[0].message,
+        "Use `nmp.tri(n)` to build the lower triangle without first allocating a square of ones."
+    );
+    assert_eq!(
+        &span_and_alias
+            [usize::from(alias_diags[1].range.start())..usize::from(alias_diags[1].range.end())],
+        "nmp.tril(nmp.ones((0, 0)))"
+    );
+    assert_eq!(
+        &span_and_alias
+            [usize::from(alias_diags[2].range.start())..usize::from(alias_diags[2].range.end())],
+        "nmp.tril(nmp.ones((0x10, 16)))"
+    );
+    assert_eq!(
+        alias_diags[2].message,
+        "Use `nmp.tri(0x10)` to build the lower triangle without first allocating a square of ones."
+    );
+    assert_eq!(
+        alias_diags[3].message,
+        "Use `nmp.tri(16383)` to build the lower triangle without first allocating a square of ones."
+    );
+
+    // Silence after recommendation, when disabled, and without numpy import.
+    assert!(
+        check(
+            rule,
+            "import numpy as np\ndef f(items):\n    n = len(items)\n    return np.tri(n)\nconstant = np.tri(32)\n"
+        )
+        .is_empty()
+    );
+    let disabled = RuleSet::from_selectors(&[], &["numpy/triangular-ones".into()]).unwrap();
+    let res = xpx::check_source(positive, Path::new("example.py"), &disabled);
+    assert!(
+        res.diagnostics
+            .iter()
+            .all(|d| d.rule.id != "numpy/triangular-ones")
+    );
+    assert!(check(rule, "x = np.tril(np.ones((4, 4)))\n").is_empty());
+}
+
+#[test]
+fn triangular_ones_boundaries() {
+    let rule = "triangular-ones";
+    let boundaries = "\
+import numpy as np
+class Sub(np.ndarray):
+    def __array_function__(self, func, types, args, kwargs):
+        return None
+class FakeModule:
+    def ones(self, shape): return shape
+    def tril(self, arr): return arr
+class FakeSub(FakeModule):
+    def ones(self, shape): return [shape]
+class StatefulIndex:
+    def __init__(self): self.i = 0
+    def __index__(self):
+        self.i += 1
+        return self.i
+def f(items, n, m, a, dtype, cond):
+    np.tril(np.ones((2, 3)))
+    np.tril(np.ones((2, 2, 2)))
+    np.tril(np.ones((-1, -1)))
+    np.tril(np.ones((True, True)))
+    np.tril(np.ones((False, False)))
+    np.tril(np.ones((2., 2.)))
+    np.tril(np.ones((16384, 16384)))
+    np.tril(np.ones((n, m)))
+    np.tril(np.ones((a(), a())))
+    np.tril(np.ones((n, n)))
+    sz = a.size
+    np.tril(np.ones((sz, sz)))
+    s = StatefulIndex()
+    np.tril(np.ones((s, s)))
+    np.triu(np.ones((4, 4)))
+    np.tril(np.ones((4, 4)), k=0)
+    np.tril(np.ones((4, 4)), 0)
+    np.tril(np.ones((4, 4), dtype=float))
+    np.tril(np.ones((4, 4), dtype=object))
+    np.tril(np.ones((4, 4), dtype='U4'))
+    np.tril(np.ones((4, 4), order='C'))
+    np.tril(np.ones((4, 4), like=Sub((1,))))
+    np.tril(np.ones((*a,)))
+    np.tril(np.ones([4, 4]))
+    np.tril(m=np.ones((4, 4)))
+    np.tril(np.ones(shape=(4, 4)))
+    fm = FakeSub()
+    fm.tril(fm.ones((4, 4)))
+    np.tril(fm.ones((4, 4)))
+    if cond:
+        c = len(items)
+    np.tril(np.ones((c, c)))
+    r = len(items)
+    r = 4
+    np.tril(np.ones((r, r)))
+    k = len(*items)
+    np.tril(np.ones((k, k)))
+";
+    assert!(check(rule, boundaries).is_empty());
+
+    let scoped_negatives: &[(&str, &str)] = &[
+        (
+            "module_level_name",
+            "import numpy as np\nn = len([1, 2])\nx = np.tril(np.ones((n, n)))\n",
+        ),
+        (
+            "different_module_bindings",
+            "import numpy as np\nimport numpy as np2\nx = np.tril(np2.ones((4, 4)))\n",
+        ),
+        (
+            "from_import_direct",
+            "from numpy import tril, ones\nx = tril(ones((4, 4)))\n",
+        ),
+        (
+            "relative_import",
+            "import numpy\nfrom . import numpy as np\nx = np.tril(np.ones((4, 4)))\n",
+        ),
+        (
+            "nonlocal_write",
+            "import numpy as np\ndef f(items):\n    n = len(items)\n    def mutate():\n        nonlocal n\n        n = 4\n    mutate()\n    return np.tril(np.ones((n, n)))\n",
+        ),
+        (
+            "global_local_dim",
+            "import numpy as np\ndef f(items):\n    global n\n    n = len(items)\n    return np.tril(np.ones((n, n)))\n",
+        ),
+        (
+            "externally_rebound_len",
+            "import numpy as np\ndef f(items):\n    n = len(items)\n    return np.tril(np.ones((n, n)))\ndef hijack():\n    global len\n    len = lambda _: -1\n",
+        ),
+        (
+            "competing_len_import",
+            "import numpy as np\nfrom builtins import len\nif flag:\n    from custom import len\ndef f(items):\n    n = len(items)\n    return np.tril(np.ones((n, n)))\n",
+        ),
+    ];
+    for (label, src) in scoped_negatives {
+        let hits = check(rule, src);
+        assert!(hits.is_empty(), "unexpected hit in `{label}`: {hits:?}");
+    }
+}
+
+#[test]
+fn triangular_ones_controls() {
+    let rule = "triangular-ones";
+    let control_modules: &[(&str, &str)] = &[
+        (
+            "wildcard",
+            "import numpy as np\nfrom m import *\ndef f():\n    return np.tril(np.ones((4, 4)))\n",
+        ),
+        (
+            "rebound",
+            "import numpy as np\nclass User:\n    def tril(self, v): return v\n    def ones(self, v): return v\ndef f():\n    return np.tril(np.ones((4, 4)))\nnp = User()\n",
+        ),
+        (
+            "global_writer",
+            "import numpy as np\nclass User:\n    def tril(self, v): return v\n    def ones(self, v): return v\ndef f():\n    return np.tril(np.ones((4, 4)))\ndef change():\n    global np\n    np = User()\n",
+        ),
+        (
+            "local_shadow",
+            "import numpy as np\ndef f(np):\n    return np.tril(np.ones((4, 4)))\n",
+        ),
+        (
+            "mixed_import",
+            "import numpy as np\nif flag:\n    import other as np\ndef f():\n    return np.tril(np.ones((4, 4)))\n",
+        ),
+        (
+            "stdlib_and_user_types",
+            "\
+import numpy as np
+class Base(np.ndarray):
+    def fill(self, v): self[:] = 1
+    def copy(self): return 'local'
+class Child(Base):
+    def fill(self, v): self[:] = 42
+    def copy(self): return None
+class Proxy:
+    def __getattr__(self, key): return lambda *args: key
+class Conditional:
+    @property
+    def tril(self): raise AttributeError
+class User:
+    def tril(self, v): return v
+    def ones(self, v): return v
+s = {1} | {2}
+f = frozenset({1}) & {1}
+ok = 0 == bits & 1 == 0
+d = {1: 2}.copy()
+np.tril(User().ones((3, 3)))
+u = User()
+u.tril(u.ones((3, 3)))
+b = Child((3,))
+b.fill(np.nan)
+b.copy()
+Proxy().tril(Proxy().ones((3, 3)))
+Conditional().tril(np.ones((3, 3)))
+",
+        ),
+        (
+            "shadowed_builtins",
+            "import numpy as np\ndef f(len, float):\n    n = len([1, 2])\n    return np.tril(np.ones((n, n)))\n",
+        ),
+        (
+            "class_conditional_import_fallback",
+            "\
+class Base:
+    def ones(self, shape): return shape
+    def tril(self, value): return value
+class Child(Base):
+    def ones(self, shape): return 'child'
+np = Child()
+use_numpy = False
+class C:
+    if use_numpy:
+        import numpy as np
+    result = np.tril(np.ones((3, 3)))
+",
+        ),
+    ];
+    for (label, src) in control_modules {
+        let hits = check(rule, src);
+        assert!(hits.is_empty(), "unexpected hit in `{label}`: {hits:?}");
+    }
+}
+
+#[test]
+fn linalg_matrix_diagonal_trace_positives() {
+    let rule = "linalg-matrix-diagonal-trace";
+
+    let positive = "\
+import numpy as np
+
+def matrices():
+    x = np.asarray([[[1, 2], [3, 4]]], dtype=np.float64)
+    diagonal = np.diagonal(x, axis1=-2, axis2=-1)
+    y = np.asarray([[[1, 2], [3, 4]]], dtype=np.float64)
+    trace = np.trace(y, offset=1, axis1=-2, axis2=-1)
+    return diagonal, trace
+";
+    let diags = check(rule, positive);
+    assert_eq!(diags.len(), 2);
+    assert_eq!(
+        &positive[usize::from(diags[0].range.start())..usize::from(diags[0].range.end())],
+        "np.diagonal(x, axis1=-2, axis2=-1)"
+    );
+    assert_eq!(
+        diags[0].message,
+        "On NumPy 2.0+, use `np.linalg.diagonal(x)` for the last two axes."
+    );
+    assert!(diags[0].fix.is_none());
+    assert_eq!(diags[0].rule.severity, xpx::registry::Severity::Info);
+    assert_eq!(
+        &positive[usize::from(diags[1].range.start())..usize::from(diags[1].range.end())],
+        "np.trace(y, offset=1, axis1=-2, axis2=-1)"
+    );
+    assert_eq!(
+        diags[1].message,
+        "On NumPy 2.0+, use `np.linalg.trace(y, offset=1)` for the last two axes."
+    );
+    assert!(diags[1].fix.is_none());
+
+    // Exact span excludes surrounding np.sqrt/indexing, preserves alias, keyword order, and explicit offset.
+    let nested_and_alias = "\
+import numpy as nmp
+
+def correlation_from_covariance(covariance):
+    matrices = nmp.asarray(covariance, dtype=nmp.float64)
+    scale = nmp.sqrt(nmp.diagonal(matrices, axis1=-2, axis2=-1))
+    return scale
+
+def offsets(data):
+    a: object = nmp.asarray(data, dtype=nmp.float64)
+    r0 = nmp.diagonal(a, axis2=-1, offset=0, axis1=-2)[0]
+    b = nmp.asarray(data, dtype=nmp.float64)
+    r1 = nmp.trace(b, offset=-32767, axis1=-2, axis2=-1)
+    c = nmp.asarray(data, dtype=nmp.float64)
+    r2 = nmp.trace(c, axis1=-2, axis2=-1, offset=32767)
+    return r0, r1, r2
+
+def unrelated_shadow(float):
+    return float(1)
+
+class Calc:
+    def method(self, data):
+        arr = nmp.asarray(data, dtype=nmp.float64)
+        return nmp.diagonal(arr, axis1=-2, axis2=-1)
+";
+    let alias_diags = check(rule, nested_and_alias);
+    assert_eq!(alias_diags.len(), 5);
+    assert_eq!(
+        &nested_and_alias
+            [usize::from(alias_diags[0].range.start())..usize::from(alias_diags[0].range.end())],
+        "nmp.diagonal(matrices, axis1=-2, axis2=-1)"
+    );
+    assert_eq!(
+        alias_diags[0].message,
+        "On NumPy 2.0+, use `nmp.linalg.diagonal(matrices)` for the last two axes."
+    );
+    assert_eq!(
+        &nested_and_alias
+            [usize::from(alias_diags[1].range.start())..usize::from(alias_diags[1].range.end())],
+        "nmp.diagonal(a, axis2=-1, offset=0, axis1=-2)"
+    );
+    assert_eq!(
+        alias_diags[1].message,
+        "On NumPy 2.0+, use `nmp.linalg.diagonal(a, offset=0)` for the last two axes."
+    );
+    assert_eq!(
+        alias_diags[2].message,
+        "On NumPy 2.0+, use `nmp.linalg.trace(b, offset=-32767)` for the last two axes."
+    );
+    assert_eq!(
+        alias_diags[3].message,
+        "On NumPy 2.0+, use `nmp.linalg.trace(c, offset=32767)` for the last two axes."
+    );
+    assert_eq!(
+        alias_diags[4].message,
+        "On NumPy 2.0+, use `nmp.linalg.diagonal(arr)` for the last two axes."
+    );
+
+    // Silence after recommendation, when disabled, and without numpy import.
+    assert!(
+        check(
+            rule,
+            "import numpy as np\ndef f(data):\n    x = np.asarray(data, dtype=np.float64)\n    return np.linalg.diagonal(x), np.linalg.trace(x, offset=1)\n"
+        )
+        .is_empty()
+    );
+    let disabled =
+        RuleSet::from_selectors(&[], &["numpy/linalg-matrix-diagonal-trace".into()]).unwrap();
+    let res = xpx::check_source(positive, Path::new("example.py"), &disabled);
+    assert!(
+        res.diagnostics
+            .iter()
+            .all(|d| d.rule.id != "numpy/linalg-matrix-diagonal-trace")
+    );
+    assert!(
+        check(
+            rule,
+            "def f(data):\n    x = np.asarray(data, dtype=np.float64)\n    return np.diagonal(x, axis1=-2, axis2=-1)\n"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn linalg_matrix_diagonal_trace_signature_boundaries() {
+    let rule = "linalg-matrix-diagonal-trace";
+    let boundaries = "\
+import numpy as np
+class Sub(np.ndarray):
+    def __array_function__(self, func, types, args, kwargs):
+        return func.__name__, func.__module__
+class Proxy:
+    def __getattr__(self, key):
+        raise AssertionError(key)
+class Unavailable:
+    def __get__(self, instance, owner):
+        raise AttributeError
+class WithDescriptor:
+    trace = Unavailable()
+    diagonal = Unavailable()
+def f(data, k, buf, custom_dt, kw, args, sub_param: np.ndarray):
+    a = np.asarray(data, dtype=np.float64)
+    np.diagonal(a, axis1=-1, axis2=-2)
+    b = np.asarray(data, dtype=np.float64)
+    np.diagonal(b, axis1=1, axis2=2)
+    c = np.asarray(data, dtype=np.float64)
+    np.diagonal(c, 1, axis1=-2, axis2=-1)
+    d = np.asarray(data, dtype=np.float64)
+    np.trace(d, axis1=-2, axis2=-1, out=buf)
+    e = np.asarray(data, dtype=np.float64)
+    np.trace(e, axis1=-2, axis2=-1, dtype=np.float64)
+    g = np.asarray(data, dtype=np.float64)
+    np.diagonal(a=g, axis1=-2, axis2=-1)
+    h = np.asarray(data, dtype=np.float64)
+    np.trace(h, offset=k, axis1=-2, axis2=-1)
+    i = np.asarray(data, dtype=np.float64)
+    np.trace(i, offset=1 + 0, axis1=-2, axis2=-1)
+    j = np.asarray(data, dtype=np.float64)
+    np.trace(j, offset=True, axis1=-2, axis2=-1)
+    l = np.asarray(data, dtype=np.float64)
+    np.trace(l, offset=False, axis1=-2, axis2=-1)
+    m = np.asarray(data, dtype=np.float64)
+    np.trace(m, offset=1.0, axis1=-2, axis2=-1)
+    n = np.asarray(data, dtype=np.float64)
+    np.trace(n, offset=32768, axis1=-2, axis2=-1)
+    o = np.asarray(data, dtype=np.float64)
+    np.trace(o, offset=-32768, axis1=-2, axis2=-1)
+    p = np.asarray(data, dtype=np.float64)
+    np.trace(p, offset=+1, axis1=-2, axis2=-1)
+    q = np.asarray(data, dtype=np.float64)
+    np.trace(q, offset=--1, axis1=-2, axis2=-1)
+    r = np.asarray(data, dtype=np.float64)
+    r.trace(axis1=-2, axis2=-1)
+    s = np.asarray(data, dtype=np.float64)
+    np.diagonal(s, axis1=-2, axis2=-1, unknown=1)
+    t = np.asarray(data, dtype=np.float64)
+    np.diagonal(t, axis1=-2, axis2=-1, **kw)
+    u = np.asarray(data, dtype=np.float64)
+    np.diagonal(*args, axis1=-2, axis2=-1)
+    v = np.asarray(data, dtype=np.float64)
+    np.diagonal(v, axis1=-2, axis2=-1, axis1=-2)
+    w = np.asarray(data, dtype=float)
+    np.diagonal(w, axis1=-2, axis2=-1)
+    z1 = np.asarray(data, dtype=object)
+    np.diagonal(z1, axis1=-2, axis2=-1)
+    z2 = np.asarray(data, dtype=custom_dt)
+    np.diagonal(z2, axis1=-2, axis2=-1)
+    z3 = np.asarray(data, dtype='float64')
+    np.diagonal(z3, axis1=-2, axis2=-1)
+    z4 = np.asarray(data, dtype=np.float64, like=sub_param)
+    np.diagonal(z4, axis1=-2, axis2=-1)
+    z5 = np.asarray(data, dtype=np.float64, copy=False)
+    np.diagonal(z5, axis1=-2, axis2=-1)
+    z6 = np.asarray(data, np.float64)
+    np.diagonal(z6, axis1=-2, axis2=-1)
+    z7 = np.asarray(*args, dtype=np.float64)
+    np.diagonal(z7, axis1=-2, axis2=-1)
+    z8 = np.asarray(data, dtype=np.float64).view(Sub)
+    np.diagonal(z8, axis1=-2, axis2=-1)
+    z9 = np.asanyarray(data, dtype=np.float64)
+    np.diagonal(z9, axis1=-2, axis2=-1)
+    z10 = np.array(data, dtype=np.float64)
+    np.diagonal(z10, axis1=-2, axis2=-1)
+    z11 = np.zeros((2, 2), dtype=np.float64)
+    np.diagonal(z11, axis1=-2, axis2=-1)
+    np.diagonal(sub_param, axis1=-2, axis2=-1)
+    np.diagonal(Proxy(), axis1=-2, axis2=-1)
+    np.trace(WithDescriptor(), axis1=-2, axis2=-1)
+    z22 = np.asarray(data, dtype=np.float64)
+    return np.trace(z22, offset=- # comment
+        1, axis1=-2, axis2=-1)
+";
+    assert!(check(rule, boundaries).is_empty());
+}
+
+#[test]
+fn linalg_matrix_diagonal_trace_origin_boundaries() {
+    let rule = "linalg-matrix-diagonal-trace";
+    let flow_and_compat = "\
+import numpy as np
+def f(data, buf, cond, other):
+    z12 = np.asarray(data, dtype=np.float64)
+    z12[0] = 0.0
+    np.diagonal(z12, axis1=-2, axis2=-1)
+    z13 = z14 = np.asarray(data, dtype=np.float64)
+    np.diagonal(z13, axis1=-2, axis2=-1)
+    z15 = np.asarray(data, dtype=np.float64)
+    res1 = (buf(z15), np.diagonal(z15, axis1=-2, axis2=-1))
+    z16 = np.asarray(data, dtype=np.float64)
+    res2 = np.diagonal(z16, axis1=-2, axis2=-1) if buf(z16) else None
+    z16b = np.asarray(data, dtype=np.float64)
+    res2b = dict(value=np.trace(z16b, axis1=-2, axis2=-1), *buf(z16b))
+    z16c = np.asarray(data, dtype=np.float64)
+    res2c = dict(value=np.trace(z16c, axis1=-2, axis2=-1), **buf(z16c))
+    z17 = np.asarray(data, dtype=np.float64)
+    z17[0] = np.trace(z17, axis1=-2, axis2=-1)
+    z18 = np.asarray(data, dtype=np.float64)
+    while np.diagonal(z18, axis1=-2, axis2=-1).any():
+        buf(z18)
+    z19 = np.asarray(data, dtype=np.float64)
+    if cond:
+        z19 = other
+    np.diagonal(z19, axis1=-2, axis2=-1)
+    z20 = np.asarray(data, dtype=np.float64)
+    res3 = [np.diagonal(z20, axis1=-2, axis2=-1) for _ in range(2)]
+    z21 = np.asarray(data, dtype=np.float64)
+    fn = lambda: np.diagonal(z21, axis1=-2, axis2=-1)
+    if np.__version__ >= '2.0':
+        vg = np.asarray(data, dtype=np.float64)
+        np.diagonal(vg, axis1=-2, axis2=-1)
+    if hasattr(np, 'linalg'):
+        hg = np.asarray(data, dtype=np.float64)
+        np.trace(hg, axis1=-2, axis2=-1)
+    try:
+        tg = np.asarray(data, dtype=np.float64)
+        np.linalg.diagonal(tg)
+    except AttributeError:
+        fb = np.asarray(data, dtype=np.float64)
+        np.diagonal(fb, axis1=-2, axis2=-1)
+    return res1, res2, res3, fn
+";
+    assert!(check(rule, flow_and_compat).is_empty());
+
+    let scoped_negatives: &[(&str, &str)] = &[
+        (
+            "module_level",
+            "import numpy as np\nx = np.asarray([[[1, 2], [3, 4]]], dtype=np.float64)\nd = np.diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "class_body",
+            "import numpy as np\nclass C:\n    x = np.asarray([[[1, 2], [3, 4]]], dtype=np.float64)\n    d = np.diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "param_rebound",
+            "import numpy as np\ndef f(x):\n    x = np.asarray(x, dtype=np.float64)\n    return np.diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "later_rebind_local",
+            "import numpy as np\ndef f(data):\n    x = np.asarray(data, dtype=np.float64)\n    d = np.diagonal(x, axis1=-2, axis2=-1)\n    x = data\n    return d\n",
+        ),
+        (
+            "nonlocal_write",
+            "import numpy as np\ndef f(data):\n    x = np.asarray(data, dtype=np.float64)\n    d = np.diagonal(x, axis1=-2, axis2=-1)\n    def mutate():\n        nonlocal x\n        x = data\n    return d, mutate\n",
+        ),
+        (
+            "global_operand",
+            "import numpy as np\ndef f(data):\n    global x\n    x = np.asarray(data, dtype=np.float64)\n    return np.diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "different_module_bindings",
+            "import numpy as np\nimport numpy as np2\ndef f(data):\n    x = np.asarray(data, dtype=np.float64)\n    return np2.diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "from_import_direct",
+            "from numpy import asarray, diagonal, float64\ndef f(data):\n    x = asarray(data, dtype=float64)\n    return diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "from_import_float64",
+            "import numpy as np\nfrom numpy import float64\ndef f(data):\n    x = np.asarray(data, dtype=float64)\n    return np.diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "relative_import",
+            "import numpy\nfrom . import numpy as np\ndef f(data):\n    x = np.asarray(data, dtype=np.float64)\n    return np.diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "shadowed_float_dtype",
+            "import numpy as np\ndef f(data, float):\n    x = np.asarray(data, dtype=float)\n    return np.diagonal(x, axis1=-2, axis2=-1)\n",
+        ),
+        (
+            "nested_fn_outer_operand",
+            "import numpy as np\ndef f(data):\n    x = np.asarray(data, dtype=np.float64)\n    def inner():\n        return np.diagonal(x, axis1=-2, axis2=-1)\n    return inner\n",
+        ),
+    ];
+    for (label, src) in scoped_negatives {
+        let hits = check(rule, src);
+        assert!(hits.is_empty(), "unexpected hit in `{label}`: {hits:?}");
+    }
+}
+
+#[test]
+fn linalg_matrix_diagonal_trace_controls() {
+    let rule = "linalg-matrix-diagonal-trace";
+    let positive_fn = "\
+def matrices():
+    x = np.asarray([[[1, 2], [3, 4]]], dtype=np.float64)
+    return np.diagonal(x, axis1=-2, axis2=-1)
+";
+    let control_modules: &[(&str, String)] = &[
+        (
+            "wildcard_positive",
+            format!("import numpy as np\nfrom m import *\n{positive_fn}"),
+        ),
+        (
+            "param_np",
+            "import numpy as np\ndef f(np, data):\n    x = np.asarray(data, dtype=np.float64)\n    return np.diagonal(x, axis1=-2, axis2=-1)\n".into(),
+        ),
+        (
+            "competing_import",
+            format!("import numpy as np\nif flag:\n    import other as np\n{positive_fn}"),
+        ),
+        (
+            "later_rebound_np",
+            format!("import numpy as np\n{positive_fn}\nnp = other\n"),
+        ),
+        (
+            "global_writer_np",
+            format!("import numpy as np\n{positive_fn}\ndef change():\n    global np\n    np = other\n"),
+        ),
+        (
+            "stdlib_user_proxy_descriptor_subclass",
+            "\
+import numpy as np
+class Other:
+    def diagonal(self, *args, **kwargs): return 2
+    trace = diagonal
+class Derived(Other):
+    def diagonal(self, *args, **kwargs): return -2
+    trace = diagonal
+class Proxy:
+    def __getattr__(self, key): return getattr(Derived(), key)
+class Conditional:
+    def __get__(self, instance, owner): raise AttributeError
+class WithDescriptor(Other):
+    diagonal = trace = Conditional()
+class Sub(np.ndarray):
+    def __array_function__(self, func, types, args, kwargs): return 42
+s = {1} | {2}
+f = frozenset({1}) & {1}
+ok = 0 == bits & 1 == 0
+obj = Derived()
+obj.diagonal(s, axis1=-2, axis2=-1)
+obj.trace(f, axis1=-2, axis2=-1)
+proxy = Proxy()
+proxy.trace(bits, axis1=-2, axis2=-1)
+x = np.zeros((2, 2), dtype=np.float64).view(Sub)
+np.diagonal(x, axis1=-2, axis2=-1)
+np.trace(x, axis1=-2, axis2=-1)
+np.trace(proxy, axis1=-2, axis2=-1)
+WithDescriptor().trace(x, axis1=-2, axis2=-1)
+".into(),
+        ),
+        (
+            "control_builtin_shadow",
+            "\
+import numpy as np
+float = int = set = frozenset = arbitrary
+def f():
+    x = np.array([1, 2], dtype=int)
+    return np.trace(x, axis1=-2, axis2=-1), np.diagonal(x, axis1=-2, axis2=-1)
+".into(),
+        ),
+        (
+            "control_mixed_branch",
+            "\
+import numpy as np
+def f(branch, unknown):
+    x = np.asarray([[[1, 2], [3, 4]]], dtype=np.float64)
+    if branch:
+        x = unknown
+    return np.trace(x, axis1=-2, axis2=-1), np.diagonal(x, axis1=-2, axis2=-1)
+".into(),
+        ),
+    ];
+    for (label, src) in control_modules {
+        let hits = check(rule, src);
+        assert!(hits.is_empty(), "unexpected hit in `{label}`: {hits:?}");
+    }
+}

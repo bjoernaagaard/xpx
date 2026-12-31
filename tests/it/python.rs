@@ -1148,6 +1148,76 @@ fn record_without_namedtuple() {
 }
 
 #[test]
+fn record_without_namedtuple_preserves_pydantic_validation() {
+    let rule = "record-without-namedtuple";
+    for decorators in [
+        "import pydantic.dataclasses\n@pydantic.dataclasses.dataclass(frozen=True)",
+        "from pydantic.dataclasses import dataclass\n@dataclass(frozen=True)",
+        "from pydantic import dataclasses\n@dataclasses.dataclass(frozen=True)",
+        "from pydantic.dataclasses import dataclass as pdc\n@pdc(frozen=True)",
+        // A different decorator can supply the frozen match, in either order.
+        "import attrs\nfrom pydantic.dataclasses import dataclass as pdc\n@attrs.frozen\n@pdc()",
+        "import attrs\nimport pydantic.dataclasses as pd\n@pd.dataclass()\n@attrs.frozen",
+    ] {
+        let source = format!("{decorators}\nclass Record:\n    value: int\n");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+        assert_eq!(fixed(rule, &source), source);
+    }
+
+    let inherited = r"from dataclasses import dataclass
+from pydantic.dataclasses import dataclass as pdc
+
+@pdc(frozen=True)
+class Base:
+    value: int
+
+@dataclass(frozen=True)
+class Derived(Base):
+    value: int = 0
+";
+    assert_eq!(marked(rule, inherited), [""; 0]);
+
+    let bare_stacked = "\
+from dataclasses import dataclass
+import pydantic.dataclasses
+
+@dataclass(frozen=True)
+@pydantic.dataclasses.dataclass
+class Stacked:
+    value: int
+";
+    assert_eq!(marked(rule, bare_stacked), [""; 0]);
+}
+
+#[test]
+fn record_without_namedtuple_requires_an_exact_unambiguous_pydantic_import() {
+    let rule = "record-without-namedtuple";
+    let record = "class Record:\n    value: int";
+    for imports in [
+        "from pydantic.v1.dataclasses import dataclass",
+        "from pydantic.dataclasses import dataclass\nfrom compat import *",
+        "from dataclasses import dataclass\nfrom pydantic.dataclasses import dataclass",
+        "from pydantic.dataclasses import dataclass\ndataclass = other",
+    ] {
+        let source = format!("{imports}\n@dataclass(frozen=True)\n{record}\n");
+        assert_eq!(marked(rule, &source), [record], "{source}");
+    }
+    let local = "from pydantic.dataclasses import dataclass\ndef build(dataclass):\n    @dataclass(frozen=True)\n    class Local:\n        value: int\n";
+    assert_eq!(marked(rule, local), ["class Local:\n        value: int"]);
+
+    for decorator in [
+        "from dataclasses import dataclass\n@dataclass(frozen=True)",
+        "import attrs\n@attrs.frozen",
+    ] {
+        let source = format!("import pydantic.dataclasses\n{decorator}\n{record}\n");
+        assert_eq!(marked(rule, &source), [record]);
+        let result = xpx::check_source(&source, Path::new("example.py"), &rules(rule));
+        assert_eq!(apply_fixes(&source, &result.diagnostics, false).1, 0);
+        assert!(fixed(rule, &source).contains("class Record(NamedTuple):"));
+    }
+}
+
+#[test]
 fn multiline_attribute_fallback() {
     let source = "answer = (item\n    .value) if hasattr(item, 'value') else item.old";
     assert_eq!(fixed("hasattr-probe", source), "answer = item.value");
@@ -1197,60 +1267,111 @@ fn vague_module_name() {
 }
 
 #[test]
-fn wildcard_import() {
-    let rule = "wildcard-import";
-    let before = "from billing.models import *\n\nx = Order()\ny = Invoice()\n";
-    let after = "from billing.models import Invoice, Order\n\nx = Order()\ny = Invoice()\n";
-    assert_eq!(marked(rule, before), ["from billing.models import *"]);
-    assert_eq!(marked(rule, after), [""; 0]);
-    assert_eq!(fixed(rule, before), after);
-
-    // NumPy star import is handled by numpy/numpy-import-alias, not python/wildcard-import.
-    assert_eq!(marked(rule, "from numpy import *\n"), [""; 0]);
-
-    // Relative star imports are flagged.
-    assert_eq!(
-        marked(rule, "from .models import *\n"),
-        ["from .models import *"]
+fn wildcard_import_rule_retired() {
+    assert!(
+        xpx::registry::all_rules()
+            .iter()
+            .all(|rule| rule.id != "python/wildcard-import")
     );
-
-    // Multiple star imports withhold autofix.
-    let multi = "from a import *\nfrom b import *\nx = Foo()\n";
-    let res = xpx::check_source(multi, Path::new("example.py"), &rules(rule));
-    assert_eq!(res.diagnostics.len(), 2);
-    assert!(res.diagnostics.iter().all(|d| d.fix.is_none()));
+    for selector in ["python/wildcard-import", "wildcard-import"] {
+        assert!(RuleSet::from_selectors(&[selector.to_owned()], &[]).is_err());
+        assert!(RuleSet::from_selectors(&[], &[selector.to_owned()]).is_err());
+    }
 }
 
 #[test]
 fn test_suppressed_health_check() {
     let rule_set = rules("test-suppressed-health-check");
-    let test_file = Path::new("tests/test_sample.py");
-    for src in [
-        "@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])\ndef test_a(): pass\n",
-        "@settings(deadline=None, suppress_health_check=[hypothesis.HealthCheck.differing_executors])\ndef test_b(): pass\n",
-        "@settings(suppress_health_check=list(HealthCheck))\ndef test_c(): pass\n",
-        "@settings(suppress_health_check=HealthCheck.all())\ndef test_d(): pass\n",
+    let path = Path::new("tests/test_sample.py");
+    let source = "import hypothesis as h
+from hypothesis import HealthCheck as HC, settings as cfg
+@cfg(deadline=None, suppress_health_check=[HC.function_scoped_fixture], max_examples=10)
+def test_a(): pass
+h.settings(suppress_health_check=(h.HealthCheck.differing_executors,))
+cfg(suppress_health_check={HC.differing_executors, HC.function_scoped_fixture})
+cfg(suppress_health_check=[HC.function_scoped_fixture, HC.too_slow])
+";
+    let result = xpx::check_source(source, path, &rule_set);
+    assert_eq!(result.diagnostics.len(), 4);
+    let range = result.diagnostics[0].range;
+    assert_eq!(
+        &source[usize::from(range.start())..usize::from(range.end())],
+        "suppress_health_check=[HC.function_scoped_fixture]"
+    );
+    assert_eq!(
+        apply_fixes(source, &result.diagnostics, false),
+        (source.to_owned(), 0)
+    );
+    let (out, applied) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(applied, 3);
+    assert_eq!(
+        out,
+        "import hypothesis as h
+from hypothesis import HealthCheck as HC, settings as cfg
+@cfg(deadline=None, max_examples=10)
+def test_a(): pass
+h.settings()
+cfg()
+cfg(suppress_health_check=[HC.function_scoped_fixture, HC.too_slow])
+"
+    );
+    let remaining = xpx::check_source(&out, path, &rule_set);
+    assert_eq!(remaining.diagnostics.len(), 1);
+    assert_eq!(apply_fixes(&out, &remaining.diagnostics, true).1, 0);
+    assert!(
+        xpx::check_source(source, Path::new("app.py"), &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn suppressed_health_check_warns_without_removing_other_checks() {
+    let rule_set = rules("test-suppressed-health-check");
+    for args in [
+        "suppress_health_check=list(HC)",
+        "suppress_health_check=HC.all()",
+        "suppress_health_check=[HC.differing_executors, *others]",
+        "suppress_health_check=(unknown, HC.function_scoped_fixture)",
+        "suppress_health_check=[HC.function_scoped_fixture, # reason\n]",
+        "*args, suppress_health_check=[HC.function_scoped_fixture]",
+        "suppress_health_check=[HC.function_scoped_fixture], **kwargs",
     ] {
-        let res = xpx::check_source(src, test_file, &rule_set);
-        assert_eq!(res.diagnostics.len(), 1, "{src}");
-        let (out, applied) = apply_fixes(src, &res.diagnostics, true);
-        assert_eq!(applied, 1, "{src}");
-        assert!(!out.contains("suppress_health_check"), "{out}");
+        let source =
+            format!("from hypothesis import HealthCheck as HC, settings\nsettings({args})\n");
+        let result = xpx::check_source(&source, Path::new("test_config.py"), &rule_set);
+        assert_eq!(result.diagnostics.len(), 1, "{source}");
+        assert!(result.diagnostics[0].fix.is_none(), "{source}");
     }
-    // Non-correctness health checks and non-test paths are ignored.
-    let ok = "@settings(suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])\ndef test_ok(): pass\n";
-    assert!(
-        xpx::check_source(ok, test_file, &rule_set)
-            .diagnostics
-            .is_empty()
-    );
-    let non_test =
-        "@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])\ndef f(): pass\n";
-    assert!(
-        xpx::check_source(non_test, Path::new("app.py"), &rule_set)
-            .diagnostics
-            .is_empty()
-    );
+}
+
+#[test]
+fn suppressed_health_check_ignores_unrelated_and_ambiguous_calls() {
+    let rule_set = rules("test-suppressed-health-check");
+    for body in [
+        "configure(suppress_health_check=[HealthCheck.differing_executors])",
+        "class HealthCheck: function_scoped_fixture = 'custom'\nsettings(suppress_health_check=[HealthCheck.function_scoped_fixture])",
+        "def f(settings): settings(suppress_health_check=[HealthCheck.differing_executors])",
+        "settings = configure\nsettings(suppress_health_check=[HealthCheck.differing_executors])",
+        "from compat import *\nsettings(suppress_health_check=list(HealthCheck))",
+        "def f(list): settings(suppress_health_check=list(HealthCheck))",
+        "def change():\n    global list\n    list = custom\ndef test(): settings(suppress_health_check=list(HealthCheck))",
+        "from compat import *\ndef test():\n    from hypothesis import HealthCheck, settings\n    settings(suppress_health_check=list(HealthCheck))",
+        "settings(suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])",
+        "settings(suppress_health_check=checks)",
+        "settings(suppress_health_check=[HealthCheck.differing_executors] if flag else [])",
+        "settings(suppress_health_check=frozenset({HealthCheck.differing_executors}))",
+        "settings(suppress_health_check={HealthCheck.differing_executors: True})",
+        "settings(suppress_health_check=[HealthCheck.differing_executors | mask])",
+        "settings(suppress_health_check=[HealthCheck.all()])",
+        "settings(suppress_health_check=HealthCheck.all(1))",
+        "settings(suppress_health_check=list(*HealthCheck))",
+    ] {
+        let source = format!("from hypothesis import HealthCheck, settings\n{body}\n");
+        let result = xpx::check_source(&source, Path::new("test_config.py"), &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert!(result.diagnostics.is_empty(), "{source}");
+    }
 }
 
 #[test]
@@ -1333,6 +1454,122 @@ fn test_skip() {
             .diagnostics
             .is_empty()
     );
+}
+
+#[test]
+fn test_skip_resolves_marker_aliases_and_limits_unsafe_edits() {
+    let rule_set = rules("test-skip");
+    let path = Path::new("test_aliases.py");
+    for (source, span, expected) in [
+        (
+            "import pytest as pt\n@pt.mark.skip(reason='wip')  # keep\ndef test_a(): pass\n",
+            "@pt.mark.skip(reason='wip')",
+            "import pytest as pt\n  # keep\ndef test_a(): pass\n",
+        ),
+        (
+            "from pytest import mark as m\n@m.skip\nclass TestA: pass\n",
+            "@m.skip",
+            "from pytest import mark as m\nclass TestA: pass\n",
+        ),
+        (
+            "import unittest as ut\n@ut.skip('wip')\ndef test_a(): pass\n",
+            "@ut.skip('wip')",
+            "import unittest as ut\ndef test_a(): pass\n",
+        ),
+        (
+            "import pytest as pt\n@pt.mark.xfail(reason='wip', strict=False)\ndef test_a(): pass\n",
+            "pt.mark.xfail(reason='wip', strict=False)",
+            "import pytest as pt\n@pt.mark.xfail(reason='wip', strict=True)\ndef test_a(): pass\n",
+        ),
+        (
+            "from pytest import mark as m\nm.xfail(strict=(False))\n",
+            "m.xfail(strict=(False))",
+            "from pytest import mark as m\nm.xfail(strict=(True))\n",
+        ),
+        (
+            "mark.xfail(strict=False)",
+            "mark.xfail(strict=False)",
+            "mark.xfail(strict=True)",
+        ),
+    ] {
+        let result = xpx::check_source(source, path, &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert_eq!(result.diagnostics.len(), 1, "{source}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(&source[diagnostic.range], span);
+        if span.contains("xfail") {
+            assert_eq!(
+                diagnostic.message,
+                "With strict=False an unexpected pass does not fail the run. Use strict=True to catch it."
+            );
+        }
+        assert_eq!(
+            apply_fixes(source, &result.diagnostics, false),
+            (source.to_owned(), 0)
+        );
+        assert_eq!(
+            apply_fixes(source, &result.diagnostics, true),
+            (expected.to_owned(), 1)
+        );
+        let after = xpx::check_source(expected, path, &rule_set);
+        assert!(after.syntax_error.is_none(), "{expected}");
+        assert!(after.diagnostics.is_empty(), "{expected}");
+        assert!(marked("test-skip", source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn test_skip_reports_marker_loads_without_edits() {
+    let source = "import pytest as pt
+from pytest import mark as m
+pytestmark = pt.mark.skip(reason='all')
+pt.param(1, marks=m.skip)
+m.skip = replacement
+del m.skip
+";
+    let result = xpx::check_source(source, Path::new("conftest.py"), &rules("test-skip"));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[d.range])
+        .collect();
+    assert_eq!(spans, ["pt.mark.skip", "m.skip"]);
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+}
+
+#[test]
+fn test_skip_ignores_lookalikes_and_ambiguous_origins() {
+    let rule_set = rules("test-skip");
+    let path = Path::new("test_marks.py");
+    for source in [
+        "import pytest as pt
+class LocalMarks:
+    def skip(self, fn): return fn
+    def xfail(self, *, strict): return strict
+mark = LocalMarks()
+@mark.skip
+def test_local(): assert mark.xfail(strict=False) is False
+",
+        "from pytest import mark\ndef f(mark):\n    @mark.skip\n    def test_a(): pass\n    return mark.xfail(strict=False)",
+        "import pytest\npytest = local\npytest.mark.skip\npytest.mark.xfail(strict=False)",
+        "import unittest\nunittest = local\n@unittest.skip('wip')\ndef test_b(): pass",
+        "from other import mark\nmark.skip\nmark.xfail(strict=False)",
+        "def setup_module():\n    global mark\n    mark = local\ndef test_a(): mark.xfail(strict=False)",
+        "from pytest import mark\ndel mark\nmark.xfail(strict=False)",
+        "mark = local\nclass TestA:\n    if condition: from pytest import mark\n    @mark.skip\n    def test_a(self): pass",
+        "from other import mark\nfrom pytest import mark\nmark.skip\nmark.xfail(strict=False)",
+        "from compat import *\nmark.skip\npytest.mark.xfail(strict=False)\nunittest.skip",
+        "import pytest\nfrom compat import *\n@pytest.mark.skip\ndef test_a(): pytest.mark.xfail(strict=False)",
+        "import pytest\nfrom pytest import skip, xfail\nskip('wip')\nxfail(strict=False)\npytest.xfail(strict=False)",
+        "import unittest\nunittest.xfail(strict=False)\nother.xfail(strict=False)\nother.mark.xfail(strict=False)",
+        "import pytest\nmarks = pytest.mark\nmarks.skip\nmarks.xfail(strict=False)",
+        "from pytest import mark\nmark.skipif(True)\nmark.xfail(strict=flag)\nmark.xfail(strict=0)",
+    ] {
+        let result = xpx::check_source(source, path, &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert!(result.diagnostics.is_empty(), "{source}");
+    }
 }
 
 #[test]
@@ -2229,6 +2466,341 @@ fn tuple_concat_in_loop_rejects_other_writes_and_observers() {
         "def f(xs):\n    global out\n    out = ()\n    for x in xs:\n        out += (x,)\n",
         "def f(xs):\n    out = ()\n    def inner():\n        nonlocal out\n        out = ()\n        for x in xs:\n            out += (x,)\n",
         "def f(xs):\n    out = ()\n    for x in xs:\n        out += (x,)\n    def clear():\n        nonlocal out\n        out = ()\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn exp_minus_one_reports_both_polarities_without_autofix() {
+    let rule = "exp-minus-one";
+    let source = "\
+import math
+import math as m
+from math import exp
+from math import exp as m_exp
+
+def cases(x: float, half_life: float) -> tuple[float, ...]:
+    y: float = math.exp(x) - 1.0
+    return (
+        y,
+        1 - math.exp(-math.log(2.0) / half_life),
+        m.exp(x) - 1,
+        1.0 - m.exp(-x),
+        exp(x) - 0x1,
+        1e0 - m_exp(x),
+        float(f\"{x=} {math.exp(x) - 1.:.3g}\"),
+    )
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "math.exp(x) - 1.0",
+            "1 - math.exp(-math.log(2.0) / half_life)",
+            "m.exp(x) - 1",
+            "1.0 - m.exp(-x)",
+            "exp(x) - 0x1",
+            "1e0 - m_exp(x)",
+            "math.exp(x) - 1.",
+        ]
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == xpx::registry::Severity::Info && d.fix.is_none())
+    );
+    assert_eq!(
+        result.diagnostics[0].message,
+        "For exponents near zero, `exp(x) - 1` can lose precision. Use `math.expm1(x)` with the same argument if rounding and the sign of zero may change."
+    );
+    assert_eq!(
+        result.diagnostics[1].message,
+        "For exponents near zero, `1 - exp(x)` can lose precision. Use `(-math.expm1(x))` with the same argument if rounding and the sign of zero may change."
+    );
+    assert_eq!(result.diagnostics[2].message, result.diagnostics[0].message);
+    assert_eq!(result.diagnostics[3].message, result.diagnostics[1].message);
+    assert_eq!(
+        result.diagnostics[4].message,
+        "For exponents near zero, `exp(x) - 1` can lose precision. Use `math.expm1(x)` with the same argument if rounding and the sign of zero may change. Import `expm1` from `math` if needed."
+    );
+    assert_eq!(
+        result.diagnostics[5].message,
+        "For exponents near zero, `1 - exp(x)` can lose precision. Use `(-math.expm1(x))` with the same argument if rounding and the sign of zero may change. Import `expm1` from `math` if needed."
+    );
+    assert_eq!(result.diagnostics[6].message, result.diagnostics[0].message);
+    let summary = xpx::registry::all_rules()
+        .iter()
+        .find(|r| r.id == "python/exp-minus-one")
+        .unwrap()
+        .summary;
+    assert!(summary.contains("-math.expm1(x)"), "{summary}");
+
+    assert_eq!(
+        marked(
+            rule,
+            "import math\nclass C:\n    def f(self, x):\n        return math.exp(x) - 1\n"
+        ),
+        ["math.exp(x) - 1"]
+    );
+
+    let (safe_out, safe_applied) = apply_fixes(source, &result.diagnostics, false);
+    let (unsafe_out, unsafe_applied) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(safe_applied, 0);
+    assert_eq!(unsafe_applied, 0);
+    assert_eq!(safe_out, source);
+    assert_eq!(unsafe_out, source);
+}
+
+#[test]
+fn exp_minus_one_and_elapsed_sub_rules_gate_independently() {
+    let source = "\
+import math
+import time
+
+def work(x: float) -> tuple[float, float]:
+    start = time.time()
+    delta = math.exp(x) - 1
+    return time.time() - start, delta
+";
+    let only_exp = rules("exp-minus-one");
+    let only_elapsed = rules("elapsed-without-perf-counter");
+    let both = RuleSet::from_selectors(
+        &[
+            "python/exp-minus-one".to_owned(),
+            "python/elapsed-without-perf-counter".to_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+
+    let ids = |set: &RuleSet| -> Vec<&'static str> {
+        let res = xpx::check_source(source, Path::new("example.py"), set);
+        assert!(res.syntax_error.is_none());
+        res.diagnostics.iter().map(|d| d.rule.id).collect()
+    };
+    assert_eq!(ids(&only_exp), ["python/exp-minus-one"]);
+    assert_eq!(ids(&only_elapsed), ["python/elapsed-without-perf-counter"]);
+    assert_eq!(
+        ids(&both),
+        [
+            "python/exp-minus-one",
+            "python/elapsed-without-perf-counter",
+        ]
+    );
+}
+
+#[test]
+fn exp_minus_one_stays_silent_on_adversarial_and_control_modules() {
+    let rule = "exp-minus-one";
+    let pre = "import math\nimport warnings\nimport numpy as np\n";
+    for body in [
+        "def f(bits, a, d):\n    import cmath\n    return {1, 2} - {1}, frozenset({1}) - frozenset(), (bits | 1) - 1, np.exp(a) - 1, cmath.exp(a) - 1, d.exp() - 1\n",
+        "class Sub:\n    def __sub__(self, other): return 0\n    def __rsub__(self, other): return 0\ndef f(x):\n    return Sub() - 1, 1 - Sub()\n",
+        "class Base:\n    def exp(self, x): return x\nclass Child(Base):\n    def exp(self, x): return 42\nclass Proxy:\n    def __getattr__(self, key): return getattr(math, key)\ndef f(x):\n    p = Proxy()\n    return Base().exp(x) - 1, 1 - Child().exp(x), Proxy().exp(x) - 1, p.exp(x) - 1\n",
+        "from m import *\ndef f(x): return math.exp(x) - 1\n",
+        "from math import exp\nfrom m import *\ndef f(x): return exp(x) - 1\n",
+        "def f(math, x): return math.exp(x) - 1\n",
+        "from math import exp\ndef f(exp, x): return exp(x) - 1\n",
+        "def f(x):\n    y = math.exp(x) - 1\n    math = object()\n    return y\n",
+        "def f(x): return 1 - math.exp(x)\ndef change(other):\n    global math\n    math = other\n",
+        "def outer(x):\n    import math\n    def inner(other):\n        nonlocal math\n        math = other\n    return math.exp(x) - 1\n",
+        "def f(flag, x):\n    if flag:\n        import math\n    else:\n        import cmath as math\n    return math.exp(x) - 1\n",
+        "try:\n    from math import exp\nexcept ImportError:\n    def exp(x): return x\ndef f(x): return exp(x) - 1\n",
+        "def f[math](x): return math.exp(x) - 1\n",
+        "from math import exp\ndef f[exp](x): return exp(x) - 1\n",
+        "def f[*math](x): return math.exp(x) - 1\n",
+        "def f[**math](x): return math.exp(x) - 1\n",
+        "class C[math]:\n    v = math.exp(x) - 1\n",
+        "def f(x, xs, float):\n    return (\n        math.exp(x) - True,\n        math.exp(x) - 1j,\n        math.exp(x) - 2,\n        math.exp(x) - float(1),\n        math.exp(x) - (+1),\n        math.exp(x) - (1 + 0),\n        -math.exp(x) - 1,\n        math.exp(*xs) - 1,\n        math.exp(x=x) - 1,\n        math.exp(x, **xs) - 1,\n        math.exp() - 1,\n        math.exp(x, 2) - 1,\n        math.exp(-2) - 1,\n        math.exp(2) - 1,\n        math.exp(+0.5) - 1,\n        1 - math.exp(-0.0),\n        math.log(1 + x),\n    )\n",
+        "def f(x: Foo[math.exp(y) - 1]) -> Bar[1 - math.exp(y)]:\n    z: Annotated[float, math.exp(y) - 1] = 0.0\n    return z\n",
+        "type Alias = Foo[math.exp(x) - 1]\ndef f[T: Foo[math.exp(x) - 1]](a: T): return a\n",
+        "def f(x):\n    return t\"{math.exp(x) - 1}\", t\"{1 - math.exp(x)}\", f\"{math.exp(x) - 1=}\", f\"{g(1 - math.exp(x))=}\", f\"{x:{math.exp(x) - 1=}}\"\n",
+    ] {
+        let source = format!("{pre}{body}");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for source in [
+        "def f(x): return math.exp(x) - 1\n",
+        "def f(x): return exp(x) - 1\n",
+        "from . import math\ndef f(x): return math.exp(x) - 1\n",
+        "math = object()\nclass C:\n    if flag:\n        import math\n    v = math.exp(x) - 1\n",
+        "from __future__ import annotations\nimport math\nx: Foo[math.exp(y) - 1]\n",
+        "import math as __m\nimport cmath as _C__m\nclass C:\n    def f(self, x):\n        return __m.exp(x) - 1\n",
+        "from math import exp as __exp\nfrom cmath import exp as _C__exp\nclass C:\n    def f(self, x):\n        return 1 - __exp(x)\n",
+        "import math as __m\nclass C:\n    v = __m.exp(x) - 1\n    def g(self, xs):\n        return [__m.exp(v) - 1 for v in xs]\n",
+        "if flag:\n    from math import exp\n    y = exp(x) - 1\n",
+        "def f(flag, x):\n    if flag:\n        import math\n        return math.exp(x) - 1\n    return 0.0\n",
+        "try:\n    import math\nexcept ImportError:\n    pass\ny = math.exp(x) - 1\n",
+        "math: object\nif flag:\n    import math\ny = math.exp(x) - 1\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn catch_warnings_action_reports_exact_spans_and_messages_without_autofix() {
+    let rule = "catch-warnings-action";
+    let source = "\
+import warnings
+import warnings as w
+from warnings import catch_warnings, simplefilter
+from warnings import catch_warnings as cw, simplefilter as sf
+
+with warnings.catch_warnings():
+    warnings.simplefilter(\"ignore\", UserWarning)  # trailing comment
+    warnings.warn(\"module\", stacklevel=2)
+
+def capture() -> int:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter(\"always\")
+        warnings.warn(\"example\", stacklevel=2)
+        return len(caught)
+
+def direct_and_nested() -> None:
+    with catch_warnings(record=False) as outer:
+        simplefilter(\"default\", FutureWarning)
+        with cw():
+            sf(\"error\", ResourceWarning)
+            warnings.simplefilter(\"ignore\")
+            warnings.warn(\"nested\", stacklevel=2)
+        assert outer is None
+
+class Service:
+    def check(self) -> None:
+        with w.catch_warnings(record=True) as recorded:
+            w.simplefilter(\"always\")
+            warnings.warn(\"method\", stacklevel=2)
+            assert recorded is not None
+
+def loop_without_target() -> None:
+    for _ in range(2):
+        with warnings.catch_warnings():
+            warnings.simplefilter(\"ignore\")
+            warnings.warn(\"loop\", stacklevel=2)
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "warnings.simplefilter(\"ignore\", UserWarning)",
+            "warnings.simplefilter(\"always\")",
+            "simplefilter(\"default\", FutureWarning)",
+            "sf(\"error\", ResourceWarning)",
+            "w.simplefilter(\"always\")",
+            "warnings.simplefilter(\"ignore\")",
+        ]
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == xpx::registry::Severity::Info && d.fix.is_none())
+    );
+    assert_eq!(
+        result.diagnostics[0].message,
+        "On Python 3.11+, pass `action=\"ignore\", category=UserWarning` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+    assert_eq!(
+        result.diagnostics[1].message,
+        "On Python 3.11+, pass `action=\"always\"` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+    assert_eq!(
+        result.diagnostics[2].message,
+        "On Python 3.11+, pass `action=\"default\", category=FutureWarning` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+    assert_eq!(
+        result.diagnostics[3].message,
+        "On Python 3.11+, pass `action=\"error\", category=ResourceWarning` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+    assert_eq!(result.diagnostics[4].message, result.diagnostics[1].message);
+    assert_eq!(
+        result.diagnostics[5].message,
+        "On Python 3.11+, pass `action=\"ignore\"` to `catch_warnings` and remove this `simplefilter` call. Keep any `record` setting and `as` target."
+    );
+
+    let (safe_out, safe_applied) = apply_fixes(source, &result.diagnostics, false);
+    let (unsafe_out, unsafe_applied) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(safe_applied, 0);
+    assert_eq!(unsafe_applied, 0);
+    assert_eq!(safe_out, source);
+    assert_eq!(unsafe_out, source);
+}
+
+#[test]
+fn catch_warnings_action_stays_silent_on_adversarial_and_control_modules() {
+    let rule = "catch-warnings-action";
+    let pre = "import warnings\nimport math\nimport numpy as np\n";
+    for body in [
+        // Unrelated stdlib/user types, sets, frozensets, bitmasks, custom simplefilter methods.
+        "class Filter:\n    def simplefilter(self, action): return action\ndef f(bits, obj):\n    return {1, 2} - {1}, frozenset({1}) - frozenset(), bits & 1, (bits | 1) - 1, {'a': 1}, Filter().simplefilter('always'), obj.simplefilter('ignore')\n",
+        "class Filter:\n    def simplefilter(self, action): return action\ndef f():\n    flt = Filter()\n    with warnings.catch_warnings():\n        flt.simplefilter('always')\n        run()\n",
+        // Subclass overriding __enter__.
+        "class Custom(warnings.catch_warnings):\n    def __enter__(self): return self\n    def __exit__(self, *args): return True\ndef f():\n    with Custom() as current:\n        warnings.simplefilter('always')\n        run(current)\n",
+        // Proxy category and conditional descriptors.
+        "class Proxy:\n    def __getattr__(self, key): return UserWarning\ndef f(lookup):\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', Proxy().category)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', lookup.category)\n        run()\n",
+        "class Desc:\n    def __get__(self, inst, owner): return UserWarning\nclass Holder:\n    cat = Desc()\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', Holder().cat)\n        run()\n",
+        // Star imports, shadowed parameters, external global/nonlocal rebinding, rebound from-imports, shadowed categories.
+        "from m import *\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('error')\n        run()\n",
+        "from m import *\ndef f():\n    import warnings\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore')\n        run()\n",
+        "from m import *\ndef f():\n    import warnings\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
+        "def f(warnings):\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "def f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\ndef change(other):\n    global warnings\n    warnings = other\n",
+        "from warnings import catch_warnings, simplefilter\nsimplefilter = custom_filter\ndef f():\n    with catch_warnings():\n        simplefilter('always')\n        run()\n",
+        "from warnings import catch_warnings, simplefilter\nfrom other import simplefilter\ndef f():\n    with catch_warnings():\n        simplefilter('always')\n        run()\n",
+        "from warnings import simplefilter\ndel simplefilter\ndef f():\n    with warnings.catch_warnings():\n        simplefilter('always')\n        run()\n",
+        "def f(UserWarning):\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
+        "UserWarning = CustomWarning\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
+        "def f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\ndef change(other):\n    global UserWarning\n    UserWarning = other\n",
+        "def f[UserWarning]():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning)\n        run()\n",
+        "def f[warnings]():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "class C[warnings]:\n    def m(self):\n        with warnings.catch_warnings():\n            warnings.simplefilter('always')\n            run()\n",
+        "class C[FutureWarning]:\n    def m(self):\n        with warnings.catch_warnings():\n            warnings.simplefilter('ignore', FutureWarning)\n            run()\n",
+        // Class bodies.
+        "class C:\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore')\n        x = run()\n",
+        // Multiple managers, async with, unsafe/reused/module/global/nonlocal/colliding targets.
+        "def f(noisy):\n    with warnings.catch_warnings(), noisy():\n        warnings.simplefilter('always')\n        run()\n    with noisy(), warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "async def f():\n    async with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "def f(obj, items):\n    with warnings.catch_warnings() as obj.captured:\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings() as items[0]:\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings() as (a, b):\n        warnings.simplefilter('ignore')\n        run(a, b)\n",
+        "with warnings.catch_warnings(record=True) as caught:\n    warnings.simplefilter('always')\n    run(caught)\n",
+        "def f(caught):\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def f():\n    caught = None\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def f():\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def f():\n    for _ in range(2):\n        with warnings.catch_warnings(record=True) as caught:\n            warnings.simplefilter('always')\n            run(caught)\n",
+        "def f(cond):\n    while cond():\n        with warnings.catch_warnings(record=True) as caught:\n            warnings.simplefilter('ignore')\n            run(caught)\n",
+        "class C:\n    def probe(self, _C__w):\n        with warnings.catch_warnings(record=True) as __w:\n            warnings.simplefilter('ignore', ResourceWarning)\n            run(__w)\n",
+        "class C:\n    def probe(self, __w):\n        with warnings.catch_warnings(record=True) as _C__w:\n            warnings.simplefilter('ignore', ResourceWarning)\n            run(_C__w)\n",
+        "def f():\n    global caught\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n",
+        "def outer():\n    caught = None\n    def inner():\n        nonlocal caught\n        with warnings.catch_warnings(record=True) as caught:\n            warnings.simplefilter('always')\n            run(caught)\n",
+        "def outer():\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always')\n        run(caught)\n    def inner():\n        nonlocal caught\n        caught = []\n",
+        "def f():\n    with warnings.catch_warnings(record=True) as warnings:\n        warnings.simplefilter('always')\n        run()\n",
+        "def f():\n    with warnings.catch_warnings(record=True) as UserWarning:\n        warnings.simplefilter('always', UserWarning)\n        run()\n",
+        // Unsupported context call args and filter forms.
+        "def f(mock, flag, action, args, kwargs):\n    with warnings.catch_warnings(module=mock):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings(action='error'):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings(record=flag):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings(record=1):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings(record=True, action='ignore'):\n        warnings.simplefilter('always')\n        run()\n    with warnings.catch_warnings(**kwargs):\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings():\n        warnings.filterwarnings('ignore', message='partial')\n        run()\n    with warnings.catch_warnings():\n        run()\n        warnings.simplefilter('ignore')\n    with warnings.catch_warnings():\n        pass\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings():\n        'docstring'\n        warnings.simplefilter('ignore')\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore')\n    with warnings.catch_warnings():\n        warnings.simplefilter(action())\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('bad-action')\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('once')\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', CustomWarning)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', UserWarning, 10)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', lineno=0)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', append=True)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter(action='ignore')\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter(*args)\n        run()\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', **kwargs)\n        run()\n",
+    ] {
+        let source = format!("{pre}{body}");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for source in [
+        "def f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "from . import warnings\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "if flag:\n    import warnings\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n",
+        "import warnings as __w\nclass C:\n    def f(self):\n        with __w.catch_warnings():\n            __w.simplefilter('always')\n            run()\n",
+        "import warnings\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('always')\n        run()\n    import warnings\n",
+        "import builtins\nimport warnings\ndef f():\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', builtins.UserWarning)\n        run()\n",
     ] {
         assert!(marked(rule, source).is_empty(), "{source}");
     }

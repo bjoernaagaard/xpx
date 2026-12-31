@@ -31,11 +31,13 @@ mod per_value_scipy_call;
 mod ppf_of_complement;
 mod private_modules;
 mod query_per_point;
+mod redundant_sparse_array_wrapper;
 mod removed_in_scipy;
 mod removed_keyword;
 mod removed_members;
 mod rng_keyword;
 mod row_wise_spearman;
+mod single_use_frozen;
 mod solve_in_loop;
 mod sparse_inv_then_multiply;
 mod sparse_matrix_api;
@@ -87,10 +89,12 @@ pub const RULES: &[&RuleMeta] = &[
     &per_value_scipy_call::RULE,
     &ppf_of_complement::RULE,
     &query_per_point::RULE,
+    &redundant_sparse_array_wrapper::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
     &rng_keyword::RULE,
     &row_wise_spearman::RULE,
+    &single_use_frozen::RULE,
     &solve_in_loop::RULE,
     &sparse_inv_then_multiply::RULE,
     &sparse_matrix_api::RULE,
@@ -109,6 +113,11 @@ pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
         "scipy/legacy-signal",
         FixSafety::Unsafe,
         "freqz_sos requires SciPy 1.15+, so the fix is unsafe.",
+    ),
+    (
+        "scipy/rng-keyword",
+        FixSafety::None,
+        "Renaming seed=/random_state= to rng= changes Sobol and bootstrap streams for integer seeds and raises AttributeError when Sobol receives a RandomState, so no autofix is emitted.",
     ),
 ];
 
@@ -244,6 +253,13 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&removed_keyword::RULE) {
         removed_keyword::check(checker, call);
+    }
+    if let Expr::Attribute(attr) = &*call.func
+        && matches!(attr.attr.as_str(), "sf" | "ppf" | "var")
+        && let Expr::Call(frozen) = &*attr.value
+        && checker.is_rule_enabled(&single_use_frozen::RULE)
+    {
+        single_use_frozen::check(checker, call, attr, frozen);
     }
 }
 
@@ -467,8 +483,15 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         deprecated_argument::check(checker, call, module, member);
     }
     match *module {
-        "sparse" if checker.is_rule_enabled(&sparse_matrix_api::RULE) => {
-            sparse_matrix_api::check(checker, call, member);
+        "sparse" => {
+            if matches!(*member, "csr_array" | "csc_array")
+                && checker.is_rule_enabled(&redundant_sparse_array_wrapper::RULE)
+            {
+                redundant_sparse_array_wrapper::check(checker, call, member);
+            }
+            if checker.is_rule_enabled(&sparse_matrix_api::RULE) {
+                sparse_matrix_api::check(checker, call, member);
+            }
         }
         "signal" if checker.is_rule_enabled(&legacy_signal::RULE) => {
             legacy_signal::check(checker, call, member);

@@ -3563,86 +3563,14 @@ fn index_year_mask() {
 }
 
 #[test]
-fn inline_column_list() {
-    let rule = "inline-column-list";
-    let names = r#"output_columns = ["a", "b", "c"]"#;
-    for (before, after) in [
-        (r#"x = df[["a", "b", "c"]]"#, "x = df[output_columns]"),
-        (
-            r#"df.loc[df["a"] > 50, ["a", "b", "c"]] = 0"#,
-            r#"df.loc[df["a"] > 50, output_columns] = 0"#,
-        ),
-        (
-            r#"df.groupby(["a", "b", "c"])["d"].sum()"#,
-            r#"df.groupby(output_columns)["d"].sum()"#,
-        ),
-        (
-            r#"df.merge(other, on=["a", "b", "c"])"#,
-            "df.merge(other, on=output_columns)",
-        ),
-        (
-            r#"pd.read_csv(path, usecols=["a", "b", "c"])"#,
-            "pd.read_csv(path, usecols=output_columns)",
-        ),
-        (
-            r#"parts = [part[["a", "b", "c"]] for part in parts]"#,
-            "parts = [part[output_columns] for part in parts]",
-        ),
-    ] {
-        assert_fix(
-            rule,
-            before,
-            &format!("{names}\n{after}"),
-            "Give the list a name first",
-        );
-    }
-    assert_fix(
-        rule,
-        "def f(df, output_columns):\n    if df.empty:\n        return df[[\n            \"a\",  # key\n            \"b\",\n            \"c\",\n        ]]",
-        "def f(df, output_columns):\n    if df.empty:\n        output_columns_2 = [\n            \"a\",  # key\n            \"b\",\n            \"c\",\n        ]\n        return df[output_columns_2]",
-        "written inside the expression",
+fn inline_column_list_removed() {
+    assert!(
+        RuleSet::from_selectors(&["pandas/inline-column-list".to_string()], &[]).is_err(),
+        "pandas/inline-column-list should no longer be registered"
     );
-    for line in [
-        r#"df[[f"{x}_a", "b", "c"]]"#,
-        r#"if ready: x = df[["a", "b", "c"]]"#,
-        "class Report:\n    data = df[[\"a\", \"b\", \"c\"]]",
-        "class Report:\n    read = lambda self: df[[\"a\", \"b\", \"c\"]]",
-    ] {
-        assert_manual(rule, line);
-    }
-    for line in [
-        r#"df[["a", "b"]]"#,
-        r#"df[["a", "b", name]]"#,
-        r#"df[["a", "b", "c" "d"]]"#,
-        r#"["a", "b", "c"][0]"#,
-        r#"["a", "b", "c"][["a", "b", "c"]]"#,
-        r#"df["k"].isin(["a", "b", "c"])"#,
-        r#"g.agg(["sum", "mean", "max"])"#,
-        r#"pd.DataFrame(data, columns=["a", "b", "c"])"#,
-        r#"DataFrame(data, columns=["a", "b", "c"])"#,
-        r#"df.rename(names=["a", "b", "c"])"#,
-        r#"subprocess.run(["a", "b", "c"])"#,
-    ] {
-        assert_clean(rule, line);
-    }
-}
-
-#[test]
-fn inline_column_list_gives_each_list_its_own_name() {
-    let mut source = format!(
-        "{IMPORTS}x = df[[\"a\", \"b\", \"c\"]]\nwhile x[[\"d\", \"e\", \"f\"]].any():\n    x = df[[\"g\", \"h\", \"i\"]]\n"
-    );
-    for _ in 0..3 {
-        let diagnostics = check("inline-column-list", &source);
-        let (fixed, count) = apply_fixes(&source, &diagnostics, true);
-        assert_eq!(count, 1);
-        source = fixed;
-    }
-    assert_eq!(
-        source,
-        format!(
-            "{IMPORTS}output_columns = [\"a\", \"b\", \"c\"]\nx = df[output_columns]\noutput_columns_2 = [\"d\", \"e\", \"f\"]\nwhile x[output_columns_2].any():\n    output_columns_3 = [\"g\", \"h\", \"i\"]\n    x = df[output_columns_3]\n"
-        )
+    assert!(
+        RuleSet::from_selectors(&["inline-column-list".to_string()], &[]).is_err(),
+        "inline-column-list should no longer be registered"
     );
 }
 
@@ -4565,12 +4493,6 @@ fn audit5_pandas_regressions() {
         "def f(left):\n    return left.merge((yield), left_index=True, right_index=True)",
         "def f(left):\n    return left.join((yield), how=\"inner\")",
         "join",
-    );
-
-    // 4. Explicit line continuation before inline-column-list withholds hoist.
-    assert_manual(
-        "inline-column-list",
-        "if ready: \\\n    x = df[[\"a\", \"b\", \"c\"]]",
     );
 }
 
@@ -5530,13 +5452,210 @@ fn read_json_lines_engine() {
         "pd.read_json(path, lines=True, nrows=100)",
         "import io\npd.read_json(io.StringIO(text), lines=True)",
         "import io\nbuffer = io.StringIO(text)\npd.read_json(buffer, lines=True)",
+        "import io\nbuffer = io.StringIO(text)\ndef load():\n    return pd.read_json(buffer, lines=True)",
         "other.read_json(path, lines=True)",
+        "def read_json(path_or_buf, lines=False):\n    return path_or_buf\nread_json(path, lines=True)",
+        "class Reader:\n    def read_json(self, path_or_buf, lines=False):\n        return path_or_buf\nReader().read_json(path, lines=True)",
+        "def f(pd):\n    return pd.read_json(path, lines=True)",
+        "from pandas import read_json as read\ndef f(read):\n    return read(path, lines=True)",
+        "from compat import *\npd.read_json(path, lines=True)",
+        "seen = {1, 2}\nfrozen = frozenset(seen)\nmeta = {\"read_json\": True}\n",
         "import json\npd.DataFrame([json.loads(line) for line in f if line])",
         "import json\npd.DataFrame([json.loads(line)[\"a\"] for line in f])",
         "import json\npd.DataFrame([json.loads(text) for line in f])",
     ] {
         assert_clean(rule, line);
     }
+}
+
+#[test]
+fn read_json_lines_engine_open_text_streams() {
+    let rule = "read-json-lines-engine";
+
+    // Proven text streams from bare builtin open(...) must emit zero diagnostics and zero edits.
+    for line in [
+        "pd.read_json(open(path), lines=True)",
+        "from pandas import read_json as read\nread(path_or_buf=open(file=path, mode=\"rt\"), lines=True)",
+        "stream = open(path, \"r+\", encoding=\"utf-8\")\npd.read_json(stream, lines=True)",
+        "pd.read_json(open(path, \"r\"), lines=True)",
+        "pd.read_json(open(path, mode=\"r\"), lines=True)",
+        "pd.read_json(open(path, encoding=\"utf-8\"), lines=True)",
+        "pd.read_json(open(path, \"r\" \"t\"), lines=True)",
+        "pd.read_json(lines=True, path_or_buf=open(path))",
+        "pd.read_json(open(path), lines=True).to_dict()",
+        "def load(flag, a, b):\n    if flag:\n        stream = open(a, \"r\")\n    else:\n        stream = open(b, encoding=\"utf-8\")\n    return pd.read_json(stream, lines=True)",
+        "import io\ndef load(flag, path, text):\n    if flag:\n        stream = io.StringIO(text)\n    else:\n        stream = open(path, \"rt\")\n    return pd.read_json(stream, lines=True)",
+        "from io import StringIO as Buffer\nif local:\n    stream = open(path)\nelse:\n    stream = Buffer(text)\npd.read_json(stream, lines=True)",
+        "from io import StringIO as Buffer\npd.read_json(Buffer(text), lines=True)",
+        "from builtins import open\npd.read_json(open(path), lines=True)",
+        "from builtins import open as my_open\npd.read_json(my_open(path), lines=True)",
+    ] {
+        assert_clean(rule, line);
+    }
+
+    // Mixed open(...) branches require a root call semantically resolving to io.StringIO.
+    for (before, after) in [
+        (
+            "from io import BytesIO as StringIO\nif local:\n    stream = open(path)\nelse:\n    stream = StringIO(text.encode())\npd.read_json(stream, lines=True)",
+            "from io import BytesIO as StringIO\nif local:\n    stream = open(path)\nelse:\n    stream = StringIO(text.encode())\npd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "import io\nif local:\n    stream = open(path)\nelse:\n    stream = io.BytesIO(io.StringIO(text).read().encode())\npd.read_json(stream, lines=True)",
+            "import io\nif local:\n    stream = open(path)\nelse:\n    stream = io.BytesIO(io.StringIO(text).read().encode())\npd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "class StringIO:\n    pass\nif local:\n    stream = open(path)\nelse:\n    stream = StringIO(text)\npd.read_json(stream, lines=True)",
+            "class StringIO:\n    pass\nif local:\n    stream = open(path)\nelse:\n    stream = StringIO(text)\npd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Pass engine=\"pyarrow\" to parse");
+    }
+
+    // Span covers only the read_json(...) call and excludes trailing .to_dict().
+    let chained = format!("{IMPORTS}pd.read_json(open(path, \"rb\"), lines=True).to_dict()\n");
+    let diags = check(rule, &chained);
+    assert_eq!(diags.len(), 1);
+    let span = &chained[usize::from(diags[0].range.start())..usize::from(diags[0].range.end())];
+    assert_eq!(span, "pd.read_json(open(path, \"rb\"), lines=True)");
+    assert_eq!(apply_fixes(&chained, &diags, false).1, 0);
+    let (fixed, applied) = apply_fixes(&chained, &diags, true);
+    assert_eq!(applied, 1);
+    assert_eq!(
+        fixed,
+        format!(
+            "{IMPORTS}pd.read_json(open(path, \"rb\"), lines=True, engine=\"pyarrow\").to_dict()\n"
+        )
+    );
+
+    // Disabled selection produces zero findings.
+    let disabled =
+        RuleSet::from_selectors(&[], &["pandas/read-json-lines-engine".to_string()]).unwrap();
+    let res = xpx::check_source(
+        &format!("{IMPORTS}pd.read_json(path, lines=True)\n"),
+        Path::new("example.py"),
+        &disabled,
+    );
+    assert!(res.diagnostics.is_empty());
+}
+
+#[test]
+fn read_json_lines_engine_open_eligible_controls() {
+    let rule = "read-json-lines-engine";
+
+    // Binary, dynamic, unpacked, shadowed, wrapped, non-same-scope, and with-target streams stay eligible.
+    for (before, after) in [
+        (
+            "pd.read_json(open(path, \"rb\"), lines=True)",
+            "pd.read_json(open(path, \"rb\"), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(open(path, mode=mode), lines=True)",
+            "pd.read_json(open(path, mode=mode), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(open(path, **opts), lines=True)",
+            "pd.read_json(open(path, **opts), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(open(*args), lines=True)",
+            "pd.read_json(open(*args), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(open(path, *rest), lines=True)",
+            "pd.read_json(open(path, *rest), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(open(), lines=True)",
+            "pd.read_json(open(), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(open(mode=\"r\"), lines=True)",
+            "pd.read_json(open(mode=\"r\"), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(open(path, \"tr\"), lines=True)",
+            "pd.read_json(open(path, \"tr\"), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "import io\npd.read_json(io.BytesIO(payload), lines=True)",
+            "import io\npd.read_json(io.BytesIO(payload), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(open(path).buffer, lines=True)",
+            "pd.read_json(open(path).buffer, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "pd.read_json(wrapper(open(path)), lines=True)",
+            "pd.read_json(wrapper(open(path)), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "from pathlib import Path\npd.read_json(Path(path).open(), lines=True)",
+            "from pathlib import Path\npd.read_json(Path(path).open(), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "import builtins\npd.read_json(builtins.open(path), lines=True)",
+            "import builtins\npd.read_json(builtins.open(path), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "def f(open, path):\n    return pd.read_json(open(path), lines=True)",
+            "def f(open, path):\n    return pd.read_json(open(path), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "def outer(path):\n    def inner(open):\n        return pd.read_json(open(path), lines=True)\n    return inner",
+            "def outer(path):\n    def inner(open):\n        return pd.read_json(open(path), lines=True, engine=\"pyarrow\")\n    return inner",
+        ),
+        (
+            "open = custom_open\npd.read_json(open(path), lines=True)",
+            "open = custom_open\npd.read_json(open(path), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "def patch():\n    global open\n    open = custom_open\npd.read_json(open(path), lines=True)",
+            "def patch():\n    global open\n    open = custom_open\npd.read_json(open(path), lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "from builtins import open\nfor _ in range(2):\n    pd.read_json(open(path), lines=True)\n    open = custom_open",
+            "from builtins import open\nfor _ in range(2):\n    pd.read_json(open(path), lines=True, engine=\"pyarrow\")\n    open = custom_open",
+        ),
+        (
+            "import builtins\nfor _ in range(2):\n    pd.read_json(open(path), lines=True)\n    open = custom_open",
+            "import builtins\nfor _ in range(2):\n    pd.read_json(open(path), lines=True, engine=\"pyarrow\")\n    open = custom_open",
+        ),
+        (
+            "with open(path) as stream:\n    pd.read_json(stream, lines=True)",
+            "with open(path) as stream:\n    pd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "def load(flag, a, b):\n    if flag:\n        stream = open(a, \"r\")\n    else:\n        stream = open(b, \"rb\")\n    return pd.read_json(stream, lines=True)",
+            "def load(flag, a, b):\n    if flag:\n        stream = open(a, \"r\")\n    else:\n        stream = open(b, \"rb\")\n    return pd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "stream = open(path, \"r\")\nstream = other_source\npd.read_json(stream, lines=True)",
+            "stream = open(path, \"r\")\nstream = other_source\npd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "stream = open(path)\ndef load():\n    return pd.read_json(stream, lines=True)",
+            "stream = open(path)\ndef load():\n    return pd.read_json(stream, lines=True, engine=\"pyarrow\")",
+        ),
+        (
+            "def outer(path):\n    open = custom_binary_open\n    stream = open(path)\n    def inner():\n        from builtins import open\n        return pd.read_json(stream, lines=True)\n    return inner",
+            "def outer(path):\n    open = custom_binary_open\n    stream = open(path)\n    def inner():\n        from builtins import open\n        return pd.read_json(stream, lines=True, engine=\"pyarrow\")\n    return inner",
+        ),
+        (
+            "pd.read_json(\n    open(path, \"rb\"),  # binary stream\n    lines=True,\n)",
+            "pd.read_json(\n    open(path, \"rb\"),  # binary stream\n    lines=True, engine=\"pyarrow\",\n)",
+        ),
+    ] {
+        assert_fix(rule, before, after, "Pass engine=\"pyarrow\" to parse");
+    }
+
+    // Wildcard import at module scope prevents proving bare `open` is builtin inside a function.
+    let star_src = "from compat import *\ndef f(path):\n    import pandas as pd\n    return pd.read_json(open(path), lines=True)\n";
+    let star_diags = check(rule, star_src);
+    assert_eq!(star_diags.len(), 1);
+    assert_eq!(apply_fixes(star_src, &star_diags, false).1, 0);
+    let (star_fixed, star_applied) = apply_fixes(star_src, &star_diags, true);
+    assert_eq!(star_applied, 1);
+    assert!(star_fixed.contains("pd.read_json(open(path), lines=True, engine=\"pyarrow\")"));
 }
 
 #[test]

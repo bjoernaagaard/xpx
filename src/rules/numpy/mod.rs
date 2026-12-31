@@ -27,6 +27,7 @@ pub mod iterator_to_array;
 pub mod legacy_polynomial;
 pub mod legacy_random;
 pub mod legacy_testing_helper;
+pub mod linalg_matrix_diagonal_trace;
 pub mod log_of_det;
 pub mod log_of_product;
 pub mod logaddexp;
@@ -57,6 +58,7 @@ pub mod same_kind_real_check;
 pub mod slice_fill_loop;
 pub mod sliding_window_loop;
 pub mod stick_breaking_loop;
+pub mod triangular_ones;
 pub mod ufunc_where_without_out;
 pub mod unpackbits_popcount;
 pub mod vecdot;
@@ -107,6 +109,7 @@ pub const RULES: &[&RuleMeta] = &[
     &legacy_polynomial::RULE,
     &legacy_random::RULE,
     &legacy_testing_helper::RULE,
+    &linalg_matrix_diagonal_trace::RULE,
     &log_of_det::RULE,
     &log_of_product::RULE,
     &logaddexp::RULE,
@@ -137,6 +140,7 @@ pub const RULES: &[&RuleMeta] = &[
     &slice_fill_loop::RULE,
     &sliding_window_loop::RULE,
     &stick_breaking_loop::RULE,
+    &triangular_ones::RULE,
     &ufunc_where_without_out::RULE,
     &unpackbits_popcount::RULE,
     &vecdot::RULE,
@@ -632,6 +636,14 @@ fn check_array_calls(checker: &mut Checker<'_>, call: &ExprCall, name: &str) {
     {
         legacy_testing_helper::check(checker, call, name);
     }
+    if name == "tril" && checker.is_rule_enabled(&triangular_ones::RULE) {
+        triangular_ones::check(checker, call);
+    }
+    if matches!(name, "diagonal" | "trace")
+        && checker.is_rule_enabled(&linalg_matrix_diagonal_trace::RULE)
+    {
+        linalg_matrix_diagonal_trace::check(checker, call, name);
+    }
 }
 
 #[inline]
@@ -732,6 +744,21 @@ fn numpy_attr<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a ExprAttri
             .semantic()
             .matches_qualified_name(&attr.value, &["numpy"]))
     .then_some(attr)
+}
+
+fn numpy_member<'a>(
+    checker: &Checker<'a>,
+    expr: &Expr,
+    member: &str,
+) -> Option<(&'a str, ruff_python_semantic::BindingId)> {
+    let attr = numpy_attr(checker, expr)?;
+    let module = attr.value.as_name_expr()?;
+    let sem = checker.semantic();
+    let id = sem.resolve_name(module)?;
+    (attr.attr.as_str() == member
+        && !sem.scopes[sem.binding(id).scope].kind.is_class()
+        && checker.resolves_unambiguously_to_module(expr, "numpy"))
+    .then_some((checker.slice(module), id))
 }
 
 fn argument_range(
