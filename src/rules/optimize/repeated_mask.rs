@@ -9,6 +9,7 @@ use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_body, walk_stmt};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Expr, ExprCall, ExprCompare, Operator, Stmt, StmtFunctionDef, UnaryOp};
+use ruff_python_semantic::ScopeId;
 use ruff_python_trivia::indentation_at_offset;
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextSize};
@@ -34,13 +35,20 @@ const FRAME_INSPECTION: [&str; 5] = ["locals", "vars", "dir", "eval", "exec"];
 
 pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
     let mut blocks = Blocks::default();
-    blocks.visit_body(&func.body);
-    if blocks.repeated.is_empty() {
+    // The statement hook runs in the enclosing scope, before entering the function.
+    if let Some(scope) = checker.scope_id_for_range(func.range()) {
+        blocks.function = Some((checker, scope));
+        checker.with_eval_scope(scope, || blocks.visit_body(&func.body));
+    } else {
+        blocks.visit_body(&func.body);
+    }
+    let mut repeated = blocks.repeated;
+    if repeated.is_empty() {
         return;
     }
-    blocks.repeated.sort_by_key(|mask| mask.first.start());
+    repeated.sort_by_key(|mask| mask.first.start());
     let mut names = LocalNames::in_function(checker, func);
-    for mask in &blocks.repeated {
+    for mask in &repeated {
         let fix = names
             .as_mut()
             .and_then(|names| bind_once(checker, mask, names));
@@ -58,7 +66,8 @@ struct Mask<'a> {
 
 /// The masks of every straight-line block in one function, without nested functions and classes.
 #[derive(Default)]
-struct Blocks<'a> {
+struct Blocks<'checker, 'a> {
+    function: Option<(&'checker Checker<'a>, ScopeId)>,
     active: FxHashMap<ComparableExpr<'a>, Mask<'a>>,
     /// Where each name was last bound since the last [`Self::forget`].
     rebound: FxHashMap<&'a str, TextSize>,
@@ -69,7 +78,7 @@ struct Blocks<'a> {
     repeated: Vec<Mask<'a>>,
 }
 
-impl<'a> StatementVisitor<'a> for Blocks<'a> {
+impl<'a> StatementVisitor<'a> for Blocks<'_, 'a> {
     fn visit_body(&mut self, body: &'a [Stmt]) {
         self.forget();
         walk_body(self, body);
@@ -116,7 +125,7 @@ impl<'a> StatementVisitor<'a> for Blocks<'a> {
     }
 }
 
-impl<'a> Blocks<'a> {
+impl<'a> Blocks<'_, 'a> {
     fn forget(&mut self) {
         self.anchor = None;
         self.rebound.clear();
@@ -142,13 +151,8 @@ impl<'a> Blocks<'a> {
             Expr::Attribute(attr) => self.scan(&attr.value),
             Expr::Subscript(subscript) => {
                 self.scan(&subscript.value);
-                // `("no", "yes")[n > 1]` picks one value and scans nothing.
-                let selects_rows = matches!(
-                    *subscript.value,
-                    Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_)
-                );
                 for key in index_keys(&subscript.slice) {
-                    if selects_rows && is_mask(key) {
+                    if self.is_row_mask(&subscript.value, key) {
                         self.record(key);
                     } else {
                         self.scan(key);
@@ -181,9 +185,26 @@ impl<'a> Blocks<'a> {
         }
     }
 
+    fn is_row_mask(&self, receiver: &Expr, key: &Expr) -> bool {
+        if !is_mask(key) {
+            return false;
+        }
+        match receiver {
+            // A tuple lookup picks one element. That element may itself support row selection.
+            Expr::Name(name) => !self.function.is_some_and(|(checker, scope)| {
+                checker.semantic().scopes[scope]
+                    .get(name.id.as_str())
+                    .is_some()
+                    && checker.all_assignments_match(receiver, Expr::is_tuple_expr)
+            }),
+            Expr::Attribute(_) | Expr::Subscript(_) => true,
+            _ => false,
+        }
+    }
+
     fn scan_call(&mut self, call: &'a ExprCall) {
         self.scan(&call.func);
-        if is_reduction_of_masked_rows(call) {
+        if is_reduction_of_masked_rows(call, self) {
             return;
         }
         // Python evaluates positional arguments before keyword arguments.
@@ -279,7 +300,7 @@ fn is_pure(expr: &Expr) -> bool {
 
 /// `frame[mask]["a"].sum()`: the one kind of call that keeps the masks, as it only reads the rows
 /// that a mask selected. Arguments must be literals, so `out=` cannot name an array.
-fn is_reduction_of_masked_rows(call: &ExprCall) -> bool {
+fn is_reduction_of_masked_rows(call: &ExprCall, blocks: &Blocks<'_, '_>) -> bool {
     let Expr::Attribute(method) = call.func.as_ref() else {
         return false;
     };
@@ -298,7 +319,9 @@ fn is_reduction_of_masked_rows(call: &ExprCall) -> bool {
             Expr::Attribute(attr) => &attr.value,
             Expr::Subscript(subscript) => {
                 // Keep walking to rule out scalar lookups such as `(a, b)[n > 1]`.
-                masked |= index_keys(&subscript.slice).iter().any(is_mask);
+                masked |= index_keys(&subscript.slice)
+                    .iter()
+                    .any(|key| blocks.is_row_mask(&subscript.value, key));
                 &subscript.value
             }
             _ => return false,
