@@ -2140,6 +2140,231 @@ sp.sparse.linalg.inv(A) @ (b # keep
     assert!(hits[0].fix.is_none());
 }
 
+const SPARSE_WRAPPER: &str = "redundant-sparse-array-wrapper";
+
+#[test]
+fn redundant_sparse_array_wrapper_reports_only_the_outer_call_without_edits() {
+    let source = "\
+from scipy import sparse as s
+from scipy.sparse import csr_array as wrap, kron as product, eye_array as identity
+
+def blocks(a, n, set, frozenset, list, format):
+    eye = identity(n, format='csr')
+    return wrap(product(eye, a, format='csr'))
+x = s.csc_array(s.kron(a, s.diags_array([1.0, 2.0]), format='csc'))
+y = s.csr_array(s.tril(s.csc_array(a), format='csr'))
+z = s.csc_array(s.triu(s.csr_array(a), format='csc'))
+";
+    let expected = [
+        (
+            "wrap(product(eye, a, format='csr'))",
+            "On SciPy 1.18, kron with this sparse array and format='csr' already returns a CSR array. Drop the outer csr_array call unless you need it for typing.",
+        ),
+        (
+            "s.csc_array(s.kron(a, s.diags_array([1.0, 2.0]), format='csc'))",
+            "On SciPy 1.18, kron with this sparse array and format='csc' already returns a CSC array. Drop the outer csc_array call unless you need it for typing.",
+        ),
+        (
+            "s.csr_array(s.tril(s.csc_array(a), format='csr'))",
+            "On SciPy 1.18, tril with this sparse array and format='csr' already returns a CSR array. Drop the outer csr_array call unless you need it for typing.",
+        ),
+        (
+            "s.csc_array(s.triu(s.csr_array(a), format='csc'))",
+            "On SciPy 1.18, triu with this sparse array and format='csc' already returns a CSC array. Drop the outer csc_array call unless you need it for typing.",
+        ),
+    ];
+    let hits = scipy_rule(SPARSE_WRAPPER, source);
+    assert_eq!(hits.len(), expected.len());
+    for (hit, (slice, message)) in hits.iter().zip(expected) {
+        assert_eq!(&source[hit.range], slice);
+        assert_eq!(hit.message, message);
+        assert_eq!(hit.severity, Severity::Hint);
+        assert!(hit.fix.is_none());
+    }
+    for include_unsafe in [false, true] {
+        assert_eq!(
+            apply_fixes(source, &hits, include_unsafe),
+            (source.into(), 0)
+        );
+    }
+    let pack = RuleSet::from_selectors(&["scipy".into()], &[]).unwrap();
+    let result = xpx::check_source(source, Path::new("sample.py"), &pack);
+    assert_eq!(result.diagnostics.len(), expected.len());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.rule.name == SPARSE_WRAPPER)
+    );
+    assert!(scipy_rule("sparse-matrix-api", source).is_empty());
+}
+
+#[test]
+fn redundant_sparse_array_wrapper_requires_matching_format_and_array_family() {
+    for operand in [
+        "s.eye_array(n)",
+        "s.diags_array(d)",
+        "s.csc_array(a)",
+        "s.csr_array(a)",
+    ] {
+        let source =
+            format!("import scipy.sparse as s\ns.csr_array(s.kron(x, {operand}, format='csr'))");
+        assert_eq!(scipy_rule(SPARSE_WRAPPER, &source).len(), 1, "{source}");
+    }
+    let source = "\
+from scipy import sparse as s
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), copy=True)
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), shape=(3, 3))
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), dtype=float)
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), maxprint=1)
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), (3, 3))
+s.csr_array(s.kron(s.eye_array(3), a, format='csr'), **kwargs)
+s.csr_array(s.kron(s.eye_array(3), a, format='csr', **kwargs))
+s.csr_array(s.kron(s.eye_array(3), *args, format='csr'))
+s.csr_array(s.kron(s.eye_array(*args), a, format='csr'))
+s.csr_array(s.kron(s.eye_array(3), a, 'csr'))
+s.csr_array(s.kron(s.eye_array(3), a))
+s.csr_array(s.kron(s.eye_array(3), a, format=fmt))
+s.csr_array(s.kron(s.eye_array(3), a, format='c' 'sr'))
+s.csr_array(s.kron(s.eye_array(3), a, format='csc'))
+s.csr_array(s.kron(a, b, format='csr'))
+s.csr_array(s.kron(s.eye(3), s.csr_matrix(a), format='csr'))
+s.csr_array(s.kron(s.block_array(blocks), a, format='csr'))
+s.csr_array(s.vstack([s.eye_array(3)], format='csr'))
+s.csr_array(s.triu(s.eye_array(3), format='csr'))
+s.csr_array(s.triu(s.csr_array(a), 1, format='csr'))
+s.csr_array(s.tril(s.csr_array(a), k=0, format='csr'))
+s.csr_array(s.tril(s.csr_array(a, **kwargs), format='csr'))
+if scipy_version >= (1, 18):
+    s.csr_array(s.kron(s.eye_array(3), a, format='csr'))
+try:
+    s.csr_array(s.triu(s.csr_array(a), format='csr'))
+except AttributeError:
+    pass
+";
+    assert!(scipy_rule(SPARSE_WRAPPER, source).is_empty());
+}
+
+#[test]
+fn redundant_sparse_array_wrapper_requires_one_earlier_local_eye_assignment() {
+    let source = "\
+from scipy import sparse as s
+eye = s.eye_array(2)
+def use_global(a):
+    return s.csr_array(s.kron(eye, a, format='csr'))
+def parameter(eye: s.csr_array):
+    return s.csr_array(s.kron(eye, a, format='csr'))
+def outer():
+    eye = s.eye_array(2)
+    def inner():
+        return s.csr_array(s.kron(eye, a, format='csr'))
+    return inner
+def mutable():
+    eye = s.eye_array(2)
+    def replace():
+        nonlocal eye
+        eye = other
+    return s.csr_array(s.kron(eye, a, format='csr'))
+def build():
+    s.csr_array(s.kron(eye, a, format='csr'))
+    eye = s.eye_array(2)
+    alias = eye
+    s.csr_array(s.kron(alias, a, format='csr'))
+    x = s.csr_array(a)
+    s.csr_array(s.triu(x, format='csr'))
+    s.csr_array(s.kron(x, a, format='csr'))
+    y: s.csr_array
+    s.csr_array(s.kron(y, a, format='csr'))
+    z = s.eye_array(**kwargs)
+    s.csr_array(s.kron(z, a, format='csr'))
+    mixed = other
+    mixed = s.eye_array(2)
+    s.csr_array(s.kron(mixed, a, format='csr'))
+    repeated = s.eye_array(2)
+    s.csr_array(s.kron(repeated, a, format='csr'))
+    repeated = s.eye_array(3)
+";
+    let hits = scipy_rule(SPARSE_WRAPPER, source);
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn redundant_sparse_array_wrapper_checks_each_import_in_isolation() {
+    let direct = "sparse.csr_array(sparse.kron(a, sparse.eye_array(3), format='csr'))";
+    let aliased = "wrap(product(a, identity(3), format='csr'))";
+    for (imports, expr, names) in [
+        ("from scipy import sparse", direct, &["sparse"][..]),
+        (
+            "from scipy.sparse import csr_array as wrap, kron as product, eye_array as identity",
+            aliased,
+            &["wrap", "product", "identity"][..],
+        ),
+    ] {
+        let positive = format!("{imports}\n{expr}");
+        assert_eq!(scipy_rule(SPARSE_WRAPPER, &positive).len(), 1);
+        let star = format!("{imports}\nfrom compat import *\n{expr}");
+        assert!(scipy_rule(SPARSE_WRAPPER, &star).is_empty());
+        for name in names {
+            for source in [
+                format!("{imports}\ndef f({name}):\n    return {expr}"),
+                format!("if cond:\n    from other import {name}\nelse:\n    {imports}\n{expr}"),
+                format!("{imports}\ndef rebind():\n    global {name}\n    {name} = other\n{expr}"),
+                format!(
+                    "def f():\n    {imports}\n    def rebind():\n        nonlocal {name}\n        {name} = other\n    return {expr}"
+                ),
+            ] {
+                assert!(scipy_rule(SPARSE_WRAPPER, &source).is_empty(), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn redundant_sparse_array_wrapper_ignores_lookalikes_and_subclasses() {
+    for body in [
+        "\
+class CustomCSR(s.csr_array):
+    def __init__(self, value):
+        super().__init__(value)
+        self.marker = True
+CustomCSR(s.kron(a, s.eye_array(2), format='csr'))
+s.csr_array(s.kron(a, CustomCSR(b), format='csr'))
+s.csr_array(s.triu(CustomCSR(b), format='csr'))",
+        "\
+class Base:
+    csr_array = s.csr_array
+    kron = staticmethod(s.kron)
+    eye_array = staticmethod(s.eye_array)
+class Custom(Base):
+    def csr_array(self, value): return value
+    def kron(self, a, b, format): return a
+    def eye_array(self, n): return n
+sparse = Custom()
+sparse.csr_array(s.kron(a, s.eye_array(3), format='csr'))
+s.csr_array(sparse.kron(a, s.eye_array(3), format='csr'))
+s.csr_array(s.kron(a, sparse.eye_array(3), format='csr'))
+s.csr_array(s.triu(sparse.csr_array(a), format='csr'))",
+        "\
+class Proxy:
+    def __getattr__(self, name): return getattr(s, name)
+s.csr_array(Proxy().tril(s.csr_array(a), format='csr'))",
+        "\
+class Disabled:
+    def __get__(self, instance, owner): raise AttributeError
+class Conditional:
+    csr_array = Disabled()
+Conditional().csr_array(s.kron(a, s.eye_array(2), format='csr'))",
+        "\
+def f(set, frozenset, list, format):
+    return s.csr_array(s.kron(set(a), frozenset(b), format='csr')), s.csr_array(s.kron(list(a), format(b), format='csr'))
+s.csr_array(s.kron({1} | {2}, frozenset({1}) & frozenset({2}), format='csr'))
+s.csr_array(s.kron(flags & 4, factories['eye_array'](2), format='csr'))",
+    ] {
+        let source = format!("from scipy import sparse as s\n{body}");
+        assert!(scipy_rule(SPARSE_WRAPPER, &source).is_empty(), "{source}");
+    }
+}
+
 #[test]
 fn sparse_matrix_rewrites_only_qualified_constructors() {
     scipy_rewrite(

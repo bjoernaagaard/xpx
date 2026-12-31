@@ -137,6 +137,13 @@
       "pack": "scipy",
       "severity": "info",
       "variants": [{"fix_safety": null}]
+    },
+    {
+      "full_id": "scipy/redundant-sparse-array-wrapper",
+      "id": "redundant-sparse-array-wrapper",
+      "pack": "scipy",
+      "severity": "hint",
+      "variants": [{"fix_safety": null}]
     }
   ]
 }

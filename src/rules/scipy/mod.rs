@@ -31,6 +31,7 @@ mod per_value_scipy_call;
 mod ppf_of_complement;
 mod private_modules;
 mod query_per_point;
+mod redundant_sparse_array_wrapper;
 mod removed_in_scipy;
 mod removed_keyword;
 mod removed_members;
@@ -88,6 +89,7 @@ pub const RULES: &[&RuleMeta] = &[
     &per_value_scipy_call::RULE,
     &ppf_of_complement::RULE,
     &query_per_point::RULE,
+    &redundant_sparse_array_wrapper::RULE,
     &removed_in_scipy::RULE,
     &removed_keyword::RULE,
     &rng_keyword::RULE,
@@ -481,8 +483,15 @@ fn check_scipy_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         deprecated_argument::check(checker, call, module, member);
     }
     match *module {
-        "sparse" if checker.is_rule_enabled(&sparse_matrix_api::RULE) => {
-            sparse_matrix_api::check(checker, call, member);
+        "sparse" => {
+            if matches!(*member, "csr_array" | "csc_array")
+                && checker.is_rule_enabled(&redundant_sparse_array_wrapper::RULE)
+            {
+                redundant_sparse_array_wrapper::check(checker, call, member);
+            }
+            if checker.is_rule_enabled(&sparse_matrix_api::RULE) {
+                sparse_matrix_api::check(checker, call, member);
+            }
         }
         "signal" if checker.is_rule_enabled(&legacy_signal::RULE) => {
             legacy_signal::check(checker, call, member);
