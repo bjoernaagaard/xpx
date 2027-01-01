@@ -433,6 +433,17 @@
           "fix_safety": null
         }
       ]
+    },
+    {
+      "full_id": "pyarrow/concat-in-loop",
+      "id": "concat-in-loop",
+      "pack": "pyarrow",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }

@@ -232,3 +232,264 @@ pq.read_table(path, filters=[("x", "=", None)])
         );
     }
 }
+
+const CONCAT_IN_LOOP_MSG: &str = "Repeated concatenation rebuilds earlier chunks or copies earlier values. If only the final result is needed, collect the parts and concatenate once, keeping the seed first.";
+
+fn check_concat_in_loop(source: &str) -> Vec<(String, String)> {
+    let rules = RuleSet::from_selectors(&["pyarrow".into()], &[]).unwrap();
+    let result = xpx::check_source(source, Path::new("analysis.py"), &rules);
+    assert!(result.syntax_error.is_none(), "{:?}", result.syntax_error);
+    result
+        .diagnostics
+        .into_iter()
+        .map(|diag| {
+            assert_eq!(diag.rule.id, "pyarrow/concat-in-loop");
+            assert_eq!(diag.severity, Severity::Warning);
+            assert!(diag.fix.is_none());
+            (source[diag.range].to_string(), diag.message)
+        })
+        .collect()
+}
+
+fn assert_concat_hits(source: &str, expected_spans: &[&str]) {
+    let actual = check_concat_in_loop(source);
+    let expected: Vec<(String, String)> = expected_spans
+        .iter()
+        .map(|span| ((*span).to_string(), CONCAT_IN_LOOP_MSG.to_string()))
+        .collect();
+    assert_eq!(actual, expected, "{source}");
+}
+
+#[test]
+fn concat_in_loop_golden_fixture_spans_and_messages() {
+    let source = include_str!("../fixtures/curated/samples/pyarrow/concat_in_loop.py");
+    assert_concat_hits(
+        source,
+        &["pa.concat_tables([out, part])", "join((values, batch))"],
+    );
+}
+
+#[test]
+fn concat_in_loop_detects_import_forms_and_nested_loops() {
+    assert_concat_hits(
+        "import pyarrow
+import pyarrow as pa
+from pyarrow import concat_tables
+from pyarrow import concat_arrays as join
+
+for part in tables:
+    out = pyarrow.concat_tables((out, part))
+
+for arr in arrays:
+    acc = pa.concat_arrays([acc, arr])
+
+for part in tables:
+    out = concat_tables([out, part])
+
+for group in groups:
+    for batch in group:
+        values = join((values, batch))
+",
+        &[
+            "pyarrow.concat_tables((out, part))",
+            "pa.concat_arrays([acc, arr])",
+            "concat_tables([out, part])",
+            "join((values, batch))",
+        ],
+    );
+}
+
+#[test]
+fn concat_in_loop_skips_non_matching_loop_and_call_shapes() {
+    assert_concat_hits(
+        r#"import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.table as pt
+
+async def f():
+    async for part in tables:
+        out = pa.concat_tables([out, part])
+
+for part in tables:
+    out = pa.concat_tables([out, part])
+else:
+    done()
+
+while parts:
+    out = pa.concat_tables([out, part])
+
+for i, part in enumerate(tables):
+    out = pa.concat_tables([out, part])
+
+for obj.part in tables:
+    out = pa.concat_tables([out, obj.part])
+
+for part in tables:
+    out = other = pa.concat_tables([out, part])
+
+for part in tables:
+    self.out = pa.concat_tables([self.out, part])
+
+for part in tables:
+    out: pa.Table = pa.concat_tables([out, part])
+
+for part in tables:
+    part = pa.concat_tables([part, part])
+
+for part in tables:
+    out = pa.concat_tables([seed, part])
+
+for part in tables:
+    out = pa.concat_tables([part, out])
+
+for part in tables:
+    out = pa.concat_tables([out, part, extra])
+
+for part in tables:
+    out = pa.concat_tables([out])
+
+for part in tables:
+    out = pa.concat_tables([*out, part])
+
+for part in tables:
+    out = pa.concat_tables([out, *part])
+
+for part in tables:
+    out = pa.concat_tables(*args)
+
+for part in tables:
+    out = pa.concat_tables([out, transform(part)])
+
+for part in tables:
+    out = pa.concat_tables([out, part], promote_options="default")
+
+for part in tables:
+    out = pa.concat_tables([out, part], promote=True)
+
+for part in tables:
+    out = pa.concat_tables([out, part], **kwargs)
+
+for part in tables:
+    out = pa.concat_tables(tables=[out, part])
+
+for part in tables:
+    out = pa.concat_tables(out, part)
+
+for part in tables:
+    out = pa.concat_tables([out, part])
+    emit(out)
+
+for part in tables:
+    out = pt.concat_tables([out, part])
+
+for part in frames:
+    df = pd.concat([df, part])
+
+for part in arrays:
+    arr = np.concatenate([arr, part])
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn concat_in_loop_guards_imports_shadowing_reassignment_relative_and_scopes() {
+    assert_concat_hits(
+        "import pyarrow as pa
+from pyarrow import concat_arrays as join
+
+class Clean:
+    out = seed
+    for part in tables:
+        out = pa.concat_tables([out, part])
+
+def local_import(seed, tables):
+    import pyarrow as local_pa
+    out = seed
+    for part in tables:
+        out = local_pa.concat_arrays((out, part))
+
+def param_shadow(pa, join):
+    for part in tables:
+        out = pa.concat_tables([out, part])
+    for batch in batches:
+        values = join((values, batch))
+
+def late_local():
+    for part in tables:
+        out = pa.concat_tables([out, part])
+    pa = fake
+
+def loop_target_shadows():
+    for pa in tables:
+        out = pa.concat_tables([out, pa])
+
+def accum_shadows():
+    for part in tables:
+        pa = pa.concat_tables([pa, part])
+
+def type_param[pa]():
+    for part in tables:
+        out = pa.concat_tables([out, part])
+
+class Collision:
+    for part in tables:
+        out = pa.concat_tables([out, part])
+    pa = fake
+
+def self_rec():
+    return self_rec()
+
+for part in tables:
+    out = self_rec().concat_tables([out, part])
+x = x.copy()
+for part in tables:
+    out = x.concat_tables([out, part])
+",
+        &[
+            "pa.concat_tables([out, part])",
+            "local_pa.concat_arrays((out, part))",
+        ],
+    );
+
+    for negative in [
+        "for part in tables:\n    out = pa.concat_tables([out, part])\n",
+        "from .pyarrow import concat_tables as join\nfor part in tables:\n    out = join([out, part])\n",
+        "import pyarrow as pa\nfrom .pyarrow import concat_tables as join\nfor part in tables:\n    out = join([out, part])\n",
+        "import pyarrow as pa\nfrom compat import *\nfor part in tables:\n    out = pa.concat_tables([out, part])\n",
+        "from pyarrow import concat_arrays as join\njoin = other\nfor batch in batches:\n    values = join((values, batch))\n",
+        "from pyarrow import concat_arrays as join\ndef rebind():\n    global join\n    join = other\nfor batch in batches:\n    values = join((values, batch))\n",
+        "import pyarrow as pa\nif alt:\n    import other as pa\nfor part in tables:\n    out = pa.concat_tables([out, part])\n",
+    ] {
+        assert_concat_hits(negative, &[]);
+    }
+}
+
+#[test]
+fn concat_in_loop_respects_disabled_rule_and_pack_selection() {
+    let source = "import pyarrow as pa
+for part in tables:
+    out = pa.concat_tables([out, part])
+";
+    for (select, ignore) in [
+        (vec![], vec!["pyarrow/concat-in-loop".into()]),
+        (vec![], vec!["pyarrow".into()]),
+        (
+            vec!["pyarrow".into()],
+            vec!["pyarrow/concat-in-loop".into()],
+        ),
+        (vec!["python".into()], vec![]),
+    ] {
+        let rules = RuleSet::from_selectors(&select, &ignore).unwrap();
+        let result = xpx::check_source(source, Path::new("analysis.py"), &rules);
+        assert!(result.syntax_error.is_none());
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.rule.id != "pyarrow/concat-in-loop"),
+            "{result:?}"
+        );
+    }
+}

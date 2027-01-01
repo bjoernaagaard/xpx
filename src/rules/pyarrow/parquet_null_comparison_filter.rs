@@ -1,10 +1,11 @@
 use ruff_python_ast::{Expr, ExprCall, ExprTuple};
 use ruff_text_size::Ranged;
 
-use crate::checker::{Checker, expr_head_name};
-use crate::edits::has_class_scope_name_collision;
+use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::{ambiguous_class_binding, lists_every_argument};
+use crate::rules::lists_every_argument;
+
+use super::resolves_to_pyarrow;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "pyarrow/parquet-null-comparison-filter",
@@ -51,13 +52,7 @@ fn parquet_filters_arg<'a>(checker: &Checker<'_>, call: &'a ExprCall) -> Option<
         ["pyarrow", "parquet", "filters_to_expression"] => true,
         _ => return None,
     };
-    let (head, scope) =
-        expr_head_name(&call.func).zip(checker.eager_head_binding_scope(&call.func))?;
-    if has_class_scope_name_collision(sem, &head.id)
-        || ambiguous_class_binding(checker, &call.func)
-        || checker.is_shadowed_by_active_type_param(&head.id, Some(scope))
-        || !checker.resolves_unambiguously_to_module(&call.func, "pyarrow")
-    {
+    if !resolves_to_pyarrow(checker, &call.func) {
         return None;
     }
     if accepts_positional {
