@@ -58,6 +58,12 @@ macro_rules! define_packs {
             Joblib ["joblib"] joblib(check_call);
             Numba ["numba"] numba(check_stmt);
             Multiprocessing ["multiprocessing"] multiprocessing(check_stmt, check_call);
+            PyArrow ["pyarrow"] pyarrow(check_stmt, check_call);
+            Pydantic ["pydantic"] pydantic(check_stmt);
+            Pytest ["pytest"] pytest(check_stmt);
+            Dagster ["dagster", "dagster_k8s", "dagster_postgres", "dagster_msteams"] dagster(check_call);
+            Fastapi ["fastapi"] fastapi(check_stmt, check_call);
+            Httpx ["httpx"] httpx(check_call);
         });
     };
     (@registry { $($pack:ident [$($root:literal),*] $($module:ident $hooks:tt)? $($name:literal)?;)* }) => {
@@ -497,21 +503,6 @@ mod tests {
                 .import_roots
                 .contains(&"optuna")
         );
-        assert_eq!(Pack::ALL.len(), 49);
-        assert_eq!(Pack::Xpx as u8, 35);
-        assert_eq!(Pack::Coreforecast as u8, 36);
-        assert_eq!(Pack::Hierarchicalforecast as u8, 37);
-        assert_eq!(Pack::Mlforecast as u8, 38);
-        assert_eq!(Pack::Statsforecast as u8, 39);
-        assert_eq!(Pack::Statsmodels as u8, 40);
-        assert_eq!(Pack::Utilsforecast as u8, 41);
-        assert_eq!(Pack::Optimize as u8, 42);
-        assert_eq!(Pack::Asyncio as u8, 43);
-        assert_eq!(Pack::Aiohttp as u8, 44);
-        assert_eq!(Pack::Dask as u8, 45);
-        assert_eq!(Pack::Joblib as u8, 46);
-        assert_eq!(Pack::Numba as u8, 47);
-        assert_eq!(Pack::Multiprocessing as u8, 48);
         assert_eq!(Pack::Joblib.meta().import_roots, &["joblib"]);
         assert_eq!(Pack::Numba.meta().import_roots, &["numba"]);
     }

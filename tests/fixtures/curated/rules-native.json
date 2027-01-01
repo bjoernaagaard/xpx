@@ -45,6 +45,215 @@
       ]
     },
     {
+      "full_id": "dagster/asset-context-isinstance-op-context",
+      "id": "asset-context-isinstance-op-context",
+      "pack": "dagster",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "dagster/deprecated-asset-selection-method",
+      "id": "deprecated-asset-selection-method",
+      "pack": "dagster",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": "safe"
+        }
+      ]
+    },
+    {
+      "full_id": "dagster/deprecated-compute-kind",
+      "id": "deprecated-compute-kind",
+      "pack": "dagster",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": "unsafe"
+        }
+      ]
+    },
+    {
+      "full_id": "dagster/env-var-in-configurable-resource",
+      "id": "env-var-in-configurable-resource",
+      "pack": "dagster",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "dagster/superseded-freshness-api",
+      "id": "superseded-freshness-api",
+      "pack": "dagster",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "dask/apply-axis-0-unsupported",
+      "id": "apply-axis-0-unsupported",
+      "pack": "dask",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "fastapi/json-response-jsonable-encoder",
+      "id": "json-response-jsonable-encoder",
+      "pack": "fastapi",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "fastapi/lifespan-overrides-event-handlers",
+      "id": "lifespan-overrides-event-handlers",
+      "pack": "fastapi",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "httpx/client-in-loop",
+      "id": "client-in-loop",
+      "pack": "httpx",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "httpx/deprecated-verify-str",
+      "id": "deprecated-verify-str",
+      "pack": "httpx",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "httpx/ignored-transport-options",
+      "id": "ignored-transport-options",
+      "pack": "httpx",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "httpx/incomplete-timeout-config",
+      "id": "incomplete-timeout-config",
+      "pack": "httpx",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "httpx/invalid-mount-key",
+      "id": "invalid-mount-key",
+      "pack": "httpx",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "joblib/undelayed-parallel-call",
+      "id": "undelayed-parallel-call",
+      "pack": "joblib",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "multiprocessing/join-before-queue-get",
+      "id": "join-before-queue-get",
+      "pack": "multiprocessing",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "multiprocessing/pool-without-main-guard",
+      "id": "pool-without-main-guard",
+      "pack": "multiprocessing",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "multiprocessing/unmanaged-pool",
+      "id": "unmanaged-pool",
+      "pack": "multiprocessing",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "multiprocessing/unused-pool",
+      "id": "unused-pool",
+      "pack": "multiprocessing",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "numba/prange-without-parallel",
+      "id": "prange-without-parallel",
+      "pack": "numba",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "numpy/dense-identity-row",
       "id": "dense-identity-row",
       "pack": "numpy",
@@ -163,6 +372,72 @@
       "full_id": "polars/single-row-materialization",
       "id": "single-row-materialization",
       "pack": "polars",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "pyarrow/concat-in-loop",
+      "id": "concat-in-loop",
+      "pack": "pyarrow",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "pyarrow/parquet-null-comparison-filter",
+      "id": "parquet-null-comparison-filter",
+      "pack": "pyarrow",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "pyarrow/read-parquet-all-columns",
+      "id": "read-parquet-all-columns",
+      "pack": "pyarrow",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "pydantic/after-validator-classmethod",
+      "id": "after-validator-classmethod",
+      "pack": "pydantic",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "pydantic/default-factory-later-field",
+      "id": "default-factory-later-field",
+      "pack": "pydantic",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "pytest/wide-scope-instance-fixture",
+      "id": "wide-scope-instance-fixture",
+      "pack": "pytest",
       "severity": "warning",
       "variants": [
         {
@@ -339,83 +614,6 @@
       "full_id": "sklearn/target-encoder-fit-then-transform",
       "id": "target-encoder-fit-then-transform",
       "pack": "sklearn",
-      "severity": "warning",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
-      "full_id": "dask/apply-axis-0-unsupported",
-      "id": "apply-axis-0-unsupported",
-      "pack": "dask",
-      "severity": "error",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
-      "full_id": "multiprocessing/pool-without-main-guard",
-      "id": "pool-without-main-guard",
-      "pack": "multiprocessing",
-      "severity": "warning",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
-      "full_id": "multiprocessing/unmanaged-pool",
-      "id": "unmanaged-pool",
-      "pack": "multiprocessing",
-      "severity": "warning",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
-      "full_id": "multiprocessing/unused-pool",
-      "id": "unused-pool",
-      "pack": "multiprocessing",
-      "severity": "warning",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
-      "full_id": "joblib/undelayed-parallel-call",
-      "id": "undelayed-parallel-call",
-      "pack": "joblib",
-      "severity": "error",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
-      "full_id": "numba/prange-without-parallel",
-      "id": "prange-without-parallel",
-      "pack": "numba",
-      "severity": "warning",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
-      "full_id": "multiprocessing/join-before-queue-get",
-      "id": "join-before-queue-get",
-      "pack": "multiprocessing",
       "severity": "warning",
       "variants": [
         {
