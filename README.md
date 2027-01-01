@@ -47,9 +47,12 @@ xpx check --statistics --format json path/to/project
 
 ## Autofixes
 
+`xpx check` marks diagnostics that are eligible for `--fix` with `[*]` (in `pretty`, `concise`, and text `--statistics` output) and prints a footer hint on `stderr` summarizing how many findings are fixable with `--fix` or `--fix --unsafe-fixes`. Setting `unsafe-fixes = false` in config suppresses the unsafe hint; passing `--unsafe-fixes` (even without `--fix`) previews unsafe fixes as `[*]`.
+
 `xpx check --fix` applies safe fixes in place. Add `--unsafe-fixes` (or set `unsafe-fixes = true` in config) to include fixes that can change behavior or need manual review. Pass `--no-config --fix` to apply safe fixes only regardless of project settings.
 
 ```bash
+xpx check --unsafe-fixes path/to/project
 xpx check --fix path/to/project
 xpx check --fix --unsafe-fixes path/to/project
 xpx check --fix --show-fixes path/to/project
@@ -78,7 +81,7 @@ xpx check --format concise path/to/project
 - `--min-severity <error|warning|info|hint>` sets the lowest finding severity to report and autofix (default: `hint`).
 - `--fail-on <error|warning|info|hint|never>` sets the lowest post-fix severity that triggers exit code `1` (default: `--min-severity`).
 - `--format json` writes a JSON array (`[]` on clean runs). Each item sets `"kind"` to `"diagnostic"`, `"syntax-error"`, `"io-error"`, or `"fix-warning"`.
-- `--statistics` prints per-rule finding counts and fixable counts (including unsafe fixes) in text or JSON.
+- `--statistics` prints per-rule finding counts with Ruff-style `[*]` / `[-]` / `[ ]` eligibility markers in text mode, or per-rule counts and total `fixable` counts in JSON.
 
 ## Configuration
 

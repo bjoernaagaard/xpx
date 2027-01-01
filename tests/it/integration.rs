@@ -1535,3 +1535,182 @@ select = ["python/import-alias", "arch/reindex-is-default"]
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_fix_hints_and_markers_match_ruff_modes() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-fix-hints-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let sample = tmp.join("app.py");
+    let source = "import typing as typing\nimport pandas as pd\ndef f(df):\n    return df['a'].apply(pd.Series)\n";
+    fs::write(&sample, source).expect("write app.py");
+    let selector = "python/import-alias,pandas/apply-pd-series";
+
+    // Default check (`unsafe-fixes` unset): safe gets [*], footer hints both `--fix` and `--fix --unsafe-fixes`.
+    let out = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            selector,
+            "--format",
+            "concise",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run concise check");
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("[python/import-alias] [*] "), "{stdout}");
+    assert!(!stdout.contains("[pandas/apply-pd-series] [*]"), "{stdout}");
+    assert!(
+        stderr.contains(
+            "[*] 1 fixable with `--fix` (1 unsafe fix available with `--fix --unsafe-fixes`)."
+        ),
+        "{stderr}"
+    );
+
+    // `--unsafe-fixes` without `--fix` promotes unsafe findings to [*] without mutating the file.
+    let preview = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            selector,
+            "--format",
+            "concise",
+            "--unsafe-fixes",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run preview");
+    assert_eq!(preview.status.code(), Some(1));
+    let preview_out = String::from_utf8_lossy(&preview.stdout);
+    let preview_err = String::from_utf8_lossy(&preview.stderr);
+    assert!(
+        preview_out.contains("[pandas/apply-pd-series] [*] "),
+        "{preview_out}"
+    );
+    assert!(
+        preview_err.contains("[*] 2 fixable with `--fix`."),
+        "{preview_err}"
+    );
+    assert!(!preview_err.contains("--unsafe-fixes"), "{preview_err}");
+    assert_eq!(fs::read_to_string(&sample).expect("read"), source);
+
+    // Explicit `unsafe-fixes = false` in config suppresses the unsafe hint.
+    let cfg = tmp.join("xpx.toml");
+    fs::write(&cfg, "unsafe-fixes = false\n").expect("write config");
+    let disabled = Command::new(bin)
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .args(["--select", selector, "--format", "concise"])
+        .arg(&sample)
+        .output()
+        .expect("run disabled config");
+    let disabled_err = String::from_utf8_lossy(&disabled.stderr);
+    assert!(
+        disabled_err.contains("[*] 1 fixable with `--fix`.\n"),
+        "{disabled_err}"
+    );
+    assert!(!disabled_err.contains("--unsafe-fixes"), "{disabled_err}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_fix_hints_with_statistics_json_and_stdin_fix() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_xpx");
+    let tmp = std::env::temp_dir().join(format!("xpx-fix-hints-stats-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let sample = tmp.join("app.py");
+    let source = "import typing as typing\nimport pandas as pd\ndef f(df):\n    return df['a'].apply(pd.Series)\n";
+    fs::write(&sample, source).expect("write app.py");
+    let selector = "python/import-alias,pandas/apply-pd-series";
+
+    // `--statistics` text shows Ruff-style [*]/[ ] and matching footer hint; `--format json` has no stderr hint.
+    let stats = Command::new(bin)
+        .args(["check", "--no-config", "--select", selector, "--statistics"])
+        .arg(&sample)
+        .output()
+        .expect("run stats");
+    let stats_out = String::from_utf8_lossy(&stats.stdout);
+    let stats_err = String::from_utf8_lossy(&stats.stderr);
+    assert!(
+        stats_out.contains("python/import-alias     [*]"),
+        "{stats_out}"
+    );
+    assert!(
+        stats_out.contains("pandas/apply-pd-series  [ ]"),
+        "{stats_out}"
+    );
+    assert!(
+        stats_err.contains(
+            "[*] 1 fixable with `--fix` (1 unsafe fix available with `--fix --unsafe-fixes`)."
+        ),
+        "{stats_err}"
+    );
+
+    let json = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            selector,
+            "--format",
+            "json",
+        ])
+        .arg(&sample)
+        .output()
+        .expect("run json");
+    assert!(
+        json.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+
+    // Stdin `--fix` writes fixed source to stdout and unsafe hint to stderr without [*] markers.
+    let mut child = Command::new(bin)
+        .args([
+            "check",
+            "--no-config",
+            "--select",
+            selector,
+            "--fix",
+            "--format",
+            "concise",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stdin fix");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(source.as_bytes())
+        .expect("write stdin");
+    let stdin_fix = child.wait_with_output().expect("wait stdin fix");
+    assert_eq!(stdin_fix.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&stdin_fix.stdout).starts_with("import typing\n"));
+    let stdin_err = String::from_utf8_lossy(&stdin_fix.stderr);
+    assert!(!stdin_err.contains("[*]"), "{stdin_err}");
+    assert!(
+        stdin_err.contains("1 unsafe fix available with `--fix --unsafe-fixes`."),
+        "{stdin_err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

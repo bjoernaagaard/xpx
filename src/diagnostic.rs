@@ -105,9 +105,79 @@ impl OutputFormat {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnsafeFixesMode {
+    /// Config unset and `--unsafe-fixes` not passed: apply/mark safe fixes and advertise remaining unsafe fixes.
+    #[default]
+    Hint,
+    /// Config explicitly set `unsafe-fixes = false` and `--unsafe-fixes` not passed: safe fixes only, suppress unsafe hints.
+    Disabled,
+    /// CLI `--unsafe-fixes` (overrides `false`) or config `unsafe-fixes = true`: include unsafe fixes.
+    Enabled,
+}
+
+impl UnsafeFixesMode {
+    #[must_use]
+    pub const fn resolve(cli_unsafe_fixes: bool, config_unsafe_fixes: Option<bool>) -> Self {
+        if cli_unsafe_fixes {
+            Self::Enabled
+        } else {
+            match config_unsafe_fixes {
+                Some(true) => Self::Enabled,
+                Some(false) => Self::Disabled,
+                None => Self::Hint,
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn applicability(self) -> Applicability {
+        match self {
+            Self::Enabled => Applicability::Unsafe,
+            Self::Hint | Self::Disabled => Applicability::Safe,
+        }
+    }
+
+    #[must_use]
+    pub const fn includes_unsafe(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixDisplayMode {
+    /// Read-only check mode: show `[*]` markers for eligible fixes and emit `--fix` / `--unsafe-fixes` hints.
+    Check(UnsafeFixesMode),
+    /// Fix application mode (`--fix`): suppress `[*]` markers and `--fix` hints, advertising remaining unsafe fixes only when `UnsafeFixesMode::Hint`.
+    Fix(UnsafeFixesMode),
+}
+
+impl Default for FixDisplayMode {
+    fn default() -> Self {
+        Self::Check(UnsafeFixesMode::Hint)
+    }
+}
+
+impl FixDisplayMode {
+    /// Applicability threshold for displaying `[*]` markers (`None` during `--fix` runs).
+    #[must_use]
+    pub const fn marker_applicability(self) -> Option<Applicability> {
+        match self {
+            Self::Check(mode) => Some(mode.applicability()),
+            Self::Fix(_) => None,
+        }
+    }
+}
+
+#[must_use]
+pub fn is_fix_applicable(diag: &Diagnostic, required: Applicability) -> bool {
+    diag.fix.as_ref().is_some_and(|fix| fix.applies(required))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FormatOptions {
     pub styled: bool,
     pub show_fixes: bool,
+    pub fix_mode: FixDisplayMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -142,10 +212,23 @@ pub fn compute_statistics(diagnostics: &[Diagnostic]) -> Vec<RuleStatistic> {
 
 #[must_use]
 pub fn format_statistics(summary: &CheckSummary, format: OutputFormat) -> String {
-    let stats = compute_statistics(&summary.diagnostics);
+    format_statistics_with_fix_mode(summary, format, FixDisplayMode::default())
+}
+
+#[must_use]
+pub fn format_statistics_with_fix_mode(
+    summary: &CheckSummary,
+    format: OutputFormat,
+    fix_mode: FixDisplayMode,
+) -> String {
     match format {
-        OutputFormat::Json => format_statistics_json(&stats),
-        OutputFormat::Pretty | OutputFormat::Concise => format_statistics_text(&stats),
+        OutputFormat::Json => {
+            let stats = compute_statistics(&summary.diagnostics);
+            format_statistics_json(&stats)
+        }
+        OutputFormat::Pretty | OutputFormat::Concise => {
+            format_statistics_text(&summary.diagnostics, fix_mode)
+        }
     }
 }
 
@@ -155,22 +238,60 @@ fn format_statistics_json(stats: &[RuleStatistic]) -> String {
     json
 }
 
-fn format_statistics_text(stats: &[RuleStatistic]) -> String {
-    let Some(first) = stats.first() else {
+fn format_statistics_text(diagnostics: &[Diagnostic], fix_mode: FixDisplayMode) -> String {
+    struct TextStatRow {
+        rule: &'static str,
+        count: usize,
+        eligible: usize,
+        summary: &'static str,
+    }
+
+    let marker_req = fix_mode.marker_applicability();
+    let mut counts: BTreeMap<&'static str, TextStatRow> = BTreeMap::new();
+    for diag in diagnostics {
+        let entry = counts.entry(diag.rule.id).or_insert_with(|| TextStatRow {
+            rule: diag.rule.id,
+            count: 0,
+            eligible: 0,
+            summary: diag.rule.summary,
+        });
+        entry.count += 1;
+        if marker_req.is_some_and(|req| is_fix_applicable(diag, req)) {
+            entry.eligible += 1;
+        }
+    }
+
+    let mut rows: Vec<TextStatRow> = counts.into_values().collect();
+    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.rule.cmp(b.rule)));
+    let Some(first) = rows.first() else {
         return String::new();
     };
     let count_width = first.count.to_string().len();
-    let rule_width = stats.iter().map(|s| s.rule.len()).max().unwrap_or(1);
-    let max_fixable = stats.iter().map(|s| s.fixable).max().unwrap_or(0);
-    let fixable_width = max_fixable.to_string().len();
+    let rule_width = rows.iter().map(|r| r.rule.len()).max().unwrap_or(1);
+    let show_markers = marker_req.is_some() && rows.iter().any(|r| r.eligible > 0);
 
     let mut out = String::new();
-    for stat in stats {
-        let _ = writeln!(
-            out,
-            "{:>count_width$}  {:<rule_width$}  {:>fixable_width$} fixable  {}",
-            stat.count, stat.rule, stat.fixable, stat.summary,
-        );
+    for row in rows {
+        if show_markers {
+            let marker = if row.eligible == row.count {
+                "[*]"
+            } else if row.eligible > 0 {
+                "[-]"
+            } else {
+                "[ ]"
+            };
+            let _ = writeln!(
+                out,
+                "{:>count_width$}  {:<rule_width$}  {marker}  {}",
+                row.count, row.rule, row.summary,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{:>count_width$}  {:<rule_width$}  {}",
+                row.count, row.rule, row.summary,
+            );
+        }
     }
     out
 }
@@ -261,6 +382,7 @@ pub fn format_diagnostics(summary: &CheckSummary, format: OutputFormat, styled: 
         FormatOptions {
             styled,
             show_fixes: false,
+            fix_mode: FixDisplayMode::default(),
         },
     )
 }
@@ -272,8 +394,45 @@ pub fn format_diagnostics_with_options(
 ) -> String {
     match format {
         OutputFormat::Pretty => format_pretty(summary, options),
-        OutputFormat::Concise => format_concise(summary),
+        OutputFormat::Concise => format_concise(summary, options),
         OutputFormat::Json => format_json(summary),
+    }
+}
+
+#[must_use]
+pub fn format_fix_hint(summary: &CheckSummary, fix_mode: FixDisplayMode) -> String {
+    let (fixable, unsafe_mode) = match fix_mode {
+        FixDisplayMode::Check(mode) => {
+            let required = mode.applicability();
+            let count = summary
+                .diagnostics
+                .iter()
+                .filter(|d| is_fix_applicable(d, required))
+                .count();
+            (count, mode)
+        }
+        FixDisplayMode::Fix(mode) => (0, mode),
+    };
+    let hidden_unsafe = if unsafe_mode == UnsafeFixesMode::Hint {
+        summary
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                !is_fix_applicable(d, Applicability::Safe)
+                    && is_fix_applicable(d, Applicability::Unsafe)
+            })
+            .count()
+    } else {
+        0
+    };
+    let unsafe_noun = if hidden_unsafe == 1 { "fix" } else { "fixes" };
+    match (fixable, hidden_unsafe) {
+        (0, 0) => String::new(),
+        (f, 0) => format!("[*] {f} fixable with `--fix`.\n"),
+        (0, u) => format!("{u} unsafe {unsafe_noun} available with `--fix --unsafe-fixes`.\n"),
+        (f, u) => format!(
+            "[*] {f} fixable with `--fix` ({u} unsafe {unsafe_noun} available with `--fix --unsafe-fixes`).\n"
+        ),
     }
 }
 
@@ -345,12 +504,18 @@ impl Evidence {
     }
 }
 
-fn format_concise(summary: &CheckSummary) -> String {
+fn format_concise(summary: &CheckSummary, options: FormatOptions) -> String {
+    let marker_req = options.fix_mode.marker_applicability();
     let mut out = String::new();
     for diag in &summary.diagnostics {
+        let fix_marker = if marker_req.is_some_and(|req| is_fix_applicable(diag, req)) {
+            " [*]"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "{}:{}:{}: [{}] {}",
+            "{}:{}:{}: [{}]{fix_marker} {}",
             diag.path.display(),
             diag.location.line,
             diag.location.column,
@@ -680,6 +845,7 @@ fn format_pretty(summary: &CheckSummary, options: FormatOptions) -> String {
     let mut line_indices: FxHashMap<&PathBuf, LineIndex> = FxHashMap::default();
     let mut out = String::new();
 
+    let marker_req = options.fix_mode.marker_applicability();
     for diag in &summary.diagnostics {
         let level = match diag.severity {
             Severity::Error => Level::ERROR,
@@ -687,7 +853,11 @@ fn format_pretty(summary: &CheckSummary, options: FormatOptions) -> String {
             Severity::Info => Level::INFO,
             Severity::Hint => Level::HELP,
         };
-        let title = format!("[{}] {}", diag.rule.id, diag.message);
+        let title = if marker_req.is_some_and(|req| is_fix_applicable(diag, req)) {
+            format!("[{}] [*] {}", diag.rule.id, diag.message)
+        } else {
+            format!("[{}] {}", diag.rule.id, diag.message)
+        };
         let start = diag.range.start().to_usize();
         let end = diag.range.end().to_usize();
 
@@ -1555,9 +1725,197 @@ mod tests {
             FormatOptions {
                 styled: false,
                 show_fixes: true,
+                fix_mode: FixDisplayMode::default(),
             },
         );
         assert!(rendered.contains("c = 3"), "{rendered}");
         assert!(rendered.contains("- b = 2"), "{rendered}");
+    }
+
+    #[test]
+    fn fix_hints_and_markers_follow_ruff_tri_state_and_fix_mode() {
+        use crate::rules::pandas::apply_pd_series::RULE as PANDAS_RULE;
+
+        let make = |rule: &'static RuleMeta, fix: Option<Fix>| Diagnostic {
+            evidence: Vec::new(),
+            rule,
+            severity: rule.severity,
+            path: PathBuf::from("a.py"),
+            range: TextRange::new(TextSize::from(0), TextSize::from(1)),
+            location: LineColumn {
+                line: OneIndexed::MIN,
+                column: OneIndexed::MIN,
+            },
+            message: "msg".to_string(),
+            fix,
+        };
+        let safe = || Some(Fix::safe_edit(Edit::insertion("x".to_string(), 0.into())));
+        let unsafe_fix = || Some(Fix::unsafe_edit(Edit::insertion("y".to_string(), 0.into())));
+        let display_only = || {
+            Some(Fix::display_only_edit(Edit::insertion(
+                "z".to_string(),
+                0.into(),
+            )))
+        };
+
+        let mixed = CheckSummary {
+            diagnostics: vec![
+                make(&RULE, safe()),
+                make(&PANDAS_RULE, unsafe_fix()),
+                make(&PANDAS_RULE, unsafe_fix()),
+                make(&PANDAS_RULE, display_only()),
+            ],
+            ..CheckSummary::default()
+        };
+
+        // Hint (unset): safe gets [*], unsafe advertised with plural noun, DisplayOnly ignored.
+        assert_eq!(
+            format_fix_hint(&mixed, FixDisplayMode::Check(UnsafeFixesMode::Hint)),
+            "[*] 1 fixable with `--fix` (2 unsafe fixes available with `--fix --unsafe-fixes`).\n"
+        );
+        // Disabled (`unsafe-fixes = false`): unsafe hint suppressed.
+        assert_eq!(
+            format_fix_hint(&mixed, FixDisplayMode::Check(UnsafeFixesMode::Disabled)),
+            "[*] 1 fixable with `--fix`.\n"
+        );
+        // Enabled (`--unsafe-fixes` or `unsafe-fixes = true`): safe + unsafe counted together.
+        assert_eq!(
+            format_fix_hint(&mixed, FixDisplayMode::Check(UnsafeFixesMode::Enabled)),
+            "[*] 3 fixable with `--fix`.\n"
+        );
+        // Fix mode suppresses `--fix` hint even if a safe fix remained; unsafe hint only in Hint mode.
+        assert_eq!(
+            format_fix_hint(&mixed, FixDisplayMode::Fix(UnsafeFixesMode::Hint)),
+            "2 unsafe fixes available with `--fix --unsafe-fixes`.\n"
+        );
+        assert_eq!(
+            format_fix_hint(&mixed, FixDisplayMode::Fix(UnsafeFixesMode::Disabled)),
+            ""
+        );
+        assert_eq!(
+            format_fix_hint(&mixed, FixDisplayMode::Fix(UnsafeFixesMode::Enabled)),
+            ""
+        );
+
+        // Singular unsafe fix wording.
+        let one_unsafe = CheckSummary {
+            diagnostics: vec![make(&PANDAS_RULE, unsafe_fix())],
+            ..CheckSummary::default()
+        };
+        assert_eq!(
+            format_fix_hint(&one_unsafe, FixDisplayMode::Check(UnsafeFixesMode::Hint)),
+            "1 unsafe fix available with `--fix --unsafe-fixes`.\n"
+        );
+        assert_eq!(
+            format_fix_hint(
+                &one_unsafe,
+                FixDisplayMode::Check(UnsafeFixesMode::Disabled)
+            ),
+            ""
+        );
+
+        // Concise markers reflect FixDisplayMode.
+        let concise_hint = format_diagnostics_with_options(
+            &mixed,
+            OutputFormat::Concise,
+            FormatOptions {
+                styled: false,
+                show_fixes: false,
+                fix_mode: FixDisplayMode::Check(UnsafeFixesMode::Hint),
+            },
+        );
+        assert!(concise_hint.contains("[arch/reindex-is-default] [*] msg"));
+        assert!(concise_hint.contains("[pandas/apply-pd-series] msg"));
+        assert!(!concise_hint.contains("[pandas/apply-pd-series] [*]"));
+
+        let concise_fix = format_diagnostics_with_options(
+            &mixed,
+            OutputFormat::Concise,
+            FormatOptions {
+                styled: false,
+                show_fixes: false,
+                fix_mode: FixDisplayMode::Fix(UnsafeFixesMode::Hint),
+            },
+        );
+        assert!(!concise_fix.contains("[*]"), "{concise_fix}");
+    }
+
+    #[test]
+    fn statistics_text_markers_follow_fix_display_mode() {
+        use crate::rules::pandas::apply_pd_series::RULE as PANDAS_RULE;
+
+        let make = |rule: &'static RuleMeta, fix: Option<Fix>| Diagnostic {
+            evidence: Vec::new(),
+            rule,
+            severity: rule.severity,
+            path: PathBuf::from("a.py"),
+            range: TextRange::new(TextSize::from(0), TextSize::from(1)),
+            location: LineColumn {
+                line: OneIndexed::MIN,
+                column: OneIndexed::MIN,
+            },
+            message: "msg".to_string(),
+            fix,
+        };
+        let safe = || Some(Fix::safe_edit(Edit::insertion("x".to_string(), 0.into())));
+        let unsafe_fix = || Some(Fix::unsafe_edit(Edit::insertion("y".to_string(), 0.into())));
+
+        let one_unsafe = CheckSummary {
+            diagnostics: vec![make(&PANDAS_RULE, unsafe_fix())],
+            ..CheckSummary::default()
+        };
+        let partial_stats = CheckSummary {
+            diagnostics: vec![
+                make(&RULE, safe()),
+                make(&RULE, None),
+                make(&PANDAS_RULE, unsafe_fix()),
+            ],
+            ..CheckSummary::default()
+        };
+        let stats_hint = format_statistics_with_fix_mode(
+            &partial_stats,
+            OutputFormat::Concise,
+            FixDisplayMode::Check(UnsafeFixesMode::Hint),
+        );
+        assert!(
+            stats_hint.contains("arch/reindex-is-default  [-]"),
+            "{stats_hint}"
+        );
+        assert!(
+            stats_hint.contains("pandas/apply-pd-series   [ ]"),
+            "{stats_hint}"
+        );
+
+        let stats_enabled = format_statistics_with_fix_mode(
+            &partial_stats,
+            OutputFormat::Concise,
+            FixDisplayMode::Check(UnsafeFixesMode::Enabled),
+        );
+        assert!(
+            stats_enabled.contains("pandas/apply-pd-series   [*]"),
+            "{stats_enabled}"
+        );
+
+        let stats_none_eligible = format_statistics_with_fix_mode(
+            &one_unsafe,
+            OutputFormat::Concise,
+            FixDisplayMode::Check(UnsafeFixesMode::Hint),
+        );
+        assert!(
+            !stats_none_eligible.contains("[ ]"),
+            "{stats_none_eligible}"
+        );
+        assert!(
+            !stats_none_eligible.contains("[*]"),
+            "{stats_none_eligible}"
+        );
+
+        let stats_fix = format_statistics_with_fix_mode(
+            &partial_stats,
+            OutputFormat::Concise,
+            FixDisplayMode::Fix(UnsafeFixesMode::Hint),
+        );
+        assert!(!stats_fix.contains("[-]"), "{stats_fix}");
+        assert!(!stats_fix.contains("[ ]"), "{stats_fix}");
     }
 }

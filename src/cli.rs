@@ -11,8 +11,8 @@ use serde::Serialize;
 use xpx::config::Config;
 pub use xpx::config::FailOn;
 use xpx::diagnostic::{
-    FormatOptions, OutputFormat, format_diagnostics_with_options, format_fix_summary,
-    format_statistics,
+    FixDisplayMode, FormatOptions, OutputFormat, UnsafeFixesMode, format_diagnostics_with_options,
+    format_fix_hint, format_fix_summary, format_statistics_with_fix_mode,
 };
 use xpx::registry::{FixSafety, META_RULES, Pack, RuleMeta, Severity, all_rules};
 use xpx::{CheckOptions, CheckSummary, FileIoError};
@@ -79,7 +79,7 @@ pub struct FixArgs {
     #[arg(long)]
     pub fix: bool,
 
-    /// Include unsafe autofixes when `--fix` is set
+    /// Include unsafe autofixes (and preview them as fixable in check-only runs)
     #[arg(long)]
     pub unsafe_fixes: bool,
 }
@@ -148,6 +148,7 @@ struct ResolvedCheck {
     options: CheckOptions,
     format: OutputFormat,
     fail_on: Option<Severity>,
+    fix_mode: FixDisplayMode,
 }
 
 #[derive(Debug, Serialize)]
@@ -304,11 +305,6 @@ fn load_config(args: &CheckArgs, input: InputMode<'_>) -> Result<Config> {
 }
 
 fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Result<ResolvedCheck> {
-    let fix_active = args.fix.fix;
-    if args.fix.unsafe_fixes && !fix_active {
-        bail!("`--unsafe-fixes` requires `--fix`");
-    }
-
     let stdin_fix = matches!(input, InputMode::Stdin(_)) && args.fix.fix;
     if stdin_fix && args.statistics {
         bail!("`--statistics` is not supported with `--fix` when reading from stdin");
@@ -340,8 +336,13 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
     let (select, ignore) = config.selectors(&args.select, &args.ignore);
     let rule_set = config.rule_set(select, ignore)?;
     let fail_on = resolve_threshold(min_severity, args.fail_on, config.fail_on(), args.exit_zero)?;
-    let unsafe_fixes =
-        fix_active && (args.fix.unsafe_fixes || config.unsafe_fixes().unwrap_or(false));
+    let unsafe_mode = UnsafeFixesMode::resolve(args.fix.unsafe_fixes, config.unsafe_fixes());
+    let unsafe_fixes = unsafe_mode.includes_unsafe();
+    let fix_mode = if args.fix.fix {
+        FixDisplayMode::Fix(unsafe_mode)
+    } else {
+        FixDisplayMode::Check(unsafe_mode)
+    };
     let capture_sources = if stdin_fix {
         format.needs_sources()
     } else {
@@ -359,6 +360,7 @@ fn resolve_check(args: &CheckArgs, input: InputMode<'_>, config: Config) -> Resu
         },
         format,
         fail_on,
+        fix_mode,
     })
 }
 
@@ -438,7 +440,7 @@ fn emit_stderr_errors(summary: &CheckSummary) {
     }
 }
 
-fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs) {
+fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs, fix_mode: FixDisplayMode) {
     let mut buf = String::new();
     if summary.fixes_applied > 0 {
         if args.show_fixes {
@@ -459,6 +461,7 @@ fn emit_stderr_footer(summary: &CheckSummary, args: &CheckArgs) {
             summary.io_errors.len()
         );
     }
+    buf.push_str(&format_fix_hint(summary, fix_mode));
     write_stderr(&buf);
 }
 
@@ -549,13 +552,14 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
                 FormatOptions {
                     styled: should_style_stderr(),
                     show_fixes: args.show_fixes,
+                    fix_mode: resolved.fix_mode,
                 },
             );
             if !rendered_diags.is_empty() {
                 write_stderr(&rendered_diags);
             }
         }
-        emit_stderr_footer(&summary, args);
+        emit_stderr_footer(&summary, args, resolved.fix_mode);
     } else {
         let emit_stderr = !resolved.format.is_structured() || args.statistics;
         if emit_stderr {
@@ -563,7 +567,7 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         }
 
         let rendered = if args.statistics {
-            format_statistics(&summary, resolved.format)
+            format_statistics_with_fix_mode(&summary, resolved.format, resolved.fix_mode)
         } else {
             format_diagnostics_with_options(
                 &summary,
@@ -571,6 +575,7 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
                 FormatOptions {
                     styled: should_style_stdout(),
                     show_fixes: args.show_fixes,
+                    fix_mode: resolved.fix_mode,
                 },
             )
         };
@@ -579,7 +584,7 @@ pub fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         }
 
         if !resolved.format.is_structured() {
-            emit_stderr_footer(&summary, args);
+            emit_stderr_footer(&summary, args, resolved.fix_mode);
         } else if args.show_fixes && summary.fixes_applied > 0 {
             write_stderr(&format_fix_summary(&summary));
         }
@@ -708,7 +713,7 @@ unsafe-fixes = true
         )
         .expect("valid config");
 
-        // Without CLI overrides, config values apply; `unsafe-fixes = true` does not fail without `--fix`.
+        // Without CLI overrides, config values apply; `unsafe-fixes = true` applies in check-only mode too.
         let bare = parse_check(&[]).expect("parses");
         let res = resolve_for_test(&bare, cfg.clone())
             .expect("config unsafe-fixes allowed without --fix");
@@ -716,13 +721,45 @@ unsafe-fixes = true
         assert_eq!(res.options.min_severity, Severity::Info);
         assert_eq!(res.fail_on, Some(Severity::Warning));
         assert!(!res.options.fix);
-        assert!(!res.options.unsafe_fixes);
+        assert!(res.options.unsafe_fixes);
+        assert_eq!(
+            res.fix_mode,
+            FixDisplayMode::Check(UnsafeFixesMode::Enabled)
+        );
 
         // With `--fix`, config `unsafe-fixes = true` activates unsafe fixes.
         let with_fix = parse_check(&["--fix"]).expect("parses");
         let res_fix = resolve_for_test(&with_fix, cfg.clone()).expect("ok");
         assert!(res_fix.options.fix);
         assert!(res_fix.options.unsafe_fixes);
+        assert_eq!(
+            res_fix.fix_mode,
+            FixDisplayMode::Fix(UnsafeFixesMode::Enabled)
+        );
+
+        // `--unsafe-fixes` is allowed without `--fix` and overrides explicit `unsafe-fixes = false`.
+        let disabled_cfg =
+            Config::parse_xpx_toml("unsafe-fixes = false\n", Path::new("/proj"), None)
+                .expect("valid config");
+        let res_disabled = resolve_for_test(&bare, disabled_cfg.clone()).expect("ok");
+        assert!(!res_disabled.options.unsafe_fixes);
+        assert_eq!(
+            res_disabled.fix_mode,
+            FixDisplayMode::Check(UnsafeFixesMode::Disabled)
+        );
+        let cli_unsafe_only = parse_check(&["--unsafe-fixes"]).expect("parses");
+        let res_cli_unsafe = resolve_for_test(&cli_unsafe_only, disabled_cfg).expect("ok");
+        assert!(!res_cli_unsafe.options.fix);
+        assert!(res_cli_unsafe.options.unsafe_fixes);
+        assert_eq!(
+            res_cli_unsafe.fix_mode,
+            FixDisplayMode::Check(UnsafeFixesMode::Enabled)
+        );
+        let res_unset = resolve_for_test(&bare, Config::default()).expect("ok");
+        assert_eq!(
+            res_unset.fix_mode,
+            FixDisplayMode::Check(UnsafeFixesMode::Hint)
+        );
 
         // Explicit CLI flags override config values.
         let cli_override = parse_check(&[
