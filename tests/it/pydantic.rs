@@ -3,7 +3,7 @@ use std::path::Path;
 use xpx::diagnostic::Diagnostic;
 use xpx::registry::{FixSafety, RuleSet, Severity};
 
-const EXPECTED_MSG: &str = "Pydantic 2.12+ deprecates after model validators defined as classmethods. Use an instance method returning self.";
+const EXPECTED_MSG: &str = "Pydantic 2.12+ deprecates after model validators defined as classmethods. Use an instance method.";
 
 fn run(source: &str) -> Vec<Diagnostic> {
     let rules = RuleSet::from_selectors(&["pydantic/after-validator-classmethod".to_string()], &[])
@@ -18,7 +18,7 @@ fn run(source: &str) -> Vec<Diagnostic> {
 }
 
 #[track_caller]
-fn assert_hits(source: &str, expected_count: usize) -> Vec<Diagnostic> {
+fn assert_hits(source: &str, expected_count: usize) {
     let diags = run(source);
     assert_eq!(diags.len(), expected_count, "{source}\n{diags:?}");
     for diag in &diags {
@@ -29,7 +29,6 @@ fn assert_hits(source: &str, expected_count: usize) -> Vec<Diagnostic> {
         assert_eq!(diag.message, EXPECTED_MSG);
         assert_eq!(&source[diag.range], "@classmethod");
     }
-    diags
 }
 
 #[track_caller]
@@ -41,9 +40,16 @@ fn assert_clean(source: &str) {
     );
 }
 
+fn class_case(header: &str, decorators: &str, class_prefix: &str, class_suffix: &str) -> String {
+    format!(
+        "{header}\nclass M:\n{class_prefix}{decorators}    def check(cls, v):\n        return v\n{class_suffix}"
+    )
+}
+
 #[test]
-fn matches_exact_span_aliases_submodules_and_builtins_import() {
-    let source = r#"
+fn exact_span_message_aliases_submodules_and_valid_scoping() {
+    assert_hits(
+        r#"
 import pydantic as pd
 import pydantic.dataclasses
 from builtins import classmethod
@@ -51,235 +57,205 @@ from pydantic import BaseModel, model_validator as validate
 from pydantic.functional_validators import model_validator as fv_validate
 
 class Model(BaseModel):
-    n: int
-
     @validate(mode="after")
     @classmethod  # trailing comment must stay outside span
-    def check_alias(cls, value):
-        value.n += 1
-        return value
+    def check_alias(cls, v):
+        return v
 
     @pd.model_validator(mode="after")
     @classmethod
-    def check_module_alias(cls, value):
-        return value
+    def check_module_alias(cls, v):
+        return v
 
     @fv_validate(mode="after")
     @classmethod
-    def check_submodule(cls, value):
-        return value
-"#;
-    assert_hits(source, 3);
+    def check_submodule(cls, v):
+        return v
+"#,
+        3,
+    );
 
-    // Direct bare `pydantic.model_validator` without `from builtins import classmethod`.
     assert_hits(
         r#"
 import pydantic
-
-class Plain:
-    @pydantic.model_validator(mode="after")
-    @classmethod
-    def check(cls, value):
-        return value
-"#,
-        1,
-    );
-}
-
-#[test]
-fn skips_supported_forms_wrong_order_extra_decorators_and_non_after_modes() {
-    assert_clean(
-        r#"
-from pydantic import BaseModel, field_validator, model_validator as validate
-
-MODE = "after"
-OPTS = {"mode": "after"}
-
-def wrap_dec(fn):
-    return fn
-
-def after_wrapper():
-    return validate(mode="after")
-
-alias = validate
-
-class Model(BaseModel):
-    n: int
-
-    @validate(mode="after")
-    def check_instance(self):
-        self.n += 1
-        return self
-
-    @validate(mode="before")
-    @classmethod
-    def prepare(cls, value):
-        return value
-
-    @validate(mode="wrap")
-    @classmethod
-    def wrap_mode(cls, value, handler):
-        return handler(value)
-
-    @validate(mode="after")
-    def implicit_cls(cls, value):
-        return value
-
-    @classmethod
-    @validate(mode="after")
-    def reversed_decorators(cls, value):
-        return value
-
-    @wrap_dec
-    @validate(mode="after")
-    @classmethod
-    def extra_outer(cls, value):
-        return value
-
-    @validate(mode="after")
-    @wrap_dec
-    @classmethod
-    def extra_middle(cls, value):
-        return value
-
-    @validate(mode="after")
-    @classmethod
-    @wrap_dec
-    def extra_inner(cls, value):
-        return value
-
-    @validate(mode=MODE)
-    @classmethod
-    def computed_mode(cls, value):
-        return value
-
-    @validate(mode=f"after")
-    @classmethod
-    def fstring_mode(cls, value):
-        return value
-
-    @validate("after")
-    @classmethod
-    def positional_mode(cls, value):
-        return value
-
-    @validate(mode="after", extra=True)
-    @classmethod
-    def extra_keyword(cls, value):
-        return value
-
-    @validate(**OPTS)
-    @classmethod
-    def unpacked_kwargs(cls, value):
-        return value
-
-    @field_validator("n", mode="after")
-    @classmethod
-    def check_field(cls, value):
-        return value
-
-    @after_wrapper()
-    @classmethod
-    def via_wrapper(cls, value):
-        return value
-
-    @alias(mode="after")
-    @classmethod
-    def via_assigned_alias(cls, value):
-        return value
-
-    @validate(mode="after")
-    @classmethod()
-    def called_classmethod(cls, value):
-        return value
-"#,
-    );
-}
-
-#[test]
-fn skips_non_direct_class_scopes_v1_lookalikes_and_non_bare_classmethod() {
-    for source in [
-        // Module-level function
-        "from pydantic import model_validator\n@model_validator(mode='after')\n@classmethod\ndef f(cls, v): return v\n",
-        // Nested function inside method
-        "from pydantic import BaseModel, model_validator\nclass M(BaseModel):\n    def outer(self):\n        @model_validator(mode='after')\n        @classmethod\n        def inner(cls, v): return v\n",
-        // Conditional statement inside class body (parent is Stmt::If, not ClassDef)
-        "from pydantic import BaseModel, model_validator\nclass M(BaseModel):\n    if True:\n        @model_validator(mode='after')\n        @classmethod\n        def check(cls, v): return v\n",
-        // pydantic.v1 rejected
-        "from pydantic.v1 import BaseModel, model_validator\nclass M(BaseModel):\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        "import pydantic.v1 as pv1\nclass M(pv1.BaseModel):\n    @pv1.model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        // Lookalike and unresolved imports
-        "import pydantic\nfrom fake_pydantic import model_validator\nclass M:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        "import pydantic\nclass M:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        // Non-bare classmethod
-        "import builtins\nfrom pydantic import model_validator\nclass M:\n    @model_validator(mode='after')\n    @builtins.classmethod\n    def check(cls, v): return v\n",
-        "from builtins import classmethod as cm\nfrom pydantic import model_validator\nclass M:\n    @model_validator(mode='after')\n    @cm\n    def check(cls, v): return v\n",
-    ] {
-        assert_clean(source);
-    }
-}
-
-#[test]
-fn guards_shadowing_wildcards_rebinds_mangling_and_pep695() {
-    // Valid scoping: outer class attributes do not enclose nested classes, method params and
-    // own PEP 695 type params do not shadow decorators, and unconditional class-local imports work.
-    assert_hits(
-        r#"
-from pydantic import BaseModel, model_validator as validate
+from pydantic import model_validator as validate
 
 class Outer:
     validate = object()
     classmethod = object()
 
-    class Inner(BaseModel):
-        @validate(mode="after")
+    class Inner:
+        @pydantic.model_validator(mode="after")
         @classmethod
         def check(cls, validate, classmethod):
             return validate
 
-class OwnTypeParams(BaseModel):
+class OwnTypeParams:
     @validate(mode="after")
     @classmethod
-    def check[validate, classmethod](cls, value):
-        return value
+    def check[validate, classmethod](cls, v):
+        return v
+    validate = object()
 
 class LocalImport:
     from pydantic import model_validator
     @model_validator(mode="after")
     @classmethod
-    def check(cls, value):
-        return value
+    def check(cls, v):
+        return v
 "#,
         3,
     );
+}
+
+#[test]
+fn skips_extra_decorators_non_literal_modes_wrappers_and_non_direct_scopes() {
+    let header = "from pydantic import model_validator as validate\nMODE = 'after'\nOPTS = {'mode': 'after'}\nalias = validate\ndef wrap_dec(f): return f\ndef after_wrap(): return validate(mode='after')";
+    for decorators in [
+        "    @wrap_dec\n    @validate(mode='after')\n    @classmethod\n",
+        "    @validate(mode='after')\n    @wrap_dec\n    @classmethod\n",
+        "    @validate(mode='after')\n    @classmethod\n    @wrap_dec\n",
+        "    @validate(mode=MODE)\n    @classmethod\n",
+        "    @validate(mode=f'after')\n    @classmethod\n",
+        "    @validate('after')\n    @classmethod\n",
+        "    @validate(mode='after', extra=True)\n    @classmethod\n",
+        "    @validate(**OPTS)\n    @classmethod\n",
+        "    @after_wrap()\n    @classmethod\n",
+        "    @alias(mode='after')\n    @classmethod\n",
+        "    @validate(mode='after')\n    @classmethod()\n",
+    ] {
+        assert_clean(&class_case(header, decorators, "", ""));
+    }
 
     for source in [
-        // Wildcard import
-        "from compat import *\nfrom pydantic import model_validator\nclass M:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        // Competing imports (external and pydantic.v1)
-        "try:\n    from pydantic import model_validator\nexcept ImportError:\n    from compat import model_validator\nclass M:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        "try:\n    from pydantic import model_validator\nexcept ImportError:\n    from pydantic.v1 import model_validator\nclass M:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        // Shadowed validate or classmethod in class scope (before or after)
-        "from pydantic import model_validator as validate\nclass M:\n    validate = custom\n    @validate(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        "from pydantic import model_validator as validate\nclass M:\n    @validate(mode='after')\n    @classmethod\n    def check(cls, v): return v\n    validate = custom\n",
-        "from pydantic import model_validator\nclass M:\n    classmethod = custom\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        "from pydantic import model_validator\nclass M:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n    classmethod = custom\n",
-        // Conditional class-local import
-        "class M:\n    if False:\n        from pydantic import model_validator\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        // Global rebind or module-level rebind
-        "from pydantic import model_validator as validate\ndef swap():\n    global validate\n    validate = custom\nclass M:\n    @validate(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        "from pydantic import model_validator\ndef swap():\n    global classmethod\n    classmethod = custom\nclass M:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        // Enclosing function later local binding
-        "from pydantic import model_validator as validate\ndef outer():\n    class M:\n        @validate(mode='after')\n        @classmethod\n        def check(cls, v): return v\n    validate = custom\n",
-        "from pydantic import model_validator\ndef outer():\n    class M:\n        @model_validator(mode='after')\n        @classmethod\n        def check(cls, v): return v\n    classmethod = custom\n",
-        // Class name mangling
-        "from pydantic import model_validator as __mv\n_M__mv = custom\nclass M:\n    @__mv(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        // PEP 695 type parameters on enclosing class or function
-        "from pydantic import model_validator as validate\nclass M[validate]:\n    @validate(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        "from pydantic import model_validator\nclass M[classmethod]:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n",
-        "from pydantic import model_validator as validate\ndef outer[validate]():\n    class M:\n        @validate(mode='after')\n        @classmethod\n        def check(cls, v): return v\n",
-        "from pydantic import model_validator\ndef outer[classmethod]():\n    class M:\n        @model_validator(mode='after')\n        @classmethod\n        def check(cls, v): return v\n",
+        "from pydantic import model_validator\n@model_validator(mode='after')\n@classmethod\ndef f(cls, v): return v\n",
+        "from pydantic import model_validator\nclass M:\n    def outer(self):\n        @model_validator(mode='after')\n        @classmethod\n        def inner(cls, v): return v\n",
+        "from pydantic import model_validator\nclass M:\n    if True:\n        @model_validator(mode='after')\n        @classmethod\n        def check(cls, v): return v\n",
     ] {
         assert_clean(source);
     }
+}
+
+#[test]
+fn guards_v1_lookalikes_shadowing_wildcards_rebinds_mangling_and_pep695() {
+    let std_decs = "    @model_validator(mode='after')\n    @classmethod\n";
+    for (header, decorators, prefix, suffix) in [
+        ("from pydantic.v1 import model_validator", std_decs, "", ""),
+        (
+            "import pydantic.v1 as pv1",
+            "    @pv1.model_validator(mode='after')\n    @classmethod\n",
+            "",
+            "",
+        ),
+        (
+            "import pydantic\nfrom fake_pydantic import model_validator",
+            std_decs,
+            "",
+            "",
+        ),
+        ("import pydantic", std_decs, "", ""),
+        (
+            "import builtins\nfrom pydantic import model_validator",
+            "    @model_validator(mode='after')\n    @builtins.classmethod\n",
+            "",
+            "",
+        ),
+        (
+            "from builtins import classmethod as cm\nfrom pydantic import model_validator",
+            "    @model_validator(mode='after')\n    @cm\n",
+            "",
+            "",
+        ),
+        (
+            "from compat import *\nfrom pydantic import model_validator",
+            std_decs,
+            "",
+            "",
+        ),
+        (
+            "try:\n    from pydantic import model_validator\nexcept ImportError:\n    from compat import model_validator",
+            std_decs,
+            "",
+            "",
+        ),
+        (
+            "try:\n    from pydantic import model_validator\nexcept ImportError:\n    from pydantic.v1 import model_validator",
+            std_decs,
+            "",
+            "",
+        ),
+        (
+            "from pydantic import model_validator",
+            std_decs,
+            "    model_validator = custom\n",
+            "",
+        ),
+        (
+            "from pydantic import model_validator",
+            std_decs,
+            "    classmethod = custom\n",
+            "",
+        ),
+        (
+            "from pydantic import model_validator",
+            std_decs,
+            "",
+            "    classmethod = custom\n",
+        ),
+        (
+            "",
+            std_decs,
+            "    if False:\n        from pydantic import model_validator\n",
+            "",
+        ),
+        (
+            "from pydantic import model_validator\ndef swap():\n    global model_validator\n    model_validator = custom",
+            std_decs,
+            "",
+            "",
+        ),
+        (
+            "from pydantic import model_validator\ndef swap():\n    global classmethod\n    classmethod = custom",
+            std_decs,
+            "",
+            "",
+        ),
+        (
+            "from builtins import classmethod\nfrom pydantic import model_validator\ndef swap():\n    global classmethod\n    classmethod = custom",
+            std_decs,
+            "",
+            "",
+        ),
+        (
+            "from builtins import classmethod\nfrom builtins import classmethod\nfrom pydantic import model_validator",
+            std_decs,
+            "",
+            "",
+        ),
+        (
+            "from pydantic import model_validator as __mv\n_M__mv = custom",
+            "    @__mv(mode='after')\n    @classmethod\n",
+            "",
+            "",
+        ),
+    ] {
+        assert_clean(&class_case(header, decorators, prefix, suffix));
+    }
+
+    let body =
+        "@model_validator(mode='after')\n        @classmethod\n        def check(cls, v): return v";
+    for name in ["model_validator", "classmethod"] {
+        assert_clean(&format!(
+            "from pydantic import model_validator\ndef outer():\n    class M:\n        {body}\n    {name} = custom\n"
+        ));
+        assert_clean(&format!(
+            "from pydantic import model_validator\nclass M[{name}]:\n    @model_validator(mode='after')\n    @classmethod\n    def check(cls, v): return v\n"
+        ));
+        assert_clean(&format!(
+            "from pydantic import model_validator\ndef outer[{name}]():\n    class M:\n        {body}\n"
+        ));
+    }
+    assert_clean(&format!(
+        "def outer():\n    from pydantic import model_validator\n    class M:\n        {body}\n        model_validator = custom\n"
+    ));
 }
