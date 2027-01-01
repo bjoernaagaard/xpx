@@ -38,6 +38,7 @@ mod pyarrow;
 mod pydantic;
 mod pymc;
 mod pymoo;
+mod pytest;
 mod python;
 mod quantile_forest;
 mod scipy;

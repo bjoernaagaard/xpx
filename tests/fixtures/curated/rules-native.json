@@ -303,6 +303,17 @@
       ]
     },
     {
+      "full_id": "pytest/wide-scope-instance-fixture",
+      "id": "wide-scope-instance-fixture",
+      "pack": "pytest",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/any-eq-to-in",
       "id": "any-eq-to-in",
       "pack": "python",
