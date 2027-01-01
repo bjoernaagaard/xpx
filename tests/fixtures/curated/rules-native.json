@@ -444,6 +444,17 @@
           "fix_safety": null
         }
       ]
+    },
+    {
+      "full_id": "pyarrow/read-parquet-all-columns",
+      "id": "read-parquet-all-columns",
+      "pack": "pyarrow",
+      "severity": "info",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }

@@ -1,5 +1,6 @@
 pub mod concat_in_loop;
 pub mod parquet_null_comparison_filter;
+pub mod read_parquet_all_columns;
 
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 
@@ -8,7 +9,11 @@ use crate::edits::has_class_scope_name_collision;
 use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::ambiguous_class_binding;
 
-pub const RULES: &[&RuleMeta] = &[&parquet_null_comparison_filter::RULE, &concat_in_loop::RULE];
+pub const RULES: &[&RuleMeta] = &[
+    &parquet_null_comparison_filter::RULE,
+    &concat_in_loop::RULE,
+    &read_parquet_all_columns::RULE,
+];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
 
@@ -35,17 +40,22 @@ pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
 pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
     match call.func.as_ref() {
         Expr::Attribute(attr)
-            if !matches!(
+            if attr.attr.as_str() == "select"
+                && checker.is_rule_enabled(&read_parquet_all_columns::RULE) =>
+        {
+            read_parquet_all_columns::check(checker, call, attr);
+        }
+        Expr::Attribute(attr)
+            if matches!(
                 attr.attr.as_str(),
                 "read_table" | "ParquetDataset" | "filters_to_expression"
-            ) =>
+            ) && checker.is_rule_enabled(&parquet_null_comparison_filter::RULE) =>
         {
-            return;
+            parquet_null_comparison_filter::check(checker, call);
         }
-        Expr::Attribute(_) | Expr::Name(_) => {}
-        _ => return,
-    }
-    if checker.is_rule_enabled(&parquet_null_comparison_filter::RULE) {
-        parquet_null_comparison_filter::check(checker, call);
+        Expr::Name(_) if checker.is_rule_enabled(&parquet_null_comparison_filter::RULE) => {
+            parquet_null_comparison_filter::check(checker, call);
+        }
+        _ => {}
     }
 }

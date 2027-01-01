@@ -4,11 +4,13 @@ use xpx::registry::{RuleSet, Severity};
 
 const PARQUET_RULE_ID: &str = "pyarrow/parquet-null-comparison-filter";
 const CONCAT_RULE_ID: &str = "pyarrow/concat-in-loop";
+const READ_PARQUET_RULE_ID: &str = "pyarrow/read-parquet-all-columns";
 const EQUAL_MSG: &str = "Comparing a Parquet field to None can drop null rows. Use a field expression with is_null() to test for nulls.";
 const NOT_EQUAL_MSG: &str = "Comparing a Parquet field to None can drop valid rows. Use a field expression with is_valid() to test for non-null values.";
 const CONCAT_IN_LOOP_MSG: &str = "Repeated concatenation rebuilds earlier chunks or copies earlier values. If you only need the final result and can buffer independent, stable parts, concatenate once with the seed first.";
+const READ_PARQUET_MSG: &str = "If you only need some columns, pass their names in columns= to read_table to avoid decoding columns you discard.";
 
-fn assert_rule_hits(source: &str, rule_id: &str, expected: &[(&str, &str)]) {
+fn assert_rule_hits(source: &str, rule_id: &str, severity: Severity, expected: &[(&str, &str)]) {
     let rules = RuleSet::from_selectors(&["pyarrow".into()], &[]).unwrap();
     let result = xpx::check_source(source, Path::new("analysis.py"), &rules);
     assert!(result.syntax_error.is_none(), "{:?}", result.syntax_error);
@@ -17,7 +19,7 @@ fn assert_rule_hits(source: &str, rule_id: &str, expected: &[(&str, &str)]) {
         .into_iter()
         .map(|diag| {
             assert_eq!(diag.rule.id, rule_id);
-            assert_eq!(diag.severity, Severity::Warning);
+            assert_eq!(diag.severity, severity);
             assert!(diag.fix.is_none());
             (source[diag.range].to_string(), diag.message)
         })
@@ -30,7 +32,7 @@ fn assert_rule_hits(source: &str, rule_id: &str, expected: &[(&str, &str)]) {
 }
 
 fn assert_hits(source: &str, expected: &[(&str, &str)]) {
-    assert_rule_hits(source, PARQUET_RULE_ID, expected);
+    assert_rule_hits(source, PARQUET_RULE_ID, Severity::Warning, expected);
 }
 
 fn assert_concat_hits(source: &str, expected_spans: &[&str]) {
@@ -38,7 +40,15 @@ fn assert_concat_hits(source: &str, expected_spans: &[&str]) {
         .iter()
         .map(|&span| (span, CONCAT_IN_LOOP_MSG))
         .collect();
-    assert_rule_hits(source, CONCAT_RULE_ID, &expected);
+    assert_rule_hits(source, CONCAT_RULE_ID, Severity::Warning, &expected);
+}
+
+fn assert_read_parquet_hits(source: &str, expected_spans: &[&str]) {
+    let expected: Vec<(&str, &str)> = expected_spans
+        .iter()
+        .map(|&span| (span, READ_PARQUET_MSG))
+        .collect();
+    assert_rule_hits(source, READ_PARQUET_RULE_ID, Severity::Info, &expected);
 }
 
 fn assert_disabled_selection(source: &str, rule_id: &str) {
@@ -245,6 +255,12 @@ for part in tables:
     out = pa.concat_tables([out, part])
 ",
         CONCAT_RULE_ID,
+    );
+    assert_disabled_selection(
+        r#"import pyarrow.parquet as pq
+pq.read_table(path).select(["id", "value"])
+"#,
+        READ_PARQUET_RULE_ID,
     );
 }
 
@@ -470,5 +486,162 @@ for part in tables:
         "import pyarrow as pa\nif alt:\n    import other as pa\nfor part in tables:\n    out = pa.concat_tables([out, part])\n",
     ] {
         assert_concat_hits(negative, &[]);
+    }
+}
+
+#[test]
+fn read_parquet_all_columns_golden_fixture_spans_and_messages() {
+    let source = include_str!("../fixtures/curated/samples/pyarrow/read_parquet_all_columns.py");
+    assert_read_parquet_hits(
+        source,
+        &[
+            r#"pq.read_table(path).select(["id", "value"])"#,
+            r#"read(source=path).select(("value", "id"))"#,
+        ],
+    );
+}
+
+#[test]
+fn read_parquet_all_columns_detects_import_forms_chained_tail_and_decoded_strings() {
+    assert_read_parquet_hits(
+        r#"import pyarrow as pa
+import pyarrow.parquet
+from pyarrow import parquet
+from pyarrow.parquet import read_table as load
+
+pa.parquet.read_table(path).select(["id"]).to_pandas()
+pyarrow.parquet.read_table(source=path).select(("only",))
+parquet.read_table(path).select(["a" "b", r"c"])
+load(path).select(["id", "value"]).select(["id"])
+"#,
+        &[
+            r#"pa.parquet.read_table(path).select(["id"])"#,
+            r#"pyarrow.parquet.read_table(source=path).select(("only",))"#,
+            r#"parquet.read_table(path).select(["a" "b", r"c"])"#,
+            r#"load(path).select(["id", "value"])"#,
+        ],
+    );
+}
+
+#[test]
+fn read_parquet_all_columns_skips_non_matching_reader_and_selector_shapes() {
+    assert_read_parquet_hits(
+        r#"import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+from pyarrow.parquet import read_table as read
+
+pq.read_table(path, columns=["id"]).select(["id"])
+pq.read_table(path, filters=terms).select(["id"])
+pq.read_table(path, schema=schema).select(["id"])
+pq.read_table(path, memory_map=True).select(["id"])
+pq.read_table(path, **opts).select(["id"])
+pq.read_table(source=path, **opts).select(["id"])
+pq.read_table(*paths).select(["id"])
+pq.read_table(**opts).select(["id"])
+pq.read_table(other=path).select(["id"])
+pq.read_table().select(["id"])
+pq.read_table(path).combine_chunks().select(["id"])
+pq.ParquetFile(path).read().select(["id"])
+pq.ParquetDataset(path).read().select(["id"])
+pq.read_pandas(path).select(["id"])
+pa.read_table(path).select(["id"])
+pd.read_parquet(path).select(["id"])
+pq.read_table(path).select(["s.x"])
+pq.read_table(path).select(["s\x2ex"])
+pq.read_table(path).select(["."])
+pq.read_table(path).select([""])
+pq.read_table(path).select(["id", ""])
+pq.read_table(path).select(["id", "id"])
+pq.read_table(path).select(["a" "b", "ab"])
+pq.read_table(path).select(["\x69d", "id"])
+pq.read_table(path).select([0])
+pq.read_table(path).select([b"id"])
+pq.read_table(path).select([f"id"])
+pq.read_table(path).select(["a" + "b"])
+pq.read_table(path).select([])
+pq.read_table(path).select(())
+pq.read_table(path).select({"id"})
+pq.read_table(path).select("id")
+pq.read_table(path).select(names)
+pq.read_table(path).select(["id", *more])
+pq.read_table(path).select(*cols)
+pq.read_table(path).select(columns=["id"])
+pq.read_table(path).select(["id"], **kw)
+pq.read_table(path).select(["id"], extra)
+pq.read_table(path).select()
+table = read(path)
+table.select(["id"])
+other.read_table(path).select(["id"])
+"#,
+        &[],
+    );
+}
+
+#[test]
+fn read_parquet_all_columns_guards_imports_shadowing_reassignment_relative_and_scopes() {
+    assert_read_parquet_hits(
+        r#"import pyarrow.parquet as pq
+from pyarrow.parquet import read_table as read
+
+class Clean:
+    table = pq.read_table(path).select(["ok"])
+
+def local_import(path):
+    import pyarrow.parquet as local_pq
+    return local_pq.read_table(path).select(("local",))
+
+def param_shadow(pq, read):
+    pq.read_table(path).select(["id"])
+    read(path).select(["id"])
+
+def late_local():
+    pq.read_table(path).select(["id"])
+    pq = fake
+
+def type_param[pq]():
+    pq.read_table(path).select(["id"])
+
+class Collision:
+    table = pq.read_table(path).select(["id"])
+    pq = fake
+
+def self_rec():
+    return self_rec()
+
+self_rec().select(["id"])
+x = x.copy()
+x.select(["id"])
+"#,
+        &[
+            r#"pq.read_table(path).select(["ok"])"#,
+            r#"local_pq.read_table(path).select(("local",))"#,
+        ],
+    );
+
+    for negative in [
+        r#"pq.read_table(path).select(["id"])"#,
+        r#"from .pyarrow import parquet as pq
+pq.read_table(path).select(["id"])"#,
+        r#"import pyarrow as pa
+from .parquet import read_table
+read_table(path).select(["id"])"#,
+        r#"import pyarrow.parquet as pq
+from compat import *
+pq.read_table(path).select(["id"])"#,
+        r#"from pyarrow.parquet import read_table as read
+read = fake
+read(path).select(["id"])"#,
+        r#"from pyarrow.parquet import read_table as read
+def rebind():
+    global read
+    read = fake
+read(path).select(["id"])"#,
+        r#"import pyarrow.parquet as pq
+if alt:
+    import other.parquet as pq
+pq.read_table(path).select(["id"])"#,
+    ] {
+        assert_read_parquet_hits(negative, &[]);
     }
 }
