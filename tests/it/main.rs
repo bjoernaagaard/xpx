@@ -34,6 +34,7 @@ mod optuna_integration;
 mod pandas;
 mod plotly;
 mod polars;
+mod pyarrow;
 mod pymc;
 mod pymoo;
 mod python;

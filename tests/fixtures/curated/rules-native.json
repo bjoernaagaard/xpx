@@ -422,6 +422,17 @@
           "fix_safety": null
         }
       ]
+    },
+    {
+      "full_id": "pyarrow/parquet-null-comparison-filter",
+      "id": "parquet-null-comparison-filter",
+      "pack": "pyarrow",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }
