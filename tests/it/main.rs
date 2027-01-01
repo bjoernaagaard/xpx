@@ -36,6 +36,7 @@ mod plotly;
 mod polars;
 mod pymc;
 mod pymoo;
+mod pytest;
 mod python;
 mod quantile_forest;
 mod scipy;

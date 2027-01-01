@@ -422,6 +422,17 @@
           "fix_safety": null
         }
       ]
+    },
+    {
+      "full_id": "pytest/wide-scope-instance-fixture",
+      "id": "wide-scope-instance-fixture",
+      "pack": "pytest",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }
