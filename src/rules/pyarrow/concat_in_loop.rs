@@ -1,3 +1,4 @@
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{Expr, Stmt, StmtFor};
 use ruff_text_size::Ranged;
 
@@ -12,13 +13,16 @@ pub static RULE: RuleMeta = RuleMeta {
     pack: Pack::PyArrow,
     severity: Severity::Warning,
     fix_safety: FixSafety::None,
-    summary: "Collect Arrow tables or arrays and concatenate once instead of growing an accumulator in a loop.",
+    summary: "Concatenate independent, stable Arrow tables or arrays once instead of growing an accumulator in a loop.",
 };
 
-const MESSAGE: &str = "Repeated concatenation rebuilds earlier chunks or copies earlier values. If only the final result is needed, collect the parts and concatenate once, keeping the seed first.";
+const MESSAGE: &str = "Repeated concatenation rebuilds earlier chunks or copies earlier values. If you only need the final result and can buffer independent, stable parts, concatenate once with the seed first.";
 
 pub fn check(checker: &mut Checker<'_>, stmt_for: &StmtFor) {
-    if stmt_for.is_async || !stmt_for.orelse.is_empty() {
+    if stmt_for.is_async
+        || !stmt_for.orelse.is_empty()
+        || is_empty_or_singleton_literal(&stmt_for.iter)
+    {
         return;
     }
     let Expr::Name(loop_target) = stmt_for.target.as_ref() else {
@@ -60,8 +64,29 @@ pub fn check(checker: &mut Checker<'_>, stmt_for: &StmtFor) {
         qname.segments(),
         ["pyarrow", "concat_tables" | "concat_arrays"]
     ) || !resolves_to_pyarrow(checker, &call.func)
+        || rebinds_accumulator_in_iter(&stmt_for.iter, &accum.id)
     {
         return;
     }
     checker.report(&RULE, call.range(), MESSAGE);
+}
+
+fn is_empty_or_singleton_literal(expr: &Expr) -> bool {
+    let elts = match expr {
+        Expr::List(list) => list.elts.as_slice(),
+        Expr::Tuple(tuple) => tuple.elts.as_slice(),
+        Expr::Set(set) => set.elts.as_slice(),
+        _ => return false,
+    };
+    elts.len() <= 1 && !elts.iter().any(Expr::is_starred_expr)
+}
+
+fn rebinds_accumulator_in_iter(iter: &Expr, accum: &str) -> bool {
+    any_over_expr(iter, |expr| {
+        matches!(
+            expr,
+            Expr::Named(named)
+                if matches!(named.target.as_ref(), Expr::Name(name) if name.id.as_str() == accum)
+        )
+    })
 }

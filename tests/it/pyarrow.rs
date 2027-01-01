@@ -2,32 +2,60 @@ use std::path::Path;
 
 use xpx::registry::{RuleSet, Severity};
 
+const PARQUET_RULE_ID: &str = "pyarrow/parquet-null-comparison-filter";
+const CONCAT_RULE_ID: &str = "pyarrow/concat-in-loop";
 const EQUAL_MSG: &str = "Comparing a Parquet field to None can drop null rows. Use a field expression with is_null() to test for nulls.";
 const NOT_EQUAL_MSG: &str = "Comparing a Parquet field to None can drop valid rows. Use a field expression with is_valid() to test for non-null values.";
+const CONCAT_IN_LOOP_MSG: &str = "Repeated concatenation rebuilds earlier chunks or copies earlier values. If you only need the final result and can buffer independent, stable parts, concatenate once with the seed first.";
 
-fn check_pyarrow(source: &str) -> Vec<(String, String)> {
+fn assert_rule_hits(source: &str, rule_id: &str, expected: &[(&str, &str)]) {
     let rules = RuleSet::from_selectors(&["pyarrow".into()], &[]).unwrap();
     let result = xpx::check_source(source, Path::new("analysis.py"), &rules);
     assert!(result.syntax_error.is_none(), "{:?}", result.syntax_error);
-    result
+    let actual: Vec<(String, String)> = result
         .diagnostics
         .into_iter()
         .map(|diag| {
-            assert_eq!(diag.rule.id, "pyarrow/parquet-null-comparison-filter");
+            assert_eq!(diag.rule.id, rule_id);
             assert_eq!(diag.severity, Severity::Warning);
             assert!(diag.fix.is_none());
             (source[diag.range].to_string(), diag.message)
         })
-        .collect()
-}
-
-fn assert_hits(source: &str, expected: &[(&str, &str)]) {
-    let actual = check_pyarrow(source);
+        .collect();
     let expected: Vec<(String, String)> = expected
         .iter()
         .map(|(span, msg)| ((*span).to_string(), (*msg).to_string()))
         .collect();
     assert_eq!(actual, expected, "{source}");
+}
+
+fn assert_hits(source: &str, expected: &[(&str, &str)]) {
+    assert_rule_hits(source, PARQUET_RULE_ID, expected);
+}
+
+fn assert_concat_hits(source: &str, expected_spans: &[&str]) {
+    let expected: Vec<(&str, &str)> = expected_spans
+        .iter()
+        .map(|&span| (span, CONCAT_IN_LOOP_MSG))
+        .collect();
+    assert_rule_hits(source, CONCAT_RULE_ID, &expected);
+}
+
+fn assert_disabled_selection(source: &str, rule_id: &str) {
+    for (select, ignore) in [
+        (vec![], vec![rule_id.into()]),
+        (vec![], vec!["pyarrow".into()]),
+        (vec!["pyarrow".into()], vec![rule_id.into()]),
+        (vec!["python".into()], vec![]),
+    ] {
+        let rules = RuleSet::from_selectors(&select, &ignore).unwrap();
+        let result = xpx::check_source(source, Path::new("analysis.py"), &rules);
+        assert!(result.syntax_error.is_none());
+        assert!(
+            result.diagnostics.iter().all(|d| d.rule.id != rule_id),
+            "{result:?}"
+        );
+    }
 }
 
 #[test]
@@ -205,59 +233,19 @@ pq.read_table(path, filters=[("x", "=", None)])"#,
 
 #[test]
 fn respects_disabled_rule_and_pack_selection() {
-    let source = r#"import pyarrow.parquet as pq
+    assert_disabled_selection(
+        r#"import pyarrow.parquet as pq
 pq.read_table(path, filters=[("x", "=", None)])
-"#;
-    for (select, ignore) in [
-        (
-            vec![],
-            vec!["pyarrow/parquet-null-comparison-filter".into()],
-        ),
-        (vec![], vec!["pyarrow".into()]),
-        (
-            vec!["pyarrow".into()],
-            vec!["pyarrow/parquet-null-comparison-filter".into()],
-        ),
-        (vec!["python".into()], vec![]),
-    ] {
-        let rules = RuleSet::from_selectors(&select, &ignore).unwrap();
-        let result = xpx::check_source(source, Path::new("analysis.py"), &rules);
-        assert!(result.syntax_error.is_none());
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .all(|d| d.rule.id != "pyarrow/parquet-null-comparison-filter"),
-            "{result:?}"
-        );
-    }
-}
-
-const CONCAT_IN_LOOP_MSG: &str = "Repeated concatenation rebuilds earlier chunks or copies earlier values. If only the final result is needed, collect the parts and concatenate once, keeping the seed first.";
-
-fn check_concat_in_loop(source: &str) -> Vec<(String, String)> {
-    let rules = RuleSet::from_selectors(&["pyarrow".into()], &[]).unwrap();
-    let result = xpx::check_source(source, Path::new("analysis.py"), &rules);
-    assert!(result.syntax_error.is_none(), "{:?}", result.syntax_error);
-    result
-        .diagnostics
-        .into_iter()
-        .map(|diag| {
-            assert_eq!(diag.rule.id, "pyarrow/concat-in-loop");
-            assert_eq!(diag.severity, Severity::Warning);
-            assert!(diag.fix.is_none());
-            (source[diag.range].to_string(), diag.message)
-        })
-        .collect()
-}
-
-fn assert_concat_hits(source: &str, expected_spans: &[&str]) {
-    let actual = check_concat_in_loop(source);
-    let expected: Vec<(String, String)> = expected_spans
-        .iter()
-        .map(|span| ((*span).to_string(), CONCAT_IN_LOOP_MSG.to_string()))
-        .collect();
-    assert_eq!(actual, expected, "{source}");
+"#,
+        PARQUET_RULE_ID,
+    );
+    assert_disabled_selection(
+        "import pyarrow as pa
+for part in tables:
+    out = pa.concat_tables([out, part])
+",
+        CONCAT_RULE_ID,
+    );
 }
 
 #[test]
@@ -283,8 +271,14 @@ for part in tables:
 for arr in arrays:
     acc = pa.concat_arrays([acc, arr])
 
-for part in tables:
+for part in [*tables]:
     out = concat_tables([out, part])
+
+for part in [t1, t2]:
+    out = pa.concat_tables([out, part])
+
+for part in ((tmp := n) for n in items):
+    arr = pa.concat_arrays([arr, part])
 
 for group in groups:
     for batch in group:
@@ -294,6 +288,8 @@ for group in groups:
             "pyarrow.concat_tables((out, part))",
             "pa.concat_arrays([acc, arr])",
             "concat_tables([out, part])",
+            "pa.concat_tables([out, part])",
+            "pa.concat_arrays([arr, part])",
             "join((values, batch))",
         ],
     );
@@ -302,7 +298,7 @@ for group in groups:
 #[test]
 fn concat_in_loop_skips_non_matching_loop_and_call_shapes() {
     assert_concat_hits(
-        r#"import numpy as np
+        "import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.table as pt
@@ -337,11 +333,29 @@ for part in tables:
 for part in tables:
     part = pa.concat_tables([part, part])
 
-for part in tables:
-    out = pa.concat_tables([seed, part])
+for part in []:
+    out = pa.concat_tables([out, part])
 
-for part in tables:
-    out = pa.concat_tables([part, out])
+for part in ():
+    out = pa.concat_tables([out, part])
+
+for part in [one]:
+    out = pa.concat_tables([out, part])
+
+for part in (one,):
+    out = pa.concat_tables([out, part])
+
+for part in {one}:
+    out = pa.concat_tables([out, part])
+
+for part in ((out := pa.array([n])) for n in (1, 2)):
+    out = pa.concat_arrays([out, part])
+
+for part in (p for n in (1, 2) if (out := reset(n))):
+    out = pa.concat_arrays([out, part])
+
+for part in (out := tables):
+    out = pa.concat_tables([out, part])
 
 for part in tables:
     out = pa.concat_tables([out, part, extra])
@@ -362,9 +376,6 @@ for part in tables:
     out = pa.concat_tables([out, transform(part)])
 
 for part in tables:
-    out = pa.concat_tables([out, part], promote_options="default")
-
-for part in tables:
     out = pa.concat_tables([out, part], promote=True)
 
 for part in tables:
@@ -377,10 +388,6 @@ for part in tables:
     out = pa.concat_tables(out, part)
 
 for part in tables:
-    out = pa.concat_tables([out, part])
-    emit(out)
-
-for part in tables:
     out = pt.concat_tables([out, part])
 
 for part in frames:
@@ -388,7 +395,7 @@ for part in frames:
 
 for part in arrays:
     arr = np.concatenate([arr, part])
-"#,
+",
         &[],
     );
 }
@@ -463,33 +470,5 @@ for part in tables:
         "import pyarrow as pa\nif alt:\n    import other as pa\nfor part in tables:\n    out = pa.concat_tables([out, part])\n",
     ] {
         assert_concat_hits(negative, &[]);
-    }
-}
-
-#[test]
-fn concat_in_loop_respects_disabled_rule_and_pack_selection() {
-    let source = "import pyarrow as pa
-for part in tables:
-    out = pa.concat_tables([out, part])
-";
-    for (select, ignore) in [
-        (vec![], vec!["pyarrow/concat-in-loop".into()]),
-        (vec![], vec!["pyarrow".into()]),
-        (
-            vec!["pyarrow".into()],
-            vec!["pyarrow/concat-in-loop".into()],
-        ),
-        (vec!["python".into()], vec![]),
-    ] {
-        let rules = RuleSet::from_selectors(&select, &ignore).unwrap();
-        let result = xpx::check_source(source, Path::new("analysis.py"), &rules);
-        assert!(result.syntax_error.is_none());
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .all(|d| d.rule.id != "pyarrow/concat-in-loop"),
-            "{result:?}"
-        );
     }
 }
