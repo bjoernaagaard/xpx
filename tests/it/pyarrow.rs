@@ -31,22 +31,29 @@ fn assert_hits(source: &str, expected: &[(&str, &str)]) {
 }
 
 #[test]
-fn detects_three_apis_operators_dnf_and_exact_spans_in_source_order() {
+fn golden_fixture_spans_and_messages() {
+    let source =
+        include_str!("../fixtures/curated/samples/pyarrow/parquet_null_comparison_filter.py");
     assert_hits(
-        r#"import pyarrow.parquet as pq
-import pyarrow as pa
+        source,
+        &[
+            (r#"("x", "=", None)"#, EQUAL_MSG),
+            (r#"("x", "!=", None)"#, NOT_EQUAL_MSG),
+            (r#"("x", "==", None)"#, EQUAL_MSG),
+            (r#"("y", "!=", None)"#, NOT_EQUAL_MSG),
+            (r#"("x", "=", None)"#, EQUAL_MSG),
+        ],
+    );
+}
+
+#[test]
+fn detects_additional_import_forms_and_decoded_operators_in_source_order() {
+    assert_hits(
+        r#"import pyarrow as pa
 import pyarrow.parquet
 from pyarrow import parquet
-from pyarrow.parquet import (
-    ParquetDataset as DS,
-    filters_to_expression as pred,
-    read_table as rt,
-)
+from pyarrow.parquet import ParquetDataset as DS, read_table as rt
 
-pq.read_table(path, filters=[("x", "=", None)])
-pq.ParquetDataset(path, filters=[[("x", "!=", None)], [("id", "=", 13)]])
-pred([("x", "==", None), ("y", "!=", None)])
-pred(filters=[("x", "=", None)])
 pa.parquet.read_table(path, filters=[("a", "==" , None), ("b", ">", 0)])
 pyarrow.parquet.ParquetDataset(path, filters=[[("c", "!=", None), ("d", "=", 1)], [("e", "=", None)]])
 parquet.filters_to_expression([("f", "=" "=", None), ("g", r"!=", None)])
@@ -54,11 +61,6 @@ rt(path, columns=["x"], filters=[("h", "\x3d", None)])
 DS(path, filters=[("i", "!=", None)])
 "#,
         &[
-            (r#"("x", "=", None)"#, EQUAL_MSG),
-            (r#"("x", "!=", None)"#, NOT_EQUAL_MSG),
-            (r#"("x", "==", None)"#, EQUAL_MSG),
-            (r#"("y", "!=", None)"#, NOT_EQUAL_MSG),
-            (r#"("x", "=", None)"#, EQUAL_MSG),
             (r#"("a", "==" , None)"#, EQUAL_MSG),
             (r#"("c", "!=", None)"#, NOT_EQUAL_MSG),
             (r#"("e", "=", None)"#, EQUAL_MSG),
@@ -73,19 +75,13 @@ DS(path, filters=[("i", "!=", None)])
 #[test]
 fn ignores_non_null_comparison_filters_and_positional_read_table_args() {
     assert_hits(
-        r#"import pyarrow.compute as pc
-import pyarrow.parquet as pq
+        r#"import pyarrow.parquet as pq
 from pyarrow.parquet import filters_to_expression as pred
 import pandas as pd
 
-pq.read_table(path, filters=pc.field("x").is_null())
-pq.read_table(path, filters=pc.field("x").is_valid())
-pq.read_table(path, filters=[("x", "in", [None])])
-pred([("x", "not in", [None])])
 pred([("x", "<", None)])
 pred([("x", " = ", None)])
 pred([("x", "is", None)])
-pred([("x", "=", "None")])
 pred([("x", op, None)])
 pred([(col, "=", None)])
 pred([(b"x", "=", None)])
@@ -167,7 +163,9 @@ class Collision:
 def self_rec():
     return self_rec()
 
+self_rec().read_table(path, filters=[("x", "=", None)])
 x = x.copy()
+x.read_table(path, filters=[("x", "=", None)])
 "#,
         &[
             (r#"("ok", "=", None)"#, EQUAL_MSG),

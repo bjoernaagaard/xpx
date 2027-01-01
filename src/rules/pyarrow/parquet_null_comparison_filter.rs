@@ -12,7 +12,7 @@ pub static RULE: RuleMeta = RuleMeta {
     pack: Pack::PyArrow,
     severity: Severity::Warning,
     fix_safety: FixSafety::None,
-    summary: "Comparing a Parquet field to None drops rows; use is_null() or is_valid() instead.",
+    summary: "Comparing a Parquet field to None can drop rows; use is_null() or is_valid() instead.",
 };
 
 const EQUAL_MESSAGE: &str = "Comparing a Parquet field to None can drop null rows. Use a field expression with is_null() to test for nulls.";
