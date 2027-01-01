@@ -1,0 +1,24 @@
+[graph]
+all-features = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+deny = [
+    { crate = "criterion" },
+    { crate = "git2" },
+    { crate = "gix" },
+    { crate = "lsp-server" },
+    { crate = "lsp-types" },
+    { crate = "pep440_rs" },
+    { crate = "pep508_rs" },
+    { crate = "ruff_db" },
+    { crate = "ruff_notebook" },
+    { crate = "salsa" },
+    { crate = "similar" },
+    { crate = "ty_module_resolver" },
+    { crate = "ty_python_core" },
+    { crate = "ty_python_semantic" },
+    { crate = "ty_vendored" },
+    { crate = "version-ranges" },
+]

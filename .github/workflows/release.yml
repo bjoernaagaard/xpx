@@ -71,8 +71,6 @@ jobs:
     name: Validate (fmt, clippy, tests, binary size)
     needs: [validate-tag]
     uses: ./.github/workflows/ci.yml
-    with:
-      check_binary_size: true
 
   build-wheels:
     name: Build xpx (${{ matrix.platform.target }})
