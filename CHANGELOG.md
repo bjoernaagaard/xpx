@@ -4,6 +4,20 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
+### Added
+
+- Ruff-parity autofix hints in `xpx check`:
+  - Per-diagnostic `[*]` markers in `pretty` and `concise` output for findings eligible under the active fix mode (suppressed during `--fix` runs).
+  - Footer fix hints on `stderr` (`[*] N fixable with \`--fix\``, `M unsafe fix(es) available with \`--fix --unsafe-fixes\``, or both), omitted for `--format json`.
+  - Tri-state `unsafe-fixes` handling matching Ruff (`unset` advertises unsafe fixes, `false` suppresses unsafe hints, `true` or CLI `--unsafe-fixes` promotes unsafe fixes to `[*]`).
+
+### Changed
+
+- Allowed `xpx check --unsafe-fixes` without `--fix` to preview unsafe fixes as `[*]` without mutating files.
+- Switched text `--statistics` output to Ruff-style `[*]` / `[-]` / `[ ]` eligibility markers (omitted when none are eligible or under `--fix`), keeping `--statistics --format json` unchanged.
+
 ## [0.7.0] - 2026-12-31
 
 ### Added

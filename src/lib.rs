@@ -554,7 +554,7 @@ fn is_fix_eligible(diag: &Diagnostic, unsafe_fixes: bool) -> bool {
     } else {
         ruff_diagnostics::Applicability::Safe
     };
-    diag.fix.as_ref().is_some_and(|fix| fix.applies(required))
+    crate::diagnostic::is_fix_applicable(diag, required)
 }
 
 struct IsolatedPass {
