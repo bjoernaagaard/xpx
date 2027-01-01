@@ -35,6 +35,7 @@ mod pandas;
 mod plotly;
 mod polars;
 mod pyarrow;
+mod pydantic;
 mod pymc;
 mod pymoo;
 mod python;

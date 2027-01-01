@@ -59,6 +59,7 @@ macro_rules! define_packs {
             Numba ["numba"] numba(check_stmt);
             Multiprocessing ["multiprocessing"] multiprocessing(check_stmt, check_call);
             PyArrow ["pyarrow"] pyarrow(check_stmt, check_call);
+            Pydantic ["pydantic"] pydantic(check_stmt);
         });
     };
     (@registry { $($pack:ident [$($root:literal),*] $($module:ident $hooks:tt)? $($name:literal)?;)* }) => {
