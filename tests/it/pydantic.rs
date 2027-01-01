@@ -6,8 +6,11 @@ use xpx::registry::{FixSafety, RuleSet, Severity};
 const EXPECTED_MSG: &str = "Pydantic 2.12+ deprecates after model validators defined as classmethods. Use an instance method.";
 
 fn run(source: &str) -> Vec<Diagnostic> {
-    let rules = RuleSet::from_selectors(&["pydantic/after-validator-classmethod".to_string()], &[])
-        .unwrap();
+    run_rule(source, "pydantic/after-validator-classmethod")
+}
+
+fn run_rule(source: &str, rule: &str) -> Vec<Diagnostic> {
+    let rules = RuleSet::from_selectors(&[rule.to_string()], &[]).unwrap();
     let result = xpx::check_source(source, Path::new("example.py"), &rules);
     assert!(
         result.syntax_error.is_none(),
@@ -258,4 +261,191 @@ fn guards_v1_lookalikes_shadowing_wildcards_rebinds_mangling_and_pep695() {
     assert_clean(&format!(
         "def outer():\n    from pydantic import model_validator\n    class M:\n        {body}\n        model_validator = custom\n"
     ));
+}
+
+const LATER_FIELD: &str = "pydantic/default-factory-later-field";
+const MODEL_IMPORT: &str = "from pydantic import BaseModel, Field";
+const FACTORY: &str = "slug: str = Field(default_factory=lambda d: d['name'])";
+
+#[track_caller]
+fn assert_keys(source: &str, expected: &[&str]) {
+    let diagnostics = run_rule(source, LATER_FIELD);
+    assert_eq!(
+        diagnostics.len(),
+        expected.len(),
+        "{source}\n{diagnostics:?}"
+    );
+    for (diag, key) in diagnostics.iter().zip(expected) {
+        assert_eq!(diag.rule.id, LATER_FIELD);
+        assert_eq!(diag.severity, Severity::Warning);
+        assert_eq!(diag.rule.fix_safety, FixSafety::None);
+        assert!(
+            diag.fix.is_none(),
+            "reordering fields changes model behavior"
+        );
+        assert_eq!(
+            diag.message,
+            "This default factory reads a later field. Validated data contains only earlier fields; declare the dependency first or change the factory."
+        );
+        assert_eq!(&source[diag.range], *key);
+    }
+}
+
+#[test]
+fn default_factory_highlights_the_literal_and_respects_inherited_order() {
+    let fixture =
+        include_str!("../fixtures/curated/samples/pydantic/default_factory_later_field.py");
+    assert_keys(fixture, &[r#""name""#]);
+    assert_clean(fixture); // Selecting the validator alone must not enable field checks.
+    assert_keys(
+        r#"
+from __future__ import annotations
+import pydantic as pd
+from pydantic import BaseModel as Model, Field as F
+
+class Record(Model):
+    label: str = F(default_factory=lambda values: values["na\x6de"])
+    amount: float = F(default_factory=lambda x, /: x['co' 'unt'])
+    name: str
+    count: int
+
+class Flags(pd.BaseModel):
+    flag: bool = pd.Field(default_factory=lambda row: row['data'])
+    data: bytes
+
+def define():
+    from pydantic.main import BaseModel as Base
+    from pydantic.fields import Field as factory
+    class Local(Base):
+        x: int = factory(default_factory=lambda fields: fields['y'])
+        y: int
+"#,
+        &[r#""na\x6de""#, "'co' 'unt'", "'data'", "'y'"],
+    );
+}
+
+#[test]
+fn default_factory_accepts_proven_builtin_imports_but_not_rebound_aliases() {
+    let model = format!(
+        "{MODEL_IMPORT}\nfrom builtins import str, int as Count\nimport builtins as b\nclass M(BaseModel):\n    {FACTORY}\n    size: Count = Field(default_factory=lambda d: d['name'])\n    name: b.str\n"
+    );
+    assert_keys(&model, &["'name'", "'name'"]);
+    assert_keys(
+        &format!("{model}\ndef swap():\n    global b\n    b = other\n"),
+        &[],
+    );
+    assert_keys(
+        &format!("{model}\ndef swap():\n    global Count\n    Count = other\n"),
+        &["'name'"],
+    );
+}
+
+#[test]
+fn default_factory_requires_a_single_direct_validated_data_lookup() {
+    for args in [
+        "default_factory=build",
+        "default_factory=lambda: d['name']",
+        "default_factory=lambda d=None: d['name']",
+        "default_factory=lambda d, extra: d['name']",
+        "default_factory=lambda *, d: d['name']",
+        "default_factory=lambda d, *args: d['name']",
+        "default_factory=lambda d, **kwargs: d['name']",
+        "default_factory=lambda d, *, extra=1: d['name']",
+        "default_factory=lambda d: other['name']",
+        "default_factory=lambda d: d.get('name')",
+        "default_factory=lambda d: d[key]",
+        "default_factory=lambda d: d[f'name']",
+        "default_factory=lambda d: d['name'].lower()",
+        "default_factory=lambda d: d['slug']",
+        "default_factory=lambda d: d['unknown']",
+        "default_factory=lambda d: d['name'], alias='slug'",
+        "default_factory=lambda d: d['name'], **opts",
+        "..., default_factory=lambda d: d['name']",
+    ] {
+        assert_keys(
+            &format!(
+                "{MODEL_IMPORT}\nunknown: str\nclass M(BaseModel):\n    slug: str = Field({args})\n    name: str\n"
+            ),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn default_factory_requires_two_unique_public_direct_scalar_fields() {
+    for body in [
+        "name: str\n    FACTORY",
+        "FACTORY\n    name: str = 'default'",
+        "FACTORY\n    name: ClassVar[str]",
+        "FACTORY\n    name: str | None",
+        "FACTORY\n    name: 'str'",
+        "FACTORY\n    (name): str",
+        "FACTORY\n    name: str\n    name: str",
+        "name: str\n    FACTORY\n    name: str",
+        "FACTORY\n    name: str\n    del name",
+        "FACTORY\n    if enabled:\n        name: str",
+        "if enabled:\n        FACTORY\n    name: str",
+        "FACTORY\n    name: str\n    slug = other",
+        "slug: str\n    FACTORY\n    name: str",
+        "FACTORY\n    class Inner:\n        name: str",
+        "FACTORY\n    other: str = Field(alias='name')",
+        "str = custom\n    FACTORY\n    name: str",
+    ] {
+        let body = body.replace("FACTORY", FACTORY);
+        assert_keys(
+            &format!("{MODEL_IMPORT}\nclass M(BaseModel):\n    {body}\n"),
+            &[],
+        );
+    }
+    for (target, key) in [
+        ("slug", "_name"),
+        ("_slug", "name"),
+        ("slug", "model_config"),
+        ("model_config", "name"),
+        ("(slug)", "name"),
+    ] {
+        assert_keys(
+            &format!(
+                "{MODEL_IMPORT}\nclass M(BaseModel):\n    {target}: int = Field(default_factory=lambda d: d['{key}'])\n    {key}: int\n"
+            ),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn default_factory_rejects_ambiguous_imports_annotations_and_models() {
+    let fields = format!("    {FACTORY}\n    name: str\n");
+    for header in [
+        "@decorate\nclass M(BaseModel):",
+        "class M[T](BaseModel):",
+        "class M(BaseModel, Mixin):",
+        "class M(BaseModel, frozen=True):",
+        "class M(BaseModel):\n    Field = other",
+        "class M(BaseModel):\n    if enabled:\n        Field = other",
+    ] {
+        assert_keys(&format!("{MODEL_IMPORT}\n{header}\n{fields}"), &[]);
+    }
+    for imports in [
+        "from pydantic.v1 import BaseModel, Field",
+        "from pydantic import BaseModel\nfrom compat import Field",
+        "from compat import BaseModel\nfrom pydantic import Field",
+        "from pydantic import BaseModel, Field\nfrom compat import *",
+        "from pydantic import BaseModel, Field\nstr = custom",
+        "from pydantic import BaseModel, Field\ndef swap():\n    global Field\n    Field = custom",
+        "from pydantic import BaseModel\nif TYPE_CHECKING:\n    from pydantic import Field",
+        "from compat import Field\nfrom pydantic import BaseModel, Field",
+    ] {
+        assert_keys(&format!("{imports}\nclass M(BaseModel):\n{fields}"), &[]);
+    }
+    for name in ["Field", "BaseModel", "str"] {
+        for outer in [format!("def make[{name}]():"), format!("def make({name}):")] {
+            assert_keys(
+                &format!(
+                    "{MODEL_IMPORT}\n{outer}\n    class M(BaseModel):\n        {FACTORY}\n        name: str\n"
+                ),
+                &[],
+            );
+        }
+    }
 }

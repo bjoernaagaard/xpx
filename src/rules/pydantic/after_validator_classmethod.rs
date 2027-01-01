@@ -1,5 +1,5 @@
 use ruff_python_ast::{Expr, Stmt, StmtFunctionDef};
-use ruff_python_semantic::{Imported, ScopeKind};
+use ruff_python_semantic::ScopeKind;
 use ruff_text_size::Ranged;
 
 use crate::checker::{Checker, expr_head_name};
@@ -99,41 +99,5 @@ fn is_unshadowed_classmethod(checker: &Checker<'_>, expr: &Expr) -> bool {
     if is_unshadowed_builtin(checker, "classmethod") {
         return !ambiguous_class_binding(checker, expr);
     }
-    is_explicit_builtin_classmethod(checker, expr)
-}
-
-fn is_explicit_builtin_classmethod(checker: &Checker<'_>, expr: &Expr) -> bool {
-    let Expr::Name(head) = expr else {
-        return false;
-    };
-    if ambiguous_class_binding(checker, expr) {
-        return false;
-    }
-    let semantic = checker.semantic();
-    let Some(resolved_id) = semantic.resolve_name(head) else {
-        return false;
-    };
-    let binding = semantic.binding(resolved_id);
-    let binding_scope = binding.scope;
-    if checker.is_shadowed_by_active_type_param("classmethod", Some(binding_scope))
-        || semantic.lookup_symbol("classmethod").binding_id() != Some(resolved_id)
-        || semantic.rebinding_scopes(resolved_id).is_some()
-        || checker.externally_rebound(binding_scope, "classmethod")
-    {
-        return false;
-    }
-    let scope = &semantic.scopes[binding_scope];
-    if scope.uses_star_imports()
-        || binding
-            .as_any_import()
-            .is_none_or(|import| import.qualified_name().segments() != ["builtins", "classmethod"])
-    {
-        return false;
-    }
-    match scope.shadowed_binding(resolved_id) {
-        None => true,
-        Some(prev) => {
-            semantic.binding(prev).kind.is_builtin() && scope.shadowed_binding(prev).is_none()
-        }
-    }
+    super::explicit_builtin_binding(checker, expr).is_some()
 }

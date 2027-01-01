@@ -433,6 +433,17 @@
           "fix_safety": null
         }
       ]
+    },
+    {
+      "full_id": "pydantic/default-factory-later-field",
+      "id": "default-factory-later-field",
+      "pack": "pydantic",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }
