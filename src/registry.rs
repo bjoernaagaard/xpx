@@ -61,6 +61,9 @@ macro_rules! define_packs {
             PyArrow ["pyarrow"] pyarrow(check_stmt, check_call);
             Pydantic ["pydantic"] pydantic(check_stmt);
             Pytest ["pytest"] pytest(check_stmt);
+            Dagster ["dagster", "dagster_k8s", "dagster_postgres", "dagster_msteams"] dagster(check_call);
+            Fastapi ["fastapi"] fastapi(check_stmt, check_call);
+            Httpx ["httpx"] httpx(check_call);
         });
     };
     (@registry { $($pack:ident [$($root:literal),*] $($module:ident $hooks:tt)? $($name:literal)?;)* }) => {
