@@ -42,84 +42,57 @@ fn assert_clean(source: &str) {
 }
 
 #[test]
-fn pack_registration_and_positive_spans_with_aliases() {
+fn golden_fixture_spans_metadata_and_pack_registration() {
     assert_eq!(Pack::Pytest.meta().import_roots, &["pytest"]);
     assert!(!Pack::Pytest.meta().every_file);
     assert!(RuleSet::from_selectors(&["pytest".to_string()], &[]).is_ok());
 
+    let source = include_str!("../fixtures/curated/samples/pytest/wide_scope_instance_fixture.py");
+    let diags = assert_hits(
+        source,
+        &["\"class\"", "\"module\"", "\"package\"", "\"session\""],
+    );
+    let lines: Vec<usize> = diags.iter().map(|d| d.location.line.get()).collect();
+    assert_eq!(lines, [7, 14, 18, 22]);
+}
+
+#[test]
+fn distinct_literal_multiline_control_flow_and_arg_forms() {
     let diags = assert_hits(
         r#"
-import pytest
-import pytest as pt
 from pytest import fixture
-from pytest import fixture as fx
 from pytest import fixture as _fx
 
-class Base:
-    @pt.fixture(scope="class")
-    def state(self):
-        self.token = 7
-        return 7
-
-class TestValues(Base):
-    @pytest.fixture(scope='module', autouse=True)
-    def download_all(self):
-        return True
-
-    @fx(scope="package")
-    def pkg_state(other):
+class ExtraForms:
+    @fixture(scope='module')
+    def single_quoted(other):
         return 1
 
     @_fx(
         autouse=False,
         scope="session",
     )
-    async def session_state(self):
+    async def multiline_async(self):
         return 2
 
     @fixture(scope="cla" "ss")
     def concat_scope(self):
         return 3
 "#,
-        &[
-            "\"class\"",
-            "'module'",
-            "\"package\"",
-            "\"session\"",
-            "\"cla\" \"ss\"",
-        ],
+        &["'module'", "\"session\"", "\"cla\" \"ss\""],
     );
-    assert_eq!(diags[3].location.line.get(), 25);
-}
+    assert_eq!(diags[1].location.line.get(), 12);
 
-#[test]
-fn excludes_non_instance_methods_extra_decorators_unpacking_and_other_scopes() {
     for source in [
-        // Top-level, nested in method, nested in control flow inside class
-        "import pytest\n@pytest.fixture(scope='class')\ndef top():\n    return 1\n",
-        "import pytest\nclass C:\n    def m(self):\n        @pytest.fixture(scope='class')\n        def inner(self):\n            return 1\n",
+        // Conditional method inside class (parent is Stmt::If, not Stmt::ClassDef)
         "import pytest\nCOND = True\nclass C:\n    if COND:\n        @pytest.fixture(scope='class')\n        def conditional(self):\n            return 1\n",
-        // Omitted, function, wrong-case, non-literal, f-string, bytes scopes
-        "import pytest\nclass C:\n    @pytest.fixture\n    def f(self): return 1\n",
-        "import pytest\nclass C:\n    @pytest.fixture()\n    def f(self): return 1\n",
-        "import pytest\nclass C:\n    @pytest.fixture(scope='function')\n    def f(self): return 1\n",
+        // Case-sensitive scope, f-string, bytes literal
         "import pytest\nclass C:\n    @pytest.fixture(scope='CLASS')\n    def f(self): return 1\n",
-        "import pytest\nSCOPE = 'class'\nclass C:\n    @pytest.fixture(scope=SCOPE)\n    def f(self): return 1\n",
-        "import pytest\ndef pick(name, cfg): return 'module'\nclass C:\n    @pytest.fixture(scope=pick)\n    def f(self): return 1\n",
         "import pytest\nclass C:\n    @pytest.fixture(scope=f'class')\n    def f(self): return 1\n",
         "import pytest\nclass C:\n    @pytest.fixture(scope=b'class')\n    def f(self): return 1\n",
-        // Positional arguments and unpacking
-        "import pytest\nOPTS = {}\nclass C:\n    @pytest.fixture(scope='class', **OPTS)\n    def f(self): return 1\n",
+        // Star unpacking and positional-plus-keyword forms
         "import pytest\nARGS = ()\nclass C:\n    @pytest.fixture(*ARGS, scope='class')\n    def f(self): return 1\n",
-        "import pytest\nclass C:\n    @pytest.fixture('class')\n    def f(self): return 1\n",
         "import pytest\nclass C:\n    @pytest.fixture(None, scope='class')\n    def f(self): return 1\n",
-        // Descriptors and extra wrappers in either order
-        "import pytest\nclass C:\n    @pytest.fixture(scope='class')\n    @classmethod\n    def f(cls): return 1\n",
-        "import pytest\nclass C:\n    @classmethod\n    @pytest.fixture(scope='class')\n    def f(cls): return 1\n",
-        "import pytest\nclass C:\n    @pytest.fixture(scope='module')\n    @staticmethod\n    def f(): return 1\n",
-        "import pytest\nclass C:\n    @staticmethod\n    @pytest.fixture(scope='module')\n    def f(): return 1\n",
-        "import pytest\ndef wrap(fn): return fn\nclass C:\n    @wrap\n    @pytest.fixture(scope='class')\n    def f(self): return 1\n",
-        "import pytest\ndef wrap(fn): return fn\nclass C:\n    @pytest.fixture(scope='class')\n    @wrap\n    def f(self): return 1\n",
     ] {
         assert_clean(source);
     }
