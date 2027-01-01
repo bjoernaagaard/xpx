@@ -2,3 +2,4 @@
 /dist
 /.venv
 *.whl
+/research/rule-dossiers/
