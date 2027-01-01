@@ -422,6 +422,17 @@
           "fix_safety": null
         }
       ]
+    },
+    {
+      "full_id": "pydantic/after-validator-classmethod",
+      "id": "after-validator-classmethod",
+      "pack": "pydantic",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
     }
   ]
 }
