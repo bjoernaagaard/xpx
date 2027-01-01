@@ -14,10 +14,10 @@ pub static RULE: RuleMeta = RuleMeta {
     pack: Pack::PyArrow,
     severity: Severity::Info,
     fix_safety: FixSafety::None,
-    summary: "If you only need some columns, pass their names in columns= to read_table to avoid decoding columns you discard.",
+    summary: "If you only need some columns, pass their names as a list in columns= to read_table to avoid decoding columns you discard.",
 };
 
-const MESSAGE: &str = "If you only need some columns, pass their names in columns= to read_table to avoid decoding columns you discard.";
+const MESSAGE: &str = "If you only need some columns, pass their names as a list in columns= to read_table to avoid decoding columns you discard.";
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
     if !call.arguments.keywords.is_empty() {
