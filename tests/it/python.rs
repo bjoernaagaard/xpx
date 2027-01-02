@@ -3565,6 +3565,8 @@ def parse(line: str) -> None:
 
 #[test]
 fn strptime_day_without_year_directive_parsing_and_guards() {
+    use xpx::registry::Severity;
+
     let rule = "strptime-day-without-year";
     let positives = "\
 from datetime import datetime
@@ -3577,10 +3579,21 @@ def tricky(s: str) -> None:
     datetime.strptime(s, \"%%%d\")
     datetime.strptime(s, \"%-d %m\")
     datetime.strptime(s, \"%02d %m\")
+    datetime.strptime(s, \"%d %-m\")
+    datetime.strptime(s, \"%e %m\")
+    datetime.strptime(s, \"%-e %m\")
+    datetime.strptime(s, \"%02e %m\")
     datetime.strptime(s, \"%d日 %m月\")
 ";
+    let pos_result = xpx::check_source(positives, Path::new("example.py"), &rules(rule));
+    assert!(pos_result.syntax_error.is_none());
+    let pos_spans: Vec<&str> = pos_result
+        .diagnostics
+        .iter()
+        .map(|d| &positives[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
     assert_eq!(
-        marked(rule, positives),
+        pos_spans,
         [
             "\"%x %d\"",
             "\"%c %d\"",
@@ -3589,15 +3602,48 @@ def tricky(s: str) -> None:
             "\"%%%d\"",
             "\"%-d %m\"",
             "\"%02d %m\"",
+            "\"%d %-m\"",
+            "\"%e %m\"",
+            "\"%-e %m\"",
+            "\"%02e %m\"",
             "\"%d日 %m月\"",
         ]
     );
+    // Plain %d/%e get direct advice; supported-version flagged co-findings qualify after flag removal.
+    assert!(!pos_result.diagnostics[0].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[5].severity, Severity::Error);
+    assert!(pos_result.diagnostics[5].message.contains("after removing"));
+    assert!(pos_result.diagnostics[6].message.contains("after removing"));
+    assert!(pos_result.diagnostics[7].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[8].severity, Severity::Warning);
+    assert!(!pos_result.diagnostics[8].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[9].severity, Severity::Warning);
+    assert!(pos_result.diagnostics[9].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[10].severity, Severity::Warning);
+    assert!(
+        pos_result.diagnostics[10]
+            .message
+            .contains("after removing")
+    );
+}
 
+#[test]
+fn strptime_day_without_year_guards_and_coexistence() {
+    let rule = "strptime-day-without-year";
     let negatives = [
         "from datetime import datetime\ndatetime.strptime(s, '%Y-%m-%d')\n",
         "from datetime import datetime\ndatetime.strptime(s, '%y %m-%d')\n",
         "from datetime import datetime\ndatetime.strptime(s, '%G-W%V-%u %d')\n",
         "from datetime import datetime\ndatetime.strptime(s, '%-Y %d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^e')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-^e %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^Y %d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%d %^b')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%0^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%2^d %m')\n",
         "from datetime import datetime\ndatetime.strptime(s, '%%d %m')\n",
         "from datetime import datetime\ndatetime.strptime(s, '%%%%d')\n",
         "from datetime import datetime\ndatetime.strptime(s, '%j')\n",

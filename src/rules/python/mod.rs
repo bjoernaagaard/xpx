@@ -1009,9 +1009,14 @@ fn strptime_format_literal<'a>(
     .then_some(fmt_lit)
 }
 
-/// Yield `CPython` `strptime` directive bodies (the `[OE]?:?.?` suffix after `%[-_0^#]*[0-9]*`),
-/// skipping literal `%%`.
-fn strptime_directives(fmt: &str) -> impl Iterator<Item = &str> {
+struct StrptimeDirective<'a> {
+    flags: &'a str,
+    body: &'a str,
+}
+
+/// Yield `CPython` `strptime` directives split into their flag/width run (`[-_0^#]*[0-9]*`)
+/// and body (`[OE]?:?.?`), skipping literal `%%`.
+fn strptime_directives(fmt: &str) -> impl Iterator<Item = StrptimeDirective<'_>> {
     let bytes = fmt.as_bytes();
     let mut i = 0;
     std::iter::from_fn(move || {
@@ -1029,6 +1034,7 @@ fn strptime_directives(fmt: &str) -> impl Iterator<Item = &str> {
                 continue;
             }
             i += 1;
+            let flags_start = i;
             while i < bytes.len() && matches!(bytes[i], b'-' | b'_' | b'0' | b'^' | b'#') {
                 i += 1;
             }
@@ -1045,7 +1051,10 @@ fn strptime_directives(fmt: &str) -> impl Iterator<Item = &str> {
             if let Some(ch) = fmt[i..].chars().next() {
                 i += ch.len_utf8();
             }
-            return Some(&fmt[body_start..i]);
+            return Some(StrptimeDirective {
+                flags: &fmt[flags_start..body_start],
+                body: &fmt[body_start..i],
+            });
         }
         None
     })
