@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use ruff_python_ast::PythonVersion;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor, value::MapAccessDeserializer};
 
@@ -157,12 +158,27 @@ struct RawConfig {
     format: Option<Named<OutputFormat>>,
     exclude: Option<Vec<String>>,
     extend_exclude: Vec<String>,
+    target_version: Option<String>,
     #[serde(deserialize_with = "deserialize_table_only")]
     references: RawReferencesConfig,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PyProjectProject {
+    #[serde(default, rename = "requires-python")]
+    requires_python: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PyProjectRuff {
+    #[serde(default, rename = "target-version")]
+    target_version: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct PyProject {
+    #[serde(default, deserialize_with = "deserialize_opt_table_only")]
+    project: Option<PyProjectProject>,
     #[serde(default, deserialize_with = "deserialize_opt_table_only")]
     tool: Option<PyProjectTool>,
 }
@@ -171,6 +187,8 @@ struct PyProject {
 struct PyProjectTool {
     #[serde(default, deserialize_with = "deserialize_opt_table_only")]
     xpx: Option<RawConfig>,
+    #[serde(default, deserialize_with = "deserialize_opt_table_only")]
+    ruff: Option<PyProjectRuff>,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +234,7 @@ pub struct Config {
     format: Option<OutputFormat>,
     exclude: Option<Vec<String>>,
     extend_exclude: Vec<String>,
+    target_version: Option<PythonVersion>,
     references: ReferencesConfig,
     compiled: Arc<CompiledMatchers>,
 }
@@ -254,6 +273,7 @@ impl Config {
             format: None,
             exclude: None,
             extend_exclude: Vec::new(),
+            target_version: None,
             references: ReferencesConfig::default(),
             compiled: Arc::new(CompiledMatchers {
                 per_file_ignores: Vec::new(),
@@ -304,10 +324,15 @@ impl Config {
             std::env::current_dir().context("failed to determine current working directory")?;
         let start_dir = discovery_start_dir(paths, &cwd);
 
+        let mut inferred_target_version = None;
         for dir in start_dir.ancestors() {
             let xpx_toml = dir.join("xpx.toml");
             if probe_config_file(&xpx_toml)? {
-                return Self::load_xpx_file(&xpx_toml, dir);
+                let mut config = Self::load_xpx_file(&xpx_toml, dir)?;
+                if config.target_version.is_none() {
+                    config.target_version = inferred_target_version;
+                }
+                return Ok(config);
             }
 
             let pyproject = dir.join("pyproject.toml");
@@ -322,10 +347,16 @@ impl Config {
                 if let Some(config) = Self::parse_pyproject_value(&doc, dir, Some(pyproject))? {
                     return Ok(config);
                 }
+                if inferred_target_version.is_none() {
+                    inferred_target_version = infer_pyproject_target_version(&doc);
+                }
             }
         }
 
-        Ok(Self::default())
+        Ok(Self {
+            target_version: inferred_target_version,
+            ..Self::default()
+        })
     }
 
     pub fn selectors<'a>(
@@ -422,15 +453,31 @@ impl Config {
             .clone()
             .try_into()
             .map_err(|err| format_parse_error(source_file.as_deref(), &err))?;
+        let inferred = infer_target_version_from_pyproject(&pyproject);
         let Some(raw) = pyproject.tool.and_then(|tool| tool.xpx) else {
             return Ok(None);
         };
-        Self::from_raw(raw, project_root, source_file).map(Some)
+        let mut config = Self::from_raw(raw, project_root, source_file)?;
+        if config.target_version.is_none() {
+            config.target_version = inferred;
+        }
+        Ok(Some(config))
     }
 
     fn from_raw(raw: RawConfig, project_root: &Path, source_file: Option<PathBuf>) -> Result<Self> {
         let label = config_label(source_file.as_deref());
         validate_raw_config(&raw, &label)?;
+        let target_version = raw
+            .target_version
+            .as_deref()
+            .map(|value| {
+                parse_python_version(value).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{label}: invalid `target-version` `{value}`; expected `3.13` or `py313`"
+                    )
+                })
+            })
+            .transpose()?;
         let references = validate_references(&raw.references, &label)?;
         let project_root = resolve_existing_or_lexical(project_root);
         let canonical_project_root = canonicalize_if_nonempty(&project_root);
@@ -459,6 +506,7 @@ impl Config {
             format: raw.format.map(|v| v.0),
             exclude: raw.exclude,
             extend_exclude: raw.extend_exclude,
+            target_version,
             references,
             compiled: Arc::new(CompiledMatchers {
                 per_file_ignores,
@@ -524,6 +572,19 @@ impl Config {
     #[must_use]
     pub const fn unsafe_fixes(&self) -> Option<bool> {
         self.unsafe_fixes
+    }
+
+    /// Return the resolved target Python version, defaulting to [`PythonVersion::latest`].
+    #[must_use]
+    pub fn target_version(&self) -> PythonVersion {
+        self.target_version.unwrap_or_else(PythonVersion::latest)
+    }
+
+    /// Return a copy of this configuration with an explicit target Python version.
+    #[must_use]
+    pub fn with_target_version(mut self, target_version: PythonVersion) -> Self {
+        self.target_version = Some(target_version);
+        self
     }
 
     #[must_use]
@@ -1194,6 +1255,78 @@ fn matches_exclude_entries(
     false
 }
 
+fn parse_python_version(raw: &str) -> Option<PythonVersion> {
+    let trimmed = raw.trim();
+    if let Ok(version) = trimmed.parse::<PythonVersion>() {
+        return Some(version);
+    }
+    let rest = trimmed
+        .strip_prefix("py")
+        .or_else(|| trimmed.strip_prefix("PY"))?;
+    let mut chars = rest.chars();
+    let major = chars.next()?;
+    let minor = chars.as_str();
+    if !major.is_ascii_digit() || minor.is_empty() || !minor.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let major_str = &rest[..major.len_utf8()];
+    PythonVersion::try_from((major_str, minor)).ok()
+}
+
+fn parse_requires_python(spec: &str) -> Option<PythonVersion> {
+    let mut best: Option<PythonVersion> = None;
+    for clause in spec.split(',') {
+        let clause = clause.trim();
+        let (strict_gt, rest) = if let Some(r) = clause.strip_prefix(">=") {
+            (false, r.trim())
+        } else if let Some(r) = clause.strip_prefix("~=") {
+            (false, r.trim())
+        } else if let Some(r) = clause.strip_prefix("==") {
+            (false, r.trim())
+        } else if let Some(r) = clause.strip_prefix('>') {
+            (true, r.trim())
+        } else {
+            continue;
+        };
+        let mut parts = rest.split('.');
+        let major: u8 = parts.next()?.parse().ok()?;
+        let minor_raw = parts.next().unwrap_or("0");
+        let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+        if minor_digits.is_empty() {
+            continue;
+        }
+        let mut minor: u8 = minor_digits.parse().ok()?;
+        if strict_gt {
+            minor = minor.checked_add(1)?;
+        }
+        let candidate = PythonVersion { major, minor };
+        best = Some(best.map_or(candidate, |prev| prev.max(candidate)));
+    }
+    best
+}
+
+fn infer_target_version_from_pyproject(pyproject: &PyProject) -> Option<PythonVersion> {
+    if let Some(raw) = pyproject
+        .tool
+        .as_ref()
+        .and_then(|tool| tool.ruff.as_ref())
+        .and_then(|ruff| ruff.target_version.as_deref())
+        && let Some(version) = parse_python_version(raw)
+    {
+        return Some(version);
+    }
+    pyproject
+        .project
+        .as_ref()
+        .and_then(|project| project.requires_python.as_deref())
+        .and_then(parse_requires_python)
+}
+
+fn infer_pyproject_target_version(doc: &toml::Value) -> Option<PythonVersion> {
+    let pyproject: PyProject = doc.clone().try_into().ok()?;
+    infer_target_version_from_pyproject(&pyproject)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1616,5 +1749,40 @@ extend-exclude = ["generated/**", "tests/*.py", "./root_only.py"]
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn target_version_resolves_from_xpx_ruff_and_requires_python() {
+        let root = Path::new("/proj");
+
+        let from_requires = Config::parse_pyproject_toml(
+            "[project]\nrequires-python = \">=3.13,<3.16\"\n[tool.xpx]\n",
+            root,
+            None,
+        )
+        .expect("parse pyproject")
+        .expect("has tool.xpx");
+        assert_eq!(from_requires.target_version(), PythonVersion::PY313);
+
+        let from_ruff = Config::parse_pyproject_toml(
+            "[project]\nrequires-python = \">=3.13\"\n[tool.ruff]\ntarget-version = \"py314\"\n[tool.xpx]\n",
+            root,
+            None,
+        )
+        .expect("parse pyproject")
+        .expect("has tool.xpx");
+        assert_eq!(from_ruff.target_version(), PythonVersion::PY314);
+
+        let from_xpx = Config::parse_pyproject_toml(
+            "[project]\nrequires-python = \">=3.13\"\n[tool.ruff]\ntarget-version = \"py314\"\n[tool.xpx]\ntarget-version = \"3.15\"\n",
+            root,
+            None,
+        )
+        .expect("parse pyproject")
+        .expect("has tool.xpx");
+        assert_eq!(from_xpx.target_version(), PythonVersion::PY315);
+
+        assert_eq!(Config::default().target_version(), PythonVersion::latest());
+        assert!(Config::parse_xpx_toml("target-version = \"bogus\"\n", root, None).is_err());
     }
 }
