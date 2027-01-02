@@ -33,6 +33,7 @@ pub mod multi_line_call_argument;
 pub mod optional_numpy_scalar;
 pub mod orjson_loads_decoded;
 pub mod parameter_alias;
+pub mod parenthesized_string_membership;
 pub mod pass_through_function;
 pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
@@ -103,6 +104,7 @@ pub const RULES: &[&RuleMeta] = &[
     &optional_numpy_scalar::RULE,
     &orjson_loads_decoded::RULE,
     &parameter_alias::RULE,
+    &parenthesized_string_membership::RULE,
     &pass_through_function::RULE,
     &repeated_block::RULE,
     &setdefault_without_defaultdict::RULE,
@@ -332,10 +334,15 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             [ruff_python_ast::CmpOp::Is] if checker.is_rule_enabled(&parameter_alias::RULE) => {
                 parameter_alias::check(checker, expr);
             }
-            [ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn]
-                if checker.is_rule_enabled(&list_wrapped_dict_view::RULE) =>
-            {
-                list_wrapped_dict_view::check(checker, c);
+            [ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn] => {
+                if checker.is_rule_enabled(&list_wrapped_dict_view::RULE) {
+                    list_wrapped_dict_view::check(checker, c);
+                }
+                if matches!(c.as_single(), Some((left, _, Expr::StringLiteral(_))) if !left.is_string_literal_expr())
+                    && checker.is_rule_enabled(&parenthesized_string_membership::RULE)
+                {
+                    parenthesized_string_membership::check(checker, c);
+                }
             }
             _ => {}
         },

@@ -512,6 +512,17 @@
       ]
     },
     {
+      "full_id": "python/parenthesized-string-membership",
+      "id": "parenthesized-string-membership",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/sqlite-connect-keyword-arguments",
       "id": "sqlite-connect-keyword-arguments",
       "pack": "python",
