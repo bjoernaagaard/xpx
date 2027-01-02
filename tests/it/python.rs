@@ -3767,4 +3767,22 @@ class CalleeVariants:
     for src in shadowing_cases {
         assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
     }
+    let replaced_or_generator_negatives = [
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    __eq__: object = lambda self, other: False\n",
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    __eq__, extra = (lambda self, other: False, 1)\n",
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    if flag:\n        def __eq__(self, other): return False\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        yield other\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        yield from (other,)\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        return (yield other)\n    def __ne__(self, other): return not self.__eq__(other)\n",
+    ];
+    for src in replaced_or_generator_negatives {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+    assert_eq!(
+        marked(
+            rule,
+            "class C:\n    def __eq__(self, other):\n        def helper():\n            yield self\n            yield from (other,)\n        if not isinstance(other, C): return NotImplemented\n        return list(helper()) == [other, self]\n    __eq__: object\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        ),
+        ["self.__eq__(other)"]
+    );
 }

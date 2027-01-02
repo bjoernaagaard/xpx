@@ -1,13 +1,15 @@
-use ruff_python_ast::helpers::{ReturnStatementVisitor, is_docstring_stmt};
-use ruff_python_ast::statement_visitor::StatementVisitor;
 use ruff_python_ast::{
     self as ast, Expr, ExprAttribute, ExprCall, Stmt, StmtClassDef, StmtFunctionDef, UnaryOp,
+    helpers::is_docstring_stmt,
+    visitor::{self, Visitor},
 };
-use ruff_python_semantic::analyze::visibility;
-use ruff_python_semantic::{BindingKind, ScopeId, SemanticModel, SemanticModelFlags};
+use ruff_python_semantic::{
+    BindingKind, ScopeId, ScopeKind, SemanticModelFlags as Flags, analyze::visibility,
+};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
+use crate::edits::is_unconditional_in_scope as uncond;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
@@ -20,6 +22,8 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 const NI: &str = "NotImplemented";
+const ERR: &str =
+    "can return NotImplemented, which raises TypeError on Python 3.14 when tested for truth.";
 
 pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAttribute) {
     let op = match attr.attr.as_str() {
@@ -35,27 +39,26 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
         return;
     };
     let mut s = sem.current_statements();
-    let Some(Stmt::FunctionDef(func)) =
-        s.find(|x| matches!(x, Stmt::FunctionDef(_) | Stmt::ClassDef(_)))
-    else {
-        return;
-    };
-    let (Some(Stmt::ClassDef(cls)), Some(scope)) =
-        (s.next(), checker.scope_id_for_range(func.range()))
-    else {
+    let f = s.find(|x| matches!(x, Stmt::FunctionDef(_) | Stmt::ClassDef(_)));
+    let (Some(Stmt::FunctionDef(func)), Some(Stmt::ClassDef(cls))) = (f, s.next()) else {
         return;
     };
     drop(s);
+    let Some(scope) = checker.scope_id_for_range(func.range()) else {
+        return;
+    };
     if sem
         .flags
-        .intersects(SemanticModelFlags::ANNOTATION | SemanticModelFlags::DEFERRED_TYPE_ALIAS)
+        .intersects(Flags::ANNOTATION | Flags::DEFERRED_TYPE_ALIAS)
         || func.name == attr.attr
-        || is_non_instance(func, sem)
+        || visibility::is_overload(&func.decorator_list, sem)
+        || visibility::is_staticmethod(&func.decorator_list, sem)
+        || visibility::is_classmethod(&func.decorator_list, sem)
         || !sem.current_scope_ids().any(|id| id == scope)
         || !is_first_param(checker, func, scope, recv)
         || !is_truth_tested(checker, call)
-        || returns_not_impl(checker, func)
-        || !dunder_returns_not_impl(checker, cls, attr.attr.as_str())
+        || scan_returns_ni(checker, func, false)
+        || !dunder_returns_ni(checker, cls, attr.attr.as_str())
     {
         return;
     }
@@ -70,25 +73,16 @@ pub fn check<'a>(checker: &mut Checker<'a>, call: &'a ExprCall, attr: &'a ExprAt
     } else {
         "Delete `__ne__`; Python derives it from `__eq__`.".into()
     };
-    let msg = format!(
-        "`{}` can return NotImplemented, which raises TypeError on Python 3.14 when tested for truth. {tail}",
-        attr.attr,
-    );
-    checker.report(&RULE, call.range(), msg);
-}
-
-fn is_non_instance(f: &StmtFunctionDef, sem: &SemanticModel<'_>) -> bool {
-    visibility::is_overload(&f.decorator_list, sem)
-        || visibility::is_staticmethod(&f.decorator_list, sem)
-        || visibility::is_classmethod(&f.decorator_list, sem)
+    checker.report(&RULE, call.range(), format!("`{}` {ERR} {tail}", attr.attr));
 }
 
 fn is_first_param(c: &Checker<'_>, f: &StmtFunctionDef, sid: ScopeId, r: &ast::ExprName) -> bool {
-    let (sem, p) = (c.semantic(), &f.parameters);
-    let Some(param) = p.posonlyargs.first().or_else(|| p.args.first()) else {
+    let p = &f.parameters;
+    let Some(param) = p.posonlyargs.first().or(p.args.first()) else {
         return false;
     };
-    let (name, scope) = (param.name().as_str(), &sem.scopes[sid]);
+    let (sem, name) = (c.semantic(), param.name().as_str());
+    let scope = &sem.scopes[sid];
     r.id == name
         && scope.get(name).is_some_and(|bid| {
             sem.resolve_name(r) == Some(bid)
@@ -125,79 +119,94 @@ fn is_truth_tested(checker: &Checker<'_>, call: &ExprCall) -> bool {
             _ => return false,
         }
     }
+    let has = |e: Option<&Expr>| e.is_some_and(|x| x.range() == child);
     match checker.semantic().current_statement() {
         Stmt::If(s) => {
-            s.test.range() == child
-                || s.elif_else_clauses
-                    .iter()
-                    .any(|c| c.test.as_ref().is_some_and(|t| t.range() == child))
+            s.test.range() == child || s.elif_else_clauses.iter().any(|c| has(c.test.as_ref()))
         }
-        Stmt::While(ast::StmtWhile { test, .. }) | Stmt::Assert(ast::StmtAssert { test, .. }) => {
-            test.range() == child
-        }
-        Stmt::Match(s) => s
-            .cases
-            .iter()
-            .any(|c| c.guard.as_ref().is_some_and(|g| g.range() == child)),
+        Stmt::While(s) => s.test.range() == child,
+        Stmt::Assert(s) => s.test.range() == child,
+        Stmt::Match(s) => s.cases.iter().any(|c| has(c.guard.as_deref())),
         _ => false,
     }
 }
 
-fn dunder_returns_not_impl(c: &Checker<'_>, cls: &StmtClassDef, dunder: &str) -> bool {
-    let sem = c.semantic();
-    for stmt in cls.body.iter().rev() {
-        match stmt {
-            Stmt::FunctionDef(f)
-                if f.name.as_str() == dunder
-                    && !visibility::is_overload(&f.decorator_list, sem) =>
-            {
-                return !f.is_async && !is_non_instance(f, sem) && returns_not_impl(c, f);
-            }
-            Stmt::Assign(ast::StmtAssign { targets, .. })
-            | Stmt::Delete(ast::StmtDelete { targets, .. })
-                if targets
-                    .iter()
-                    .any(|t| matches!(t, Expr::Name(n) if n.id == dunder)) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
+fn dunder_returns_ni<'a>(c: &Checker<'a>, cls: &'a StmtClassDef, dunder: &str) -> bool {
+    let (sem, Some(cs)) = (c.semantic(), c.scope_id_for_range(cls.range())) else {
+        return false;
+    };
+    for bid in sem.scopes[cs].get_all(dunder) {
+        let b = sem.binding(bid);
+        let f = match b.kind {
+            BindingKind::Annotation => continue,
+            BindingKind::FunctionDefinition(s) => match sem.scopes[s].kind {
+                ScopeKind::Function(f) if visibility::is_overload(&f.decorator_list, sem) => {
+                    continue;
+                }
+                ScopeKind::Function(f) => f,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        return b.statement(sem).is_some_and(|st| uncond(c, cs, st))
+            && !f.is_async
+            && !visibility::is_staticmethod(&f.decorator_list, sem)
+            && !visibility::is_classmethod(&f.decorator_list, sem)
+            && scan_returns_ni(c, f, true);
     }
     false
 }
 
-fn returns_not_impl(c: &Checker<'_>, f: &StmtFunctionDef) -> bool {
+struct BodyScan<'a, 'b>(&'b Checker<'a>, ScopeId, bool, bool);
+
+impl<'a> Visitor<'a> for BodyScan<'a, '_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if let Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::TypeAlias(_) = stmt {
+            return;
+        }
+        if let Stmt::Return(ast::StmtReturn { value: Some(e), .. }) = stmt {
+            self.3 |= ni_expr(self.0, self.1, e);
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+    fn visit_annotation(&mut self, _: &'a Expr) {}
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Yield(_) | Expr::YieldFrom(_) => self.2 = true,
+            Expr::Lambda(l) => l.parameters.iter().for_each(|p| self.visit_parameters(p)),
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
+}
+
+fn scan_returns_ni<'a>(c: &Checker<'a>, f: &'a StmtFunctionDef, reject_yield: bool) -> bool {
     let Some(sid) = c.scope_id_for_range(f.range()) else {
         return false;
     };
-    let mut v = ReturnStatementVisitor::default();
-    v.visit_body(&f.body);
-    !f.type_params
-        .as_deref()
-        .is_some_and(|tp| tp.type_params.iter().any(|p| p.name() == NI))
-        && v.returns
-            .iter()
-            .any(|r| r.value.as_deref().is_some_and(|e| is_not_impl(c, sid, e)))
+    let mut s = BodyScan(c, sid, false, false);
+    s.visit_body(&f.body);
+    let tp = f.type_params.as_deref();
+    s.3 && !(reject_yield && s.2)
+        && !tp.is_some_and(|t| t.type_params.iter().any(|p| p.name() == NI))
 }
 
-fn is_not_impl(c: &Checker<'_>, sid: ScopeId, e: &Expr) -> bool {
+fn ni_expr(c: &Checker<'_>, sid: ScopeId, e: &Expr) -> bool {
     let sem = c.semantic();
     match e {
-        Expr::If(x) => is_not_impl(c, sid, &x.body) || is_not_impl(c, sid, &x.orelse),
-        Expr::Named(n) => is_not_impl(c, sid, &n.value),
+        Expr::If(x) => ni_expr(c, sid, &x.body) || ni_expr(c, sid, &x.orelse),
+        Expr::Named(n) => ni_expr(c, sid, &n.value),
         _ => sem
             .resolve_qualified_name(e)
             .is_some_and(|qn| match qn.segments() {
                 ["", NI] => {
                     sem.has_builtin_binding_in_scope(NI, sid)
                         && !c.is_shadowed_by_type_param_in_scope(NI, None, sid, None)
+                        && !c.externally_rebound(ScopeId::global(), NI)
                         && !sem.scopes.ancestors(sid).any(|s| {
                             s.uses_star_imports()
                                 || (!s.kind.is_class()
                                     && s.get_all(NI).any(|b| !sem.binding(b).kind.is_builtin()))
                         })
-                        && !c.externally_rebound(ScopeId::global(), NI)
                 }
                 ["builtins", NI] => c.with_eval_scope(sid, || super::imported(c, e, "builtins")),
                 _ => false,
@@ -206,11 +215,12 @@ fn is_not_impl(c: &Checker<'_>, sid: ScopeId, e: &Expr) -> bool {
 }
 
 fn is_trivial_ne(func: &StmtFunctionDef, attr: &ExprAttribute, call: &ExprCall) -> bool {
-    let params = &func.parameters;
-    let body = match func.body.as_slice() {
-        [doc, rest @ ..] if is_docstring_stmt(doc) => rest,
-        body => body,
+    let ret = match func.body.as_slice() {
+        [doc, Stmt::Return(r)] if is_docstring_stmt(doc) => r,
+        [Stmt::Return(r)] => r,
+        _ => return false,
     };
+    let params = &func.parameters;
     let mut pos = params.posonlyargs.iter().chain(&params.args);
     !func.is_async
         && func.name.as_str() == "__ne__"
@@ -222,6 +232,5 @@ fn is_trivial_ne(func: &StmtFunctionDef, attr: &ExprAttribute, call: &ExprCall) 
             if first.default.is_none() && second.default.is_none()
                 && call.arguments.keywords.is_empty()
                 && matches!(call.arguments.args.as_ref(), [Expr::Name(arg)] if arg.id == second.name().as_str()))
-        && matches!(body, [Stmt::Return(ret)]
-            if matches!(ret.value.as_deref(), Some(Expr::UnaryOp(unary)) if unary.op == UnaryOp::Not && unary.operand.range() == call.range()))
+        && matches!(ret.value.as_deref(), Some(Expr::UnaryOp(u)) if u.op == UnaryOp::Not && u.operand.range() == call.range())
 }
