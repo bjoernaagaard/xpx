@@ -22,11 +22,6 @@ pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
             .items
             .iter()
             .any(|entry| entry.key.is_none() && !entry.value.is_dict_comp_expr()),
-        Expr::Call(c) => c
-            .arguments
-            .keywords
-            .iter()
-            .any(|kw| kw.arg.is_none() && !kw.value.is_dict_comp_expr()),
         _ => false,
     }) {
         return;

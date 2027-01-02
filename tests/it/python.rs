@@ -319,7 +319,9 @@ fn comprehension_merges_dicts() {
         marked(rule, "[{'k': x, **{k:v for k,v in x}} for x in xs]"),
         [""; 0]
     );
-    assert_eq!(marked(rule, "(f(**x) for x in xs)").len(), 1);
+    // Call keyword forwarding is not dict merging.
+    assert_eq!(marked(rule, "(f(**x) for x in xs)"), [""; 0]);
+    assert_eq!(marked(rule, "[factory(**row) for row in rows]"), [""; 0]);
 }
 
 #[test]
@@ -340,7 +342,16 @@ fn comprehension_multi_line() {
     assert_eq!(marked(rule, before).len(), 1);
     assert_eq!(marked(rule, after), [""; 0]);
 
-    assert!(fixed(rule, before).contains("found[str(lot)] = Stack("));
+    // When both key and value are non-atomic calls, expanding `{k(): v()}` to
+    // `found[k()] = v()` reverses evaluation order, so the autofix is withheld.
+    let res = xpx::check_source(before, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
+
+    // When the key is a pure local name, evaluation order is preserved and the fix is emitted.
+    let safe_dict = "def stacks(trades):\n    return {\n        lot: Stack(group)\n        for lot, group in trades\n    }";
+    assert!(fixed(rule, safe_dict).contains("found[lot] = Stack(group)"));
+
     assert_eq!(
         fixed(
             rule,
@@ -383,6 +394,29 @@ fn comprehension_two_fors() {
         )
         .contains("k,v = line.split(")
     );
+
+    // PEP 798 flattening hint only applies to simple list flattening, and adapts to target_version.
+    let flatten = "[x for xs in lists for x in xs]";
+    let cfg_313 =
+        xpx::config::Config::default().with_target_version(xpx::python_ast::PythonVersion::PY313);
+    let cfg_315 =
+        xpx::config::Config::default().with_target_version(xpx::python_ast::PythonVersion::PY315);
+    let res_313 =
+        xpx::check_source_with_config(flatten, Path::new("example.py"), &rules(rule), &cfg_313);
+    let res_315 =
+        xpx::check_source_with_config(flatten, Path::new("example.py"), &rules(rule), &cfg_315);
+    assert!(res_313.diagnostics[0].message.contains("on Python 3.15"));
+    assert!(
+        res_315.diagnostics[0]
+            .message
+            .contains("[*xs for xs in lists].")
+    );
+    assert!(!res_315.diagnostics[0].message.contains("on Python 3.15"));
+
+    let dict_comp = "{k: v for row in rows for k, v in row.items()}";
+    let dict_res =
+        xpx::check_source_with_config(dict_comp, Path::new("example.py"), &rules(rule), &cfg_315);
+    assert!(!dict_res.diagnostics[0].message.contains("[*xs"));
 }
 
 #[test]
@@ -663,30 +697,15 @@ fn fallback_on_exception() {
 }
 
 #[test]
-fn fraction_to_float() {
-    let rule = "fraction-to-float";
-    let before = "price = tick.numerator / tick.denominator";
-    let after = "price = float(tick)";
-    assert_eq!(marked(rule, before).len(), 1);
-    assert_eq!(marked(rule, after), [""; 0]);
-    assert_eq!(fixed(rule, before), after);
-    assert_eq!(
-        fixed(rule, "int(obj.x.numerator) / int(obj.x.denominator)"),
-        "float(obj.x)"
-    );
-    assert_eq!(
-        marked(
-            rule,
-            "x.numerator / y.denominator\nint(x.numerator) / x.denominator"
-        ),
-        [""; 0]
-    );
-    let result = xpx::check_source(
-        "def f(x,float): return x.numerator / x.denominator",
-        Path::new("example.py"),
-        &rules(rule),
-    );
-    assert!(result.diagnostics[0].fix.is_none());
+fn retired_fraction_to_float_and_record_without_namedtuple_stay_quiet() {
+    let pack = RuleSet::from_optional_selectors(Some(&["python".to_owned()]), &[]).unwrap();
+    let frac = "price = tick.numerator / tick.denominator\n";
+    let res = xpx::check_source(frac, Path::new("example.py"), &pack);
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+
+    let rec = "from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass Record:\n    value: float\n";
+    let res = xpx::check_source(rec, Path::new("example.py"), &pack);
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
 }
 
 #[test]
@@ -1260,122 +1279,6 @@ fn pass_through_function() {
         "class C:\n    def __len__(self): return self.size()",
     ] {
         assert_eq!(marked(rule, src), [""; 0], "{src}");
-    }
-}
-
-#[test]
-fn record_without_namedtuple() {
-    let rule = "record-without-namedtuple";
-    let before = "from dataclasses import dataclass\n\n\n@dataclass(frozen=True, slots=True)\nclass Order:\n    price: float\n    quantity: int = 1";
-    let after = "from typing import NamedTuple\n\n\nclass Order(NamedTuple):\n    price: float\n    quantity: int = 1";
-    assert_eq!(marked(rule, before).len(), 1);
-    assert_eq!(marked(rule, after), [""; 0]);
-    assert_eq!(fixed(rule, before), after);
-    for dec in [
-        "attrs.define(frozen=True)",
-        "attr.s(frozen=True, order=False)",
-        "attrs.frozen()",
-        "frozen",
-        "pydantic.dataclasses.dataclass(frozen=True)",
-    ] {
-        let src = format!("@{dec}\nclass C:\n    x: int");
-        assert!(fixed(rule, &src).contains("class C(NamedTuple):"));
-    }
-    for body in [
-        "x: 'Optional[list[int]]'",
-        "x: np.ndarray",
-        "_x: int",
-        "x:int=field()",
-        "x:int\n    def __post_init__(self): pass",
-        "a:int\n    b:int\n    c:int\n    d:int\n    e:int",
-    ] {
-        let src = format!("@attrs.frozen()\nclass C:\n    {body}");
-        assert_eq!(marked(rule, &src), [""; 0]);
-    }
-    for options in [
-        "eq=False",
-        "order=True",
-        "kw_only=True",
-        "repr=False",
-        "slots=None",
-        "unsafe_hash=True",
-    ] {
-        let src = format!("@dataclass(frozen=True, {options})\nclass C:\n    x:int");
-        assert_eq!(marked(rule, &src), [""; 0]);
-    }
-    let src = "@dataclass(frozen=True)\nclass C:\n    x:int\n    def f(self): pass";
-    let result = xpx::check_source(src, Path::new("x.py"), &rules(rule));
-    assert_eq!(result.diagnostics.len(), 1);
-    assert!(result.diagnostics[0].fix.is_none());
-}
-
-#[test]
-fn record_without_namedtuple_preserves_pydantic_validation() {
-    let rule = "record-without-namedtuple";
-    for decorators in [
-        "import pydantic.dataclasses\n@pydantic.dataclasses.dataclass(frozen=True)",
-        "from pydantic.dataclasses import dataclass\n@dataclass(frozen=True)",
-        "from pydantic import dataclasses\n@dataclasses.dataclass(frozen=True)",
-        "from pydantic.dataclasses import dataclass as pdc\n@pdc(frozen=True)",
-        // A different decorator can supply the frozen match, in either order.
-        "import attrs\nfrom pydantic.dataclasses import dataclass as pdc\n@attrs.frozen\n@pdc()",
-        "import attrs\nimport pydantic.dataclasses as pd\n@pd.dataclass()\n@attrs.frozen",
-    ] {
-        let source = format!("{decorators}\nclass Record:\n    value: int\n");
-        assert!(marked(rule, &source).is_empty(), "{source}");
-        assert_eq!(fixed(rule, &source), source);
-    }
-
-    let inherited = r"from dataclasses import dataclass
-from pydantic.dataclasses import dataclass as pdc
-
-@pdc(frozen=True)
-class Base:
-    value: int
-
-@dataclass(frozen=True)
-class Derived(Base):
-    value: int = 0
-";
-    assert_eq!(marked(rule, inherited), [""; 0]);
-
-    let bare_stacked = "\
-from dataclasses import dataclass
-import pydantic.dataclasses
-
-@dataclass(frozen=True)
-@pydantic.dataclasses.dataclass
-class Stacked:
-    value: int
-";
-    assert_eq!(marked(rule, bare_stacked), [""; 0]);
-}
-
-#[test]
-fn record_without_namedtuple_requires_an_exact_unambiguous_pydantic_import() {
-    let rule = "record-without-namedtuple";
-    let record = "class Record:\n    value: int";
-    for imports in [
-        "from pydantic.v1.dataclasses import dataclass",
-        "from pydantic.dataclasses import dataclass\nfrom compat import *",
-        "from dataclasses import dataclass\nfrom pydantic.dataclasses import dataclass",
-        "from pydantic.dataclasses import dataclass\ndataclass = other",
-    ] {
-        let source = format!("{imports}\n@dataclass(frozen=True)\n{record}\n");
-        assert_eq!(marked(rule, &source), [record], "{source}");
-    }
-    let local = "from pydantic.dataclasses import dataclass\ndef build(dataclass):\n    @dataclass(frozen=True)\n    class Local:\n        value: int\n";
-    assert_eq!(marked(rule, local), ["class Local:\n        value: int"]);
-
-    for decorator in [
-        "from dataclasses import dataclass\n@dataclass(frozen=True)",
-        "import attrs\n@attrs.frozen",
-    ] {
-        let source = format!("import pydantic.dataclasses\n{decorator}\n{record}\n");
-        assert_eq!(marked(rule, &source), [record]);
-        let result = xpx::check_source(&source, Path::new("example.py"), &rules(rule));
-        assert_eq!(apply_fixes(&source, &result.diagnostics, false).1, 0);
-        assert!(fixed(rule, &source).contains("class Record(NamedTuple):"));
     }
 }
 
@@ -2141,12 +2044,6 @@ fn audit6_python_regressions() {
     check_one_no_fix(
         "pass-through-function",
         "def wrapper(x):\n    return target(x)\nalias = wrapper\ndef target(x):\n    return x + 1\n",
-    );
-
-    // 6. record-without-namedtuple withholds fix when NamedTuple is only imported under TYPE_CHECKING.
-    check_one_no_fix(
-        "record-without-namedtuple",
-        "from typing import TYPE_CHECKING\nfrom dataclasses import dataclass\nif TYPE_CHECKING:\n    from typing import NamedTuple\n@dataclass(frozen=True)\nclass Order:\n    id: int\n    total: float\n",
     );
 }
 

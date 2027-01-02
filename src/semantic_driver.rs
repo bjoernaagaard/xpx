@@ -78,7 +78,11 @@ enum DeferredScope<'a> {
 /// deferred with full [`SemanticModel::snapshot`] context so forward module bindings resolve
 /// accurately without losing enclosing AST nodes.
 #[must_use]
-pub fn build_semantic_model<'a>(module: &'a ModModule, path: &'a Path) -> SemanticBuild<'a> {
+pub fn build_semantic_model<'a>(
+    module: &'a ModModule,
+    path: &'a Path,
+    target_version: PythonVersion,
+) -> SemanticBuild<'a> {
     let module_info = Module {
         kind: if path.file_name().and_then(|n| n.to_str()) == Some("__init__.py") {
             ModuleKind::Package
@@ -93,7 +97,7 @@ pub fn build_semantic_model<'a>(module: &'a ModModule, path: &'a Path) -> Semant
     let semantic = SemanticModel::new(
         &[],
         &[],
-        PythonVersion::latest(),
+        target_version,
         PySourceType::from(path),
         path,
         module_info,

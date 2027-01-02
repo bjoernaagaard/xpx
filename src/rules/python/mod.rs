@@ -13,7 +13,6 @@ pub mod elapsed_without_perf_counter;
 pub mod error_message_prefix;
 pub mod exp_minus_one;
 pub mod fallback_on_exception;
-pub mod fraction_to_float;
 pub mod front_insert_in_loop;
 pub mod front_pop_in_loop;
 pub mod generic_verb_name;
@@ -35,7 +34,6 @@ pub mod optional_numpy_scalar;
 pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
-pub mod record_without_namedtuple;
 pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
@@ -85,7 +83,6 @@ pub const RULES: &[&RuleMeta] = &[
     &error_message_prefix::RULE,
     &exp_minus_one::RULE,
     &fallback_on_exception::RULE,
-    &fraction_to_float::RULE,
     &front_insert_in_loop::RULE,
     &front_pop_in_loop::RULE,
     &generic_verb_name::RULE,
@@ -107,7 +104,6 @@ pub const RULES: &[&RuleMeta] = &[
     &orjson_loads_decoded::RULE,
     &parameter_alias::RULE,
     &pass_through_function::RULE,
-    &record_without_namedtuple::RULE,
     &repeated_block::RULE,
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
@@ -193,11 +189,6 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     match stmt {
         Stmt::ClassDef(c) => {
-            if !c.decorator_list.is_empty()
-                && checker.is_rule_enabled(&record_without_namedtuple::RULE)
-            {
-                record_without_namedtuple::check(checker, c);
-            }
             if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
                 test_rerun::check_stmt(checker, stmt);
             }
@@ -348,12 +339,6 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             if checker.is_rule_enabled(&exp_minus_one::RULE) {
                 exp_minus_one::check(checker, sub);
             }
-        }
-        Expr::BinOp(div)
-            if div.op == ruff_python_ast::Operator::Div
-                && checker.is_rule_enabled(&fraction_to_float::RULE) =>
-        {
-            fraction_to_float::check(checker, div);
         }
         _ => {}
     }
@@ -584,6 +569,12 @@ fn expand_loop(
         write_generator(checker, &mut out, &mut prefix, generator, expr.range())?;
     }
     out.push_str(&prefix);
+    if let Some(key) = key
+        && !is_pure_atom(key)
+        && !is_pure_atom(item)
+    {
+        return None;
+    }
     let item = write_item(checker, &mut out, &prefix, item)?;
     if let Some(key) = key {
         write!(out, "{name}[{}] = ", render(checker, key)).ok()?;
@@ -600,6 +591,19 @@ fn expand_loop(
         Edit::insertion(out, stmt.start()),
         [Edit::range_replacement(name.to_owned(), expr.range())],
     ))
+}
+
+pub(super) fn is_pure_atom(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Name(_)
+            | Expr::NumberLiteral(_)
+            | Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_)
+    )
 }
 
 fn write_generator(

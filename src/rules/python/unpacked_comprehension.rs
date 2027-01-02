@@ -152,8 +152,29 @@ fn expand_dict_fix(checker: &Checker<'_>, dict: &ExprDict) -> Option<Fix> {
     }
     out.push('}');
 
-    for item in &dict.items[first_comp_idx..] {
+    append_expanded_items(
+        checker,
+        &dict.items[first_comp_idx..],
+        target_name,
+        &base_prefix,
+        &mut out,
+    )?;
+
+    Some(Fix::unsafe_edit(Edit::range_replacement(out, stmt.range())))
+}
+
+fn append_expanded_items(
+    checker: &Checker<'_>,
+    items: &[ruff_python_ast::DictItem],
+    target_name: &str,
+    base_prefix: &str,
+    out: &mut String,
+) -> Option<()> {
+    for item in items {
         if let Some(key) = &item.key {
+            if !super::is_pure_atom(key) && !super::is_pure_atom(&item.value) {
+                return None;
+            }
             write!(
                 out,
                 "{base_prefix}{target_name}[{}] = {}",
@@ -163,9 +184,12 @@ fn expand_dict_fix(checker: &Checker<'_>, dict: &ExprDict) -> Option<Fix> {
             .ok()?;
         } else if let Expr::DictComp(comp) = &item.value {
             let comp_key = comp.key.as_deref()?;
-            let mut prefix = base_prefix.clone();
+            if !super::is_pure_atom(comp_key) && !super::is_pure_atom(&comp.value) {
+                return None;
+            }
+            let mut prefix = base_prefix.to_owned();
             for generator in &comp.generators {
-                super::write_generator(checker, &mut out, &mut prefix, generator, comp.range())?;
+                super::write_generator(checker, out, &mut prefix, generator, comp.range())?;
             }
             write!(
                 out,
@@ -183,6 +207,5 @@ fn expand_dict_fix(checker: &Checker<'_>, dict: &ExprDict) -> Option<Fix> {
             .ok()?;
         }
     }
-
-    Some(Fix::unsafe_edit(Edit::range_replacement(out, stmt.range())))
+    Some(())
 }

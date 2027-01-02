@@ -6,7 +6,9 @@ use ruff_diagnostics::{Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::any_over_body;
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Comprehension, Expr, ModModule, Pattern, Stmt, TypeParam, TypeParams};
+use ruff_python_ast::{
+    Comprehension, Expr, ModModule, Pattern, PythonVersion, Stmt, TypeParam, TypeParams,
+};
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
 use ruff_python_semantic::{
@@ -123,7 +125,7 @@ impl<'a> Checker<'a> {
             return check_suppressions_only(source, tokens, path, rule_set, config);
         }
 
-        let mut build = build_semantic_model(module, path);
+        let mut build = build_semantic_model(module, path, config.target_version());
         if module_has_future_annotations(&module.body) {
             build.semantic.flags |= SemanticModelFlags::FUTURE_ANNOTATIONS;
         }
@@ -236,6 +238,11 @@ impl<'a> Checker<'a> {
         binding_scope: Option<ScopeId>,
     ) -> bool {
         self.is_shadowed_by_type_param_in_scope(name, binding_scope, self.semantic.scope_id, None)
+    }
+
+    #[must_use]
+    pub fn target_version(&self) -> PythonVersion {
+        self.config.target_version()
     }
 
     pub(crate) fn is_shadowed_by_type_param_in_scope(
