@@ -556,6 +556,17 @@
       ]
     },
     {
+      "full_id": "python/instance-annotations-access",
+      "id": "instance-annotations-access",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/int-math-sqrt",
       "id": "int-math-sqrt",
       "pack": "python",

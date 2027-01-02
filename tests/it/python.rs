@@ -5949,3 +5949,340 @@ def f(text: str, buf: io.StringIO, opts: dict, CustomDecoder, CustomEncoder) -> 
         assert!(marked(rule, source).is_empty(), "unexpected hit:\n{source}");
     }
 }
+
+#[test]
+fn instance_annotations_access_flags_attribute_and_builtin_forms_with_severities() {
+    use xpx::registry::Severity;
+
+    let rule = "instance-annotations-access";
+    let source = "\
+import builtins
+from builtins import hasattr as has_attr
+
+class Model:
+    x: int = 1
+
+    def direct(self):
+        return self.__annotations__
+
+    def get_with_default(self):
+        return getattr(self, '__annotations__', {})
+
+    def get_no_default(self):
+        return builtins.getattr(self, '__annotations__')
+
+    def check_has(self):
+        return has_attr(self, '__annotations__')
+
+    def nested(self, /):
+        def inner():
+            return self.__annotations__
+        fn = lambda: self.__annotations__
+        return [k for k in self.__annotations__], inner(), fn()
+
+    async def async_reader(self):
+        return self.__annotations__
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<(&str, Severity)> = result
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                &source[usize::from(d.range.start())..usize::from(d.range.end())],
+                d.severity,
+            )
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("self.__annotations__", Severity::Error),
+            ("getattr(self, '__annotations__', {})", Severity::Warning),
+            (
+                "builtins.getattr(self, '__annotations__')",
+                Severity::Warning
+            ),
+            ("has_attr(self, '__annotations__')", Severity::Warning),
+            ("self.__annotations__", Severity::Error),
+            ("self.__annotations__", Severity::Error),
+            ("self.__annotations__", Severity::Error),
+            ("self.__annotations__", Severity::Error),
+        ]
+    );
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()
+        && d.message.contains("Python 3.14")
+        && d.message.contains("inherited data")
+        && d.message.contains("type(self).__annotations__")));
+    assert!(result.diagnostics[0].message.contains("AttributeError"));
+    assert!(result.diagnostics[1].message.contains("supplied default"));
+    assert!(!result.diagnostics[1].message.contains("AttributeError"));
+    assert!(result.diagnostics[2].message.contains("AttributeError"));
+    assert!(result.diagnostics[3].message.contains("False"));
+    assert!(!result.diagnostics[3].message.contains("AttributeError"));
+}
+
+#[test]
+fn instance_annotations_access_does_not_exempt_broken_patterns() {
+    let rule = "instance-annotations-access";
+    let source = "\
+import sys
+
+class PostAssigned:
+    x: int
+    def keys(self): return list(self.__annotations__)
+PostAssigned.__annotations__ = {'x': int}
+
+class BareAnnotationDecl:
+    __annotations__: dict
+    def __init__(self): self.__annotations__: dict
+    def keys(self): return list(self.__annotations__)
+
+class BaseExplicit:
+    __annotations__ = {'a': int}
+
+class ChildUnexplicit(BaseExplicit):
+    b: str
+    def keys(self): return list(self.__annotations__)
+
+class NewStoresOnCls:
+    x: int
+    def __new__(cls):
+        cls.__annotations__ = {'x': int}
+        return super().__new__(cls)
+    def keys(self): return list(self.__annotations__)
+
+class MyMeta(type):
+    pass
+
+class UsesMetaclass(metaclass=MyMeta):
+    x: int
+    def keys(self): return list(self.__annotations__)
+
+class BadGuards:
+    x: int
+    def wrong_branch(self, flag):
+        if flag: return self.__annotations__
+        elif sys.version_info < (3, 14): return {}
+    def wrong_order(self):
+        if self.__annotations__ and sys.version_info < (3, 14): return True
+        return False
+    def read_before_return(self):
+        val = self.__annotations__
+        if sys.version_info >= (3, 14): return type(self).__annotations__
+        return val
+    def non_terminating_if(self, log):
+        if sys.version_info >= (3, 14): log('3.14+')
+        return self.__annotations__
+    def comp_iter_before_filter(self):
+        return [k for k in self.__annotations__ if sys.version_info < (3, 14)]
+    def comp_filter_before_version(self):
+        return [1 for _ in range(1) if self.__annotations__ if sys.version_info < (3, 14)]
+";
+    assert_eq!(marked(rule, source), ["self.__annotations__"; 11]);
+}
+
+#[test]
+fn instance_annotations_access_distinguishes_inherited_stores_from_class_data() {
+    let source = "\
+class Base:
+    __annotations__ = {'base': int}.copy()
+class Changed(Base):
+    own: str
+    def read(self): return self.__annotations__
+
+class Parent:
+    def __init__(self): self.__annotations__ = {'stored': int}
+class Child(Parent):
+    own: str
+    def __init__(self): self.own = 'abc'
+    def read(self): return getattr(self, '__annotations__')
+class Inherits(Parent):
+    def read(self): return hasattr(self, '__annotations__')
+class Delegates(Parent):
+    def __init__(self): super().__init__()
+    def read(self): return hasattr(self, '__annotations__')
+class Direct(Parent):
+    def __init__(self): Parent.__init__(self)
+    def read(self): return hasattr(self, '__annotations__')
+class Descriptor:
+    def __get__(self, obj, owner): return {}
+class UsesDescriptor:
+    __annotations__ = Descriptor()
+class InheritsDescriptor(UsesDescriptor):
+    def read(self): return hasattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["self.__annotations__", "getattr(self, '__annotations__')"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_requires_the_version_alone_to_trigger_an_early_exit() {
+    let source = "\
+import sys
+class Guard:
+    x: int
+    def conditional(self, skip=False):
+        if sys.version_info >= (3, 14) and skip: return {}
+        return self.__annotations__
+    def unconditional(self):
+        if sys.version_info >= (3, 14): return {}
+        return getattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["self.__annotations__"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_respects_scopes_future_stubs_and_metaclasses() {
+    let rule = "instance-annotations-access";
+    let future_src = "from __future__ import annotations\nclass C:\n    x: int\n    def f(self): return self.__annotations__\n";
+    assert_eq!(marked(rule, future_src), [] as [&str; 0]);
+    let stub_src = "class C:\n    x: int\n    def f(self): return self.__annotations__\n";
+    assert_eq!(
+        xpx::check_source(stub_src, Path::new("example.pyi"), &rules(rule))
+            .diagnostics
+            .len(),
+        0
+    );
+    let star_src = "from other import *\nclass M(type):\n    def f(self): return self.__annotations__\nclass S:\n    @staticmethod\n    def f(self): return self.__annotations__\n";
+    assert_eq!(marked(rule, star_src), [] as [&str; 0]);
+    let cyclic_src =
+        "class A(B):\n    def f(self): return self.__annotations__\nclass B(A):\n    pass\n";
+    assert_eq!(marked(rule, cyclic_src), ["self.__annotations__"]);
+
+    let scope_and_meta = "\
+import abc, builtins, pytest
+
+def standalone(self):
+    return self.__annotations__
+
+class ScopeAndReceiverChecks:
+    x: int
+    def unguarded(self): return self.__annotations__
+    @staticmethod
+    def s(self): return self.__annotations__
+    @builtins.classmethod
+    def c(self): return self.__annotations__
+    def __new__(self): return self.__annotations__
+    def __init_subclass__(self): return self.__annotations__
+    def __class_getitem__(self, item): return self.__annotations__
+    def second(a, self): return self.__annotations__
+    def kwonly(*, self): return self.__annotations__
+    def shadowed_inner(self):
+        def inner(self): return self.__annotations__
+        fn = lambda self: self.__annotations__
+        return inner, fn, [self.__annotations__ for self in []]
+    def reassigned(self, other):
+        self = other
+        return self.__annotations__
+    def shadowed_builtins(self, getattr, hasattr):
+        return getattr(self, '__annotations__', {}), hasattr(self, '__annotations__')
+    def safe_reads(self, other):
+        del self.__annotations__
+        return type(self).__annotations__, self.__class__.__annotations__, other.__annotations__
+    def raises_test(self):
+        with pytest.raises(AttributeError):
+            return self.__annotations__
+
+class MetaDirect(type):
+    def f(self): return self.__annotations__
+class MetaAbc(abc.ABCMeta):
+    def f(self): return self.__annotations__
+class MetaByName(SomeBaseMeta):
+    def f(self): return self.__annotations__
+class MetaSub(MetaDirect):
+    def f(self): return self.__annotations__
+";
+    assert_eq!(marked(rule, scope_and_meta), ["self.__annotations__"]);
+}
+
+#[test]
+fn instance_annotations_access_respects_explicit_definitions_stores_and_guards() {
+    let rule = "instance-annotations-access";
+    let safe_cases = "\
+import sys
+from sys import version_info as vi
+
+PY314 = sys.version_info >= (3, 14)
+
+class ExplicitAssign:
+    __annotations__ = {'x': int}
+    def f(self): return self.__annotations__
+class ExplicitAnnAssign:
+    __annotations__: dict[str, object] = {}
+    def f(self): return self.__annotations__
+class PropertyDescriptor:
+    @property
+    def __annotations__(self): return {}
+    def f(self): return self.__annotations__
+class ChildOfProperty(PropertyDescriptor):
+    def f(self): return self.__annotations__
+class CustomDescriptor:
+    __annotations__ = property(lambda self: {})
+    def f(self): return self.__annotations__
+class ChildOfDescriptor(CustomDescriptor):
+    def f(self): return self.__annotations__
+class GetAttrClass:
+    def __getattr__(self, name): return {}
+    def f(self): return self.__annotations__
+class ChildOfGetAttr(GetAttrClass):
+    def f(self): return self.__annotations__
+class GetAttributeClass:
+    def __getattribute__(self, name): return {}
+    def f(self): return self.__annotations__
+class StoreInSibling:
+    def __init__(self): self.__annotations__ = {'field': int}
+    def f(self): return self.__annotations__
+class ChildOfStore(StoreInSibling):
+    def read(self): return self.__annotations__
+class AllocateInNew:
+    def __new__(cls):
+        self = super().__new__(cls)
+        self.__annotations__ = {'field': int}
+        return self
+    def read(self): return self.__annotations__
+class ChildOfNew(AllocateInNew):
+    def read(self): return self.__annotations__
+class SetAttrInSibling:
+    def __init__(self): setattr(self, '__annotations__', {})
+    def f(self): return self.__annotations__
+class ObjectSetAttrInSibling:
+    def __init__(self): object.__setattr__(self, '__annotations__', {})
+    def f(self): return self.__annotations__
+class SuperSetAttrInSibling:
+    def __init__(self): super().__setattr__('__annotations__', {})
+    def f(self): return self.__annotations__
+class DictStoreInSibling:
+    def __init__(self): self.__dict__['__annotations__'] = {}
+    def f(self): return self.__annotations__
+class DictSetDefaultInSibling:
+    def __init__(self): self.__dict__.setdefault('__annotations__', {})
+    def f(self): return self.__annotations__
+class VersionGuarded:
+    x: int
+    def branch(self):
+        if sys.version_info < (3, 14): return self.__annotations__
+        return type(self).__annotations__
+    def else_branch(self):
+        if vi >= (3, 14): return type(self).__annotations__
+        else: return self.__annotations__
+    def early_return(self):
+        if sys.version_info >= (3, 14): return type(self).__annotations__
+        return self.__annotations__
+    def flag_guard(self):
+        if not PY314: return self.__annotations__
+        return {}
+    def expr_and_comp_guards(self):
+        a = self.__annotations__ if sys.version_info < (3, 14) else {}
+        b = sys.version_info < (3, 14) and self.__annotations__
+        c = [self.__annotations__ for _ in range(1) if sys.version_info < (3, 14)]
+        return a, b, c
+";
+    assert_eq!(marked(rule, safe_cases), [] as [&str; 0]);
+}

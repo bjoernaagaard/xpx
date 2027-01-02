@@ -27,6 +27,7 @@ pub mod hasattr_probe;
 pub mod id_without_newtype;
 pub mod import_alias;
 pub mod import_side_effect;
+pub mod instance_annotations_access;
 pub mod int_math_sqrt;
 pub mod interpolated_key;
 pub mod json_unknown_keyword;
@@ -62,7 +63,7 @@ use std::cell::Cell;
 use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::Truthiness;
+use ruff_python_ast::helpers::{Truthiness, any_over_expr};
 use ruff_python_ast::{
     Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator, ParameterWithDefault,
     Parameters, Stmt, StmtFor, UnaryOp,
@@ -108,6 +109,7 @@ pub const RULES: &[&RuleMeta] = &[
     &id_without_newtype::RULE,
     &import_alias::RULE,
     &import_side_effect::RULE,
+    &instance_annotations_access::RULE,
     &int_math_sqrt::RULE,
     &interpolated_key::RULE,
     &json_unknown_keyword::RULE,
@@ -483,6 +485,11 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if matches!(call.arguments.args.as_ref(), [Expr::Name(n), Expr::StringLiteral(_), ..] if n.id == "self")
+        && checker.is_rule_enabled(&instance_annotations_access::RULE)
+    {
+        instance_annotations_access::check_call(checker, call);
+    }
     if !call.arguments.keywords.is_empty()
         && (call.func.is_name_expr()
             || matches!(
@@ -566,6 +573,13 @@ fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 #[inline]
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if attr.attr.as_str() == "__annotations__"
+        && attr.ctx.is_load()
+        && let Expr::Name(receiver) = attr.value.as_ref()
+        && checker.is_rule_enabled(&instance_annotations_access::RULE)
+    {
+        instance_annotations_access::check(checker, receiver, attr.range(), None);
+    }
     if attr.attr.as_str() == "name"
         && checker.is_rule_enabled(&temporary_directory_discarded_owner::RULE)
     {
@@ -1251,4 +1265,86 @@ fn strptime_directives(fmt: &str) -> impl Iterator<Item = StrptimeDirective<'_>>
         }
         None
     })
+}
+
+fn in_version_info_guard(checker: &Checker<'_>, range: TextRange) -> bool {
+    let sem = checker.semantic();
+    if sem.current_expressions().any(|expr| match expr {
+        Expr::If(branch) => {
+            !branch.test.range().contains_range(range)
+                && expr_tests_version_info(checker, &branch.test)
+        }
+        Expr::BoolOp(bool_op) => bool_op
+            .values
+            .iter()
+            .take_while(|val| !val.range().contains_range(range))
+            .any(|val| expr_tests_version_info(checker, val)),
+        _ => false,
+    }) {
+        return true;
+    }
+    sem.current_statements()
+        .any(|stmt| stmt_guards_with_version_info(checker, stmt, range))
+}
+
+fn stmt_guards_with_version_info(checker: &Checker<'_>, stmt: &Stmt, range: TextRange) -> bool {
+    if !matches!(stmt, Stmt::If(_) | Stmt::While(_) | Stmt::Match(_)) {
+        return false;
+    }
+    let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains_range(range));
+    checker.with_eval_scope(checker.guard_scope(stmt), || match stmt {
+        Stmt::If(if_stmt) if !if_stmt.test.range().contains_range(range) => {
+            if expr_tests_version_info(checker, &if_stmt.test) {
+                return true;
+            }
+            if contains(&if_stmt.body) {
+                return false;
+            }
+            for clause in &if_stmt.elif_else_clauses {
+                if let Some(test) = &clause.test {
+                    if test.range().contains_range(range) {
+                        return false;
+                    }
+                    if expr_tests_version_info(checker, test) {
+                        return true;
+                    }
+                }
+                if contains(&clause.body) {
+                    return false;
+                }
+            }
+            false
+        }
+        Stmt::While(while_stmt) if !while_stmt.test.range().contains_range(range) => {
+            expr_tests_version_info(checker, &while_stmt.test)
+        }
+        Stmt::Match(match_stmt) if !match_stmt.subject.range().contains_range(range) => {
+            expr_tests_version_info(checker, &match_stmt.subject)
+                || match_stmt.cases.iter().any(|case| {
+                    contains(&case.body)
+                        && case
+                            .guard
+                            .as_deref()
+                            .is_some_and(|guard| expr_tests_version_info(checker, guard))
+                })
+        }
+        _ => false,
+    })
+}
+
+fn expr_tests_version_info(checker: &Checker<'_>, expr: &Expr) -> bool {
+    any_over_expr(expr, |sub| {
+        is_version_info_expr(checker, sub)
+            || (sub.is_name_expr()
+                && checker.all_assignments_match(sub, |rhs| {
+                    any_over_expr(rhs, |inner| is_version_info_expr(checker, inner))
+                }))
+    })
+}
+
+fn is_version_info_expr(checker: &Checker<'_>, expr: &Expr) -> bool {
+    matches!(expr, Expr::Attribute(_) | Expr::Name(_))
+        && checker
+            .semantic()
+            .matches_qualified_name(expr, &["sys", "version_info"])
 }
