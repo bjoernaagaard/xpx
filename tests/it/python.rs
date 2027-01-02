@@ -3990,3 +3990,228 @@ def clean(text: str, fmt: str, sep: str, obj):
         assert_eq!(marked(rule, src), [""; 0], "unexpected hit:\n{src}");
     }
 }
+
+#[test]
+fn strptime_day_without_year_flags_d_as_error_and_e_as_warning() {
+    use xpx::registry::Severity;
+
+    let rule = "strptime-day-without-year";
+    let source = "\
+import datetime
+import datetime as dt
+import time
+import time as tm
+from datetime import UTC, date, datetime as DT, time as dtime
+from time import strptime, strptime as parse_time
+
+def parse(line: str) -> None:
+    time.strptime(line, \"%b %d %H:%M:%S\")
+    tm.strptime(line, \"%d.%m.\")
+    strptime(line, \"%m/%d\")
+    parse_time(line, \"%e %m\")
+    datetime.datetime.strptime(line, \"%m/%d\").replace(tzinfo=UTC)
+    dt.date.strptime(line, \"%d %B\")
+    datetime.time.strptime(line, \"%H:%M %d\")
+    DT.strptime(line, r\"%m/%d\")
+    date.strptime(line, \"%m/\" \"%d\")
+    dtime.strptime(line, \"%H:%M %e\")
+    DT.strptime(line, \"%e %d\")
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "\"%b %d %H:%M:%S\"",
+            "\"%d.%m.\"",
+            "\"%m/%d\"",
+            "\"%e %m\"",
+            "\"%m/%d\"",
+            "\"%d %B\"",
+            "\"%H:%M %d\"",
+            "r\"%m/%d\"",
+            "\"%m/\" \"%d\"",
+            "\"%H:%M %e\"",
+            "\"%e %d\"",
+        ]
+    );
+    let severities: Vec<Severity> = result.diagnostics.iter().map(|d| d.severity).collect();
+    assert_eq!(
+        severities,
+        [
+            Severity::Error,
+            Severity::Error,
+            Severity::Error,
+            Severity::Warning,
+            Severity::Error,
+            Severity::Error,
+            Severity::Error,
+            Severity::Error,
+            Severity::Error,
+            Severity::Warning,
+            Severity::Error,
+        ]
+    );
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("Python 3.15 raises ValueError")
+    );
+    assert!(
+        result.diagnostics[3]
+            .message
+            .contains("Python 3.15 deprecates %e")
+    );
+    assert!(
+        result.diagnostics[10]
+            .message
+            .contains("Python 3.15 raises ValueError")
+    );
+}
+
+#[test]
+fn strptime_day_without_year_directive_parsing_and_guards() {
+    use xpx::registry::Severity;
+
+    let rule = "strptime-day-without-year";
+    let positives = "\
+from datetime import datetime
+
+def tricky(s: str) -> None:
+    datetime.strptime(s, \"%x %d\")
+    datetime.strptime(s, \"%c %d\")
+    datetime.strptime(s, \"%Oy %d\")
+    datetime.strptime(s, \"%d %:z\")
+    datetime.strptime(s, \"%%%d\")
+    datetime.strptime(s, \"%-d %m\")
+    datetime.strptime(s, \"%02d %m\")
+    datetime.strptime(s, \"%d %-m\")
+    datetime.strptime(s, \"%e %m\")
+    datetime.strptime(s, \"%-e %m\")
+    datetime.strptime(s, \"%02e %m\")
+    datetime.strptime(s, \"%d日 %m月\")
+";
+    let pos_result = xpx::check_source(positives, Path::new("example.py"), &rules(rule));
+    assert!(pos_result.syntax_error.is_none());
+    let pos_spans: Vec<&str> = pos_result
+        .diagnostics
+        .iter()
+        .map(|d| &positives[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        pos_spans,
+        [
+            "\"%x %d\"",
+            "\"%c %d\"",
+            "\"%Oy %d\"",
+            "\"%d %:z\"",
+            "\"%%%d\"",
+            "\"%-d %m\"",
+            "\"%02d %m\"",
+            "\"%d %-m\"",
+            "\"%e %m\"",
+            "\"%-e %m\"",
+            "\"%02e %m\"",
+            "\"%d日 %m月\"",
+        ]
+    );
+    // Plain %d/%e get direct advice; supported-version flagged co-findings qualify after flag removal.
+    assert!(!pos_result.diagnostics[0].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[5].severity, Severity::Error);
+    assert!(pos_result.diagnostics[5].message.contains("after removing"));
+    assert!(pos_result.diagnostics[6].message.contains("after removing"));
+    assert!(pos_result.diagnostics[7].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[8].severity, Severity::Warning);
+    assert!(!pos_result.diagnostics[8].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[9].severity, Severity::Warning);
+    assert!(pos_result.diagnostics[9].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[10].severity, Severity::Warning);
+    assert!(
+        pos_result.diagnostics[10]
+            .message
+            .contains("after removing")
+    );
+}
+
+#[test]
+fn strptime_day_without_year_guards_and_coexistence() {
+    let rule = "strptime-day-without-year";
+    let negatives = [
+        "from datetime import datetime\ndatetime.strptime(s, '%Y-%m-%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%y %m-%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%G-W%V-%u %d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-Y %d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^e')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-^e %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^Y %d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%d %^b')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%0^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%2^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%%d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%%%%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%j')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%H:%M')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%c')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%Od %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%O%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%E%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%:d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, r'%\\d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%')\n",
+        "from datetime import datetime\ndatetime.strptime(s, fmt)\n",
+        "from datetime import datetime\ndatetime.strptime(s, f'%m/{sep}%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, b'%m/%d')\n",
+        "from datetime import datetime\ndatetime.strptime(*parts, '%m/%d')\n",
+        "import time\ntime.strptime(s)\n",
+        "custom.strptime(s, '%m/%d')\n",
+        "from mypkg import datetime\ndatetime.strptime(s, '%m/%d')\n",
+        "import time\ndef f(time):\n    return time.strptime(s, '%m/%d')\n",
+        "import time\ntime = Custom\ntime.strptime(s, '%m/%d')\n",
+        "import time\ndef patch():\n    global time\n    time = Custom\ndef f(s):\n    return time.strptime(s, '%m/%d')\n",
+        "from compat import *\nimport time\ntime.strptime(s, '%m/%d')\n",
+        "import time\ndef f[time](s):\n    return time.strptime(s, '%m/%d')\n",
+        "import time\nclass C:\n    time = Custom\n    x = time.strptime(s, '%m/%d')\n",
+        "import pytest\nfrom datetime import datetime\nwith pytest.raises(ValueError):\n    datetime.strptime('02/29', '%m/%d')\nwith pytest.warns(DeprecationWarning):\n    datetime.strptime('5 03', '%e %m')\n",
+    ];
+    for src in negatives {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+
+    // Both strptime rules coexist without interfering when enabled together.
+    let both = RuleSet::from_selectors(
+        &[
+            "python/strptime-day-without-year".to_owned(),
+            "python/strptime-without-fromisoformat".to_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let mixed = "\
+from datetime import datetime
+
+def both(s: str):
+    a = datetime.strptime(s, '%m/%d')
+    b = datetime.strptime(s, '%Y-%m-%d')
+    return a, b
+";
+    let res = xpx::check_source(mixed, Path::new("example.py"), &both);
+    let ids: Vec<&str> = res.diagnostics.iter().map(|d| d.rule.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "python/strptime-day-without-year",
+            "python/strptime-without-fromisoformat",
+        ]
+    );
+}
