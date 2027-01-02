@@ -3478,3 +3478,161 @@ def unhashable_controls(
         ["list(A().keys())"]
     );
 }
+
+#[test]
+fn annotations_name_in_body_flags_class_and_module_reads() {
+    let rule = "annotations-name-in-body";
+    let source = "\
+import builtins as b
+from builtins import globals as g, locals as loc, vars as v
+
+class Point:
+    x: int
+    y: int
+    __slots__ = tuple(__annotations__)
+    comp = tuple(k for k in __annotations__)
+    __annotations__['z'] = str
+
+class NestedAnnotated:
+    if flag:
+        x: int
+    seen = locals().get('__annotations__', {})
+    from_vars = vars().get('__annotations__')
+    from_alias = loc().get('__annotations__')
+    from_mod = b.vars().get('__annotations__', {})
+
+    def method(self, default=__annotations__):
+        return default
+
+class BareAnnotationOnly:
+    __annotations__: dict
+    keys = list(__annotations__)
+
+class LateAndSelfBinding:
+    x: int
+    first = list(__annotations__)
+    __annotations__ = dict(__annotations__)
+
+class AugAssignDoesNotBind:
+    x: int
+    __annotations__ |= {'y': int}
+    keys = list(__annotations__)
+
+class ModuleBindingDoesNotExemptClass:
+    pass
+
+__annotations__ = {'m': int}
+
+class InnerStillBreaks:
+    x: int
+    __slots__ = tuple(__annotations__)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+            "locals().get('__annotations__', {})",
+            "vars().get('__annotations__')",
+            "loc().get('__annotations__')",
+            "b.vars().get('__annotations__', {})",
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| {
+        d.severity == xpx::registry::Severity::Error
+            && d.fix.is_none()
+            && d.message
+                .contains("Python 3.14 does not create __annotations__")
+    }));
+
+    let module_source = "\
+from builtins import globals as g
+
+if flag:
+    limit: int = 1
+
+A = tuple(__annotations__)
+B = locals().get('__annotations__')
+C = vars().get('__annotations__', {})
+D = globals().get('__annotations__', {})
+E = g().get('__annotations__')
+";
+    assert_eq!(
+        marked(rule, module_source),
+        [
+            "__annotations__",
+            "locals().get('__annotations__')",
+            "vars().get('__annotations__', {})",
+            "globals().get('__annotations__', {})",
+            "g().get('__annotations__')",
+        ]
+    );
+}
+
+#[test]
+fn annotations_name_in_body_respects_exemptions_and_guards() {
+    let rule = "annotations-name-in-body";
+    let quiet_cases = [
+        // Future import preserves 3.13 behavior.
+        "from __future__ import annotations\nclass C:\n    x: int\n    __slots__ = tuple(__annotations__)\n",
+        "from __future__ import annotations\nx: int\nEXPORTED = tuple(__annotations__)\n",
+        // Explicit __annotations__ bindings and descriptors in the same scope.
+        "class C:\n    x: int\n    __annotations__ = {'x': int}\n    __slots__ = tuple(__annotations__)\n",
+        "class C:\n    x: int\n    __annotations__: dict = {}\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    x: int\n    __annotations__ = Descriptor()\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    x: int\n    @property\n    def __annotations__(self): return {'x': int}\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    x: int\n    seen = (__annotations__ := {}) and list(__annotations__)\n",
+        "x: int\n__annotations__ = {'x': int}\nEXPORTED = tuple(__annotations__)\n",
+        // Post-body attribute access, functions, lambdas, and comprehension bodies.
+        "class C:\n    x: int\nNAMES = tuple(C.__annotations__)\n",
+        "def f():\n    x: int = 1\n    return locals().get('__annotations__'), vars().get('__annotations__')\n",
+        "class C:\n    x: int\n    fn = lambda: locals().get('__annotations__')\n    comp = [locals().get('__annotations__') for _ in (1,)]\n",
+        // No annotated simple names in the same scope.
+        "class C:\n    __slots__ = tuple(__annotations__)\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    (x): int\n    obj.x: int\n    def f(self):\n        y: int = 1\n    seen = locals().get('__annotations__')\n",
+        "class Inner:\n    x: int\nEXPORTED = tuple(__annotations__)\n",
+        // globals() in class body, vars(arg), wrong key, or shadowed builtins.
+        "class C:\n    x: int\n    a = globals().get('__annotations__')\n    b = vars(object).get('__annotations__')\n    c = locals().get('other')\n",
+        "def locals(): return {}\nclass C:\n    x: int\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    x: int\n    locals = dict\n    seen = locals().get('__annotations__')\n",
+        // sys.version_info guards (if, else, elif, alias, module flag, ternary, boolop, match, enclosing if).
+        "import sys\nclass C:\n    x: int\n    if sys.version_info < (3, 14):\n        __slots__ = tuple(__annotations__)\n",
+        "import sys\nclass C:\n    x: int\n    if sys.version_info >= (3, 14):\n        __slots__ = ('x',)\n    else:\n        __slots__ = tuple(__annotations__)\n",
+        "from sys import version_info as vi\nclass C:\n    x: int\n    if flag:\n        pass\n    elif vi[:2] < (3, 14):\n        __slots__ = tuple(__annotations__)\n",
+        "import sys\nPY314 = sys.version_info >= (3, 14)\nclass C:\n    x: int\n    if not PY314:\n        __slots__ = tuple(__annotations__)\n",
+        "import sys\nclass C:\n    x: int\n    __slots__ = tuple(__annotations__) if sys.version_info < (3, 14) else ('x',)\n    other = sys.version_info < (3, 14) and locals().get('__annotations__')\n",
+        "import sys\nclass C:\n    x: int\n    match sys.version_info[:2]:\n        case (3, 13):\n            __slots__ = tuple(__annotations__)\n",
+        "import sys\nif sys.version_info < (3, 14):\n    class C:\n        x: int\n        __slots__ = tuple(__annotations__)\n",
+    ];
+    for src in quiet_cases {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+
+    // Stub files (.pyi) stay quiet.
+    let stub = xpx::check_source(
+        "class C:\n    x: int\n    __slots__ = tuple(__annotations__)\n",
+        Path::new("example.pyi"),
+        &rules(rule),
+    );
+    assert!(stub.diagnostics.is_empty(), "stub file should stay quiet");
+
+    // A later elif sys.version_info does not guard an earlier if branch.
+    let unguarded = "\
+import sys
+class C:
+    x: int
+    if flag:
+        __slots__ = tuple(__annotations__)
+    elif sys.version_info < (3, 14):
+        pass
+";
+    assert_eq!(marked(rule, unguarded), ["__annotations__"]);
+}

@@ -1,3 +1,4 @@
+pub mod annotations_name_in_body;
 pub mod any_eq_to_in;
 pub mod catch_warnings_action;
 pub mod citation_outside_references;
@@ -68,6 +69,7 @@ use crate::rules::{
 };
 
 pub const RULES: &[&RuleMeta] = &[
+    &annotations_name_in_body::RULE,
     &any_eq_to_in::RULE,
     &catch_warnings_action::RULE,
     &citation_outside_references::RULE,
@@ -301,6 +303,12 @@ fn check_for<'a>(checker: &mut Checker<'a>, loop_stmt: &'a StmtFor) {
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     match expr {
+        Expr::Name(name)
+            if name.id.as_str() == "__annotations__"
+                && checker.is_rule_enabled(&annotations_name_in_body::RULE) =>
+        {
+            annotations_name_in_body::check_name(checker, name);
+        }
         Expr::FString(s) if checker.is_rule_enabled(&interpolated_key::RULE) => {
             interpolated_key::check(checker, s);
         }
@@ -434,6 +442,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 && checker.is_rule_enabled(&strptime_without_fromisoformat::RULE) =>
         {
             strptime_without_fromisoformat::check(checker, call, a);
+        }
+        Expr::Attribute(a)
+            if a.attr.as_str() == "get"
+                && checker.is_rule_enabled(&annotations_name_in_body::RULE) =>
+        {
+            annotations_name_in_body::check_call(checker, call, a);
         }
         Expr::Attribute(a)
             if a.attr.as_str() == "setdefault"

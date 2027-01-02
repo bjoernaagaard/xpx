@@ -435,6 +435,17 @@
       ]
     },
     {
+      "full_id": "python/annotations-name-in-body",
+      "id": "annotations-name-in-body",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/any-eq-to-in",
       "id": "any-eq-to-in",
       "pack": "python",
