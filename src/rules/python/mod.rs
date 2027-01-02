@@ -16,6 +16,7 @@ pub mod fallback_on_exception;
 pub mod front_insert_in_loop;
 pub mod front_pop_in_loop;
 pub mod generic_verb_name;
+pub mod gzip_fileobj_without_mode;
 pub mod hasattr_probe;
 pub mod id_without_newtype;
 pub mod import_alias;
@@ -86,6 +87,7 @@ pub const RULES: &[&RuleMeta] = &[
     &front_insert_in_loop::RULE,
     &front_pop_in_loop::RULE,
     &generic_verb_name::RULE,
+    &gzip_fileobj_without_mode::RULE,
     &hasattr_probe::RULE,
     &id_without_newtype::RULE,
     &import_alias::RULE,
@@ -391,6 +393,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&test_skip::RULE)
     {
         test_skip::check_call(checker, call);
+    }
+    if (call.arguments.args.len() >= 4 || !call.arguments.keywords.is_empty())
+        && (call.func.is_name_expr() || last_identifier(&call.func) == Some("GzipFile"))
+        && checker.is_rule_enabled(&gzip_fileobj_without_mode::RULE)
+    {
+        gzip_fileobj_without_mode::check(checker, call);
     }
     if matches!(last_identifier(&call.func), Some("connect" | "Connection"))
         && checker.is_rule_enabled(&sqlite_connect_keyword_arguments::RULE)
