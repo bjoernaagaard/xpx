@@ -54,7 +54,7 @@ fn silent_fallback(checker: &Checker<'_>, handler: &ExceptHandler) -> bool {
             .in_range(handler.range())
             .iter()
             .any(|t| t.kind() == TokenKind::Raise)
-        && !any_over_body(&handler.body, logs)
+        && !any_over_body(&handler.body, |expr| records_or_inspects(checker, expr))
 }
 
 fn broad(expr: &Expr) -> bool {
@@ -66,14 +66,53 @@ fn broad(expr: &Expr) -> bool {
     }
 }
 
-fn logs(expr: &Expr) -> bool {
+fn is_log_method(method: &str) -> bool {
+    matches!(
+        method,
+        "debug"
+            | "info"
+            | "warning"
+            | "warn"
+            | "error"
+            | "exception"
+            | "critical"
+            | "fatal"
+            | "log"
+    )
+}
+
+fn is_logger_receiver(expr: &Expr) -> bool {
+    match expr {
+        Expr::Name(n) => matches!(
+            n.id.as_str(),
+            "log" | "_log" | "LOG" | "logger" | "_logger" | "LOGGER" | "_LOGGER" | "logging"
+        ),
+        Expr::Attribute(a) => matches!(
+            a.attr.as_str(),
+            "log" | "_log" | "logger" | "_logger" | "logging"
+        ),
+        Expr::Call(c) => matches!(
+            c.func.as_ref(),
+            Expr::Attribute(a) if a.attr.as_str() == "getLogger"
+        ),
+        _ => false,
+    }
+}
+
+fn records_or_inspects(checker: &Checker<'_>, expr: &Expr) -> bool {
     let Expr::Call(call) = expr else { return false };
+    let sem = checker.semantic();
+    if sem.matches_qualified_name(&call.func, &["warnings", "warn"])
+        || sem.matches_qualified_name(&call.func, &["sys", "exc_info"])
+        || sem.matches_qualified_name(&call.func, &["sys", "exception"])
+        || sem
+            .resolve_qualified_name(&call.func)
+            .is_some_and(|qn| matches!(qn.segments().first(), Some(&"traceback")))
+    {
+        return true;
+    }
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return false;
     };
-    let mut root = attr.value.as_ref();
-    while let Expr::Attribute(a) = root {
-        root = &a.value;
-    }
-    matches!(root,Expr::Name(n) if matches!(n.id.as_str(),"log"|"logger"|"logging"))
+    is_log_method(attr.attr.as_str()) && is_logger_receiver(&attr.value)
 }

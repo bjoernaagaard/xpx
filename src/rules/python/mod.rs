@@ -137,10 +137,6 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
         "The star import in style.py prevents proving both time references unambiguous. The two-edit fix is exercised in tests/it/python.rs.",
     ),
     (
-        "python/deprecated-without-decorator",
-        "A star import in style.py prevents proving that warnings still names the standard library module. The decorator edit is tested with an explicit unambiguous import.",
-    ),
-    (
         "python/comprehension-multi-line",
         "Both golden examples contain comments inside the comprehension. Comment-free rewrites are tested in tests/it/python.rs.",
     ),
@@ -149,24 +145,48 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
         "The golden comprehension contains an inline marker comment that expanding the loop would discard. A comment-free rewrite is covered in tests/it/python.rs.",
     ),
     (
-        "python/toml-without-tomllib",
-        "The golden sample only exercises bare `import tomli` and `toml.load(...)`, which are diagnostic-only. Autofixes for `from tomli import ...` and `import tomli as ...` are tested in tests/it/python.rs.",
-    ),
-    (
         "python/unpacked-comprehension",
         "The golden sample returns the dict literal directly with an inline marker comment; expansion applies to comment-free function-local assignments and is tested in tests/it/python.rs.",
     ),
+];
+pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[
+    (
+        "python/import-alias",
+        FixSafety::Mixed,
+        "Module-level import aliases may be imported by other modules, so renaming them at module \
+         scope is unsafe; local renames remain safe.",
+    ),
+    (
+        "python/hasattr-probe",
+        FixSafety::None,
+        "Dropping the fallback branch can raise AttributeError when only the legacy attribute exists; advice-only.",
+    ),
+    (
+        "python/deprecated-without-decorator",
+        FixSafety::None,
+        "Moving warnings.warn to @deprecated can alter warning category, stacklevel, or conditional timing; advice-only.",
+    ),
+    (
+        "python/toml-without-tomllib",
+        FixSafety::None,
+        "Rewriting tomli imports can break TOML 1.1 on Python 3.13-3.14 or non-tomllib attributes; advice-only.",
+    ),
+    (
+        "python/strptime-without-fromisoformat",
+        FixSafety::None,
+        "fromisoformat rejects non-zero-padded dates and accepts offsets that strptime rejects; advice-only.",
+    ),
+    (
+        "python/counting-loop-without-counter",
+        FixSafety::None,
+        "Counter changes missing-key KeyError semantics and omits the post-loop variable; advice-only.",
+    ),
     (
         "python/setdefault-without-defaultdict",
-        "The star import in style.py prevents proving that the container factory builtin (list/dict/set) is unshadowed. Autofixes for explicit-import files are tested in tests/it/python.rs.",
+        FixSafety::None,
+        "defaultdict changes missing-key KeyError semantics on subsequent reads; advice-only.",
     ),
 ];
-pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[(
-    "python/import-alias",
-    FixSafety::Mixed,
-    "Module-level import aliases may be imported by other modules, so renaming them at module \
-     scope is unsafe; redundant `X as X` and local renames remain safe.",
-)];
 
 #[inline]
 pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
@@ -372,7 +392,7 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         test_skip::check_call(checker, call);
     }
-    if last_identifier(&call.func) == Some("connect")
+    if matches!(last_identifier(&call.func), Some("connect" | "Connection"))
         && checker.is_rule_enabled(&sqlite_connect_keyword_arguments::RULE)
     {
         sqlite_connect_keyword_arguments::check(checker, call);

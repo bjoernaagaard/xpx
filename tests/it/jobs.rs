@@ -28,7 +28,7 @@ citation-paths = ["src"]
 
     fs::write(
         src.join("a_imports.py"),
-        "import typing as typing\nfrom billing.invoices import Invoice as Bill\nx = Bill()\n",
+        "def _f():\n    import typing as tp\n    return tp\nfrom billing.invoices import Invoice as Bill\nx = Bill()\n",
     )
     .expect("write a_imports.py");
 
@@ -206,7 +206,7 @@ fn jobs_1_and_jobs_4_produce_byte_identical_fix_results_on_disk() {
     // Non-vacuity check: verify autofixes actually modified files on disk.
     let fixed_imports = fs::read_to_string(dir_j1.join("src/a_imports.py")).expect("read fixed");
     assert!(
-        !fixed_imports.contains("import typing as typing"),
+        !fixed_imports.contains("import typing as tp"),
         "expected autofix to rewrite a_imports.py, got:\n{fixed_imports}"
     );
 
@@ -272,7 +272,7 @@ fn omitted_jobs_allows_rayon_num_threads_env_and_matches_jobs_1() {
 #[test]
 fn jobs_1_works_cleanly_with_stdin() {
     let bin = env!("CARGO_BIN_EXE_xpx");
-    let source = "import typing as typing\nx = 1\n";
+    let source = "def f():\n    import typing as tp\n    return tp\n";
 
     // Check mode with stdin + --stdin-filename + --jobs 1
     let mut child = Command::new(bin)
@@ -333,6 +333,6 @@ fn jobs_1_works_cleanly_with_stdin() {
     assert_eq!(fix_out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&fix_out.stdout),
-        "import typing\nx = 1\n"
+        "def f():\n    import typing\n    return typing\n"
     );
 }

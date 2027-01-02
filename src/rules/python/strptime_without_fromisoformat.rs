@@ -1,5 +1,4 @@
-use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt};
 use ruff_python_semantic::Imported;
 use ruff_text_size::Ranged;
 
@@ -11,11 +10,19 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "strptime-without-fromisoformat",
     pack: Pack::Python,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Unsafe,
+    fix_safety: FixSafety::None,
     summary: "Use date.fromisoformat or datetime.fromisoformat for ISO 8601 strings.",
 };
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
+    // Skip bare expression-statement validators (e.g. `datetime.strptime(s, "%Y-%m-%d")` used
+    // solely to check exact format compliance, where fromisoformat accepts a different grammar).
+    if matches!(
+        checker.semantic().current_statement(),
+        Stmt::Expr(expr_stmt) if expr_stmt.value.range() == call.range()
+    ) {
+        return;
+    }
     if attr.attr.as_str() == "date" {
         check_date_call(checker, call, attr);
     } else if attr.attr.as_str() == "strptime" {
@@ -23,13 +30,13 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
     }
 }
 
-enum StrptimeTarget<'a> {
+enum StrptimeTarget {
     Bare,
-    Qualified(&'a Expr),
+    Qualified,
 }
 
 struct StrptimeMatch<'a> {
-    target: StrptimeTarget<'a>,
+    target: StrptimeTarget,
     text: &'a Expr,
     is_date_only: bool,
 }
@@ -55,22 +62,12 @@ fn match_strptime<'a>(
     if !is_iso_format(fmt) {
         return None;
     }
-    let sem = checker.semantic();
+    if !is_datetime_class(checker, attr.value.as_ref()) {
+        return None;
+    }
     let target = match attr.value.as_ref() {
-        Expr::Name(name) if name.id == "datetime" => {
-            if sem.resolve_name(name).is_some() && !is_datetime_class(checker, attr.value.as_ref())
-            {
-                return None;
-            }
-            StrptimeTarget::Bare
-        }
-        Expr::Attribute(inner) if inner.attr.as_str() == "datetime" => {
-            let unbound_literal = matches!(inner.value.as_ref(), Expr::Name(n) if n.id == "datetime" && sem.resolve_name(n).is_none());
-            if !unbound_literal && !is_datetime_class(checker, attr.value.as_ref()) {
-                return None;
-            }
-            StrptimeTarget::Qualified(&inner.value)
-        }
+        Expr::Name(_) => StrptimeTarget::Bare,
+        Expr::Attribute(_) => StrptimeTarget::Qualified,
         _ => return None,
     };
     Some(StrptimeMatch {
@@ -89,17 +86,6 @@ fn is_datetime_class(checker: &Checker<'_>, expr: &Expr) -> bool {
                 .any(ruff_python_semantic::Scope::uses_star_imports))
 }
 
-fn format_arg(checker: &Checker<'_>, expr: &Expr) -> String {
-    let src = checker.slice(expr);
-    let needs_parens = matches!(expr, Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Named(_))
-        || (matches!(expr, Expr::Tuple(t) if !t.is_empty()) && !src.starts_with('('));
-    if needs_parens {
-        format!("({src})")
-    } else {
-        src.to_owned()
-    }
-}
-
 fn check_date_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
     if !call.arguments.is_empty() {
         return;
@@ -116,26 +102,14 @@ fn check_date_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttrib
     if !matched.is_date_only {
         return;
     }
-    let arg_src = format_arg(checker, matched.text);
-    let replacement = match matched.target {
-        StrptimeTarget::Qualified(module) => {
-            format!("{}.date.fromisoformat({arg_src})", checker.slice(module))
-        }
-        StrptimeTarget::Bare => {
-            if !has_datetime_date_in_scope(checker) {
-                return;
-            }
-            format!("date.fromisoformat({arg_src})")
-        }
-    };
-    let message = format_message(checker.slice(matched.text));
-    let fix = checker
-        .indexer()
-        .comment_ranges()
-        .comments_in_range(call.range())
-        .is_empty()
-        .then(|| Fix::unsafe_edit(Edit::range_replacement(replacement, call.range())));
-    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
+    if matches!(matched.target, StrptimeTarget::Bare) && !has_datetime_date_in_scope(checker) {
+        return;
+    }
+    checker.report(
+        &RULE,
+        call.range(),
+        format_message(checker.slice(matched.text)),
+    );
 }
 
 fn check_strptime_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
@@ -144,29 +118,18 @@ fn check_strptime_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAt
     };
     if matched.is_date_only && is_wrapped_in_date_call(checker, call) {
         let handled_by_outer = match matched.target {
-            StrptimeTarget::Qualified(_) => true,
+            StrptimeTarget::Qualified => true,
             StrptimeTarget::Bare => has_datetime_date_in_scope(checker),
         };
         if handled_by_outer {
             return;
         }
     }
-    let arg_src = format_arg(checker, matched.text);
-    let replacement = match matched.target {
-        StrptimeTarget::Qualified(module) => format!(
-            "{}.datetime.fromisoformat({arg_src})",
-            checker.slice(module)
-        ),
-        StrptimeTarget::Bare => format!("datetime.fromisoformat({arg_src})"),
-    };
-    let message = format_message(checker.slice(matched.text));
-    let fix = checker
-        .indexer()
-        .comment_ranges()
-        .comments_in_range(call.range())
-        .is_empty()
-        .then(|| Fix::unsafe_edit(Edit::range_replacement(replacement, call.range())));
-    checker.report_full(&RULE, RULE.severity, call.range(), message, fix);
+    checker.report(
+        &RULE,
+        call.range(),
+        format_message(checker.slice(matched.text)),
+    );
 }
 
 fn is_wrapped_in_date_call(checker: &Checker<'_>, call: &ExprCall) -> bool {
@@ -218,6 +181,6 @@ fn is_iso_format(fmt: &str) -> bool {
 
 fn format_message(text: &str) -> String {
     format!(
-        "This format is ISO 8601, which fromisoformat reads without a format. Write date.fromisoformat({text}) for a date and datetime.fromisoformat({text}) for a date with a time."
+        "This format is ISO 8601, which fromisoformat reads without a format. Consider date.fromisoformat({text}) or datetime.fromisoformat({text}) if inputs are strictly zero-padded ISO 8601 and accepting offsets/variants is acceptable."
     )
 }

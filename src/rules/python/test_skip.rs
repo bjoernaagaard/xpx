@@ -36,12 +36,28 @@ pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
 pub fn check_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     if !matches!(attr.ctx, ExprContext::Load)
         || !super::test_path(checker.path())
+        || checker
+            .path()
+            .file_name()
+            .is_some_and(|name| name == "conftest.py")
         || super::is_direct_decorator_target(checker, attr.range())
+        || is_conditional_skip_context(checker)
         || !is_marker_receiver(checker, attr)
     {
         return;
     }
     checker.report(&RULE, attr.range(), SKIP_MESSAGE);
+}
+
+fn is_conditional_skip_context(checker: &Checker<'_>) -> bool {
+    let sem = checker.semantic();
+    sem.current_expressions()
+        .skip(1)
+        .any(|expr| matches!(expr, Expr::If(_)))
+        || sem
+            .current_statements()
+            .skip(1)
+            .any(|stmt| matches!(stmt, Stmt::If(_) | Stmt::Try(_) | Stmt::Match(_)))
 }
 
 pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {

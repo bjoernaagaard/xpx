@@ -15,7 +15,7 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Return a named shape from JSON decoding.",
 };
 
-const MESSAGE: &str = "This returns Any to the caller, so nothing names the shape of the data. Read the fields here, and return a NamedTuple, such as Quote(**json.loads(body)).";
+const MESSAGE: &str = "This returns untyped JSON data to the caller, so nothing names the shape of the data. Validate or extract fields into a typed structure (such as a dataclass, TypedDict, or NamedTuple).";
 
 pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let sem = checker.semantic();
@@ -30,7 +30,6 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     {
         return;
     }
-    let direct = value.range() == call.range();
     for _ in 0..2 {
         let Expr::Subscript(sub) = value else { break };
         value = &sub.value;
@@ -38,28 +37,37 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     if value.range() != call.range() {
         return;
     }
-    if direct && typed_return(checker) {
+    if has_concrete_return_annotation(checker) {
         return;
     }
     checker.report(&RULE, call.range(), MESSAGE);
 }
 
-fn typed_return(checker: &Checker<'_>) -> bool {
+fn has_concrete_return_annotation(checker: &Checker<'_>) -> bool {
     let sem = checker.semantic();
     let ScopeKind::Function(func) = sem.current_scope().kind else {
         return false;
     };
-    let Some(Expr::Name(shape)) = func.returns.as_deref() else {
+    let Some(ret) = func.returns.as_deref() else {
         return false;
     };
-    sem.scopes.iter().any(|scope| {
-        let ScopeKind::Class(class) = scope.kind else {
-            return false;
-        };
-        class.name.as_str() == shape.id
-            && class
-                .bases()
-                .iter()
-                .any(|base| last_identifier(base) == Some("TypedDict"))
-    })
+    !is_untyped_json_annotation(ret)
+}
+
+fn is_untyped_json_annotation(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subscript(sub) => {
+            matches!(
+                last_identifier(&sub.value),
+                Some("dict" | "Dict" | "Mapping")
+            ) && matches!(
+                sub.slice.as_ref(),
+                Expr::Tuple(t) if t.elts.iter().any(|e| matches!(last_identifier(e), Some("Any" | "object")))
+            )
+        }
+        _ => matches!(
+            last_identifier(expr),
+            Some("Any" | "object" | "dict" | "Dict")
+        ),
+    }
 }

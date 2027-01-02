@@ -235,6 +235,11 @@ fn class_overrides(checker: &Checker<'_>, cls: &StmtClassDef) -> bool {
 
 fn expr_class_overrides(checker: &Checker<'_>, expr: &Expr) -> bool {
     let sem = checker.semantic();
+    if sem.matches_qualified_name(expr, &["sqlite3", "Row"])
+        && checker.resolves_unambiguously_to_module(expr, "sqlite3")
+    {
+        return true;
+    }
     let constructor = match expr {
         Expr::Name(name) => sem.resolve_name(name),
         Expr::Attribute(attr) => sem

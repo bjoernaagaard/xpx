@@ -321,14 +321,12 @@ from .sub import Bar as Bar
         );
     }
 
-    // Regular `.py` modules still flag and fix redundant same-name aliases.
+    // Regular `.py` modules also preserve explicit `X as X` re-exports (owned by Ruff PLC0414).
     let regular = xpx::check_source(stub, Path::new("module.py"), &rule_set);
-    assert_eq!(regular.diagnostics.len(), 3);
-    let (fixed, count) = apply_fixes(stub, &regular.diagnostics, false);
-    assert_eq!(count, 3);
-    assert_eq!(
-        fixed,
-        "import typing\nfrom lib import Foo\nfrom .sub import Bar\n"
+    assert!(
+        regular.diagnostics.is_empty(),
+        "module.py must preserve explicit `X as X` re-exports, got: {:?}",
+        regular.diagnostics
     );
 }
 
@@ -488,7 +486,7 @@ fn cli_min_severity_and_fail_on_gate_visibility_and_autofix() {
     // Advisory-only file (`Info`): default exits 1; `--fail-on warning` prints finding and exits 0
     // across pretty, concise, and JSON formats.
     let info_only = tmp.join("info_only.py");
-    fs::write(&info_only, "import typing as typing\n").expect("write info_only.py");
+    fs::write(&info_only, "import typing as tp\n").expect("write info_only.py");
 
     let default_info = Command::new(bin)
         .args(["check", "--select", selector, "--format", "concise"])
@@ -550,7 +548,7 @@ fn cli_min_severity_and_fail_on_gate_visibility_and_autofix() {
     // hidden `Info` is not rewritten, `Error` is fixed, remaining `Warning` exits 0 under `--fail-on error`.
     let mixed = tmp.join("mixed.py");
     let mixed_src = "\
-import typing as typing
+import typing as tp
 from arch import arch_model
 import pymc as pm
 
@@ -589,7 +587,7 @@ def run(y):
 
     let updated_mixed = fs::read_to_string(&mixed).expect("read mixed.py after fix");
     assert!(
-        updated_mixed.contains("import typing as typing"),
+        updated_mixed.contains("import typing as tp"),
         "hidden info diagnostic must not be rewritten under --min-severity warning --fix"
     );
     assert!(
@@ -719,7 +717,7 @@ fn cli_config_discovery_precedence_and_unknown_key_errors() {
     let target = nested.join("mod.py");
     fs::write(
         &target,
-        "import typing as typing\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n",
+        "import typing as tp\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n",
     )
     .expect("write target");
 
@@ -901,7 +899,7 @@ extend-exclude = ["generated"]
     )
     .expect("write xpx.toml");
 
-    let sample = "import typing as typing\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n";
+    let sample = "import typing as tp\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n";
     fs::write(tmp.join("src/app.py"), sample).expect("write src/app.py");
     fs::write(tmp.join("src/__init__.py"), sample).expect("write src/__init__.py");
     fs::write(tmp.join("tests/nested/test_app.py"), sample).expect("write test_app.py");
@@ -1093,7 +1091,7 @@ fn cli_inline_suppressions_respect_fix_min_severity_and_fail_on() {
     let meta_file = tmp.join("meta_case.py");
     fs::write(
         &meta_file,
-        "import typing as typing  # xpx: ignore[python/import-alias]\nx = 1  # xpx: ignore[python/import-alias]\ny = 2  # xpx: ignore[unknown/rule]\n",
+        "import typing as tp  # xpx: ignore[python/import-alias]\nx = 1  # xpx: ignore[python/import-alias]\ny = 2  # xpx: ignore[unknown/rule]\n",
     )
     .expect("write meta_case.py");
 
@@ -1283,7 +1281,7 @@ fn cli_check_statistics_ordering_empty_and_json_safety() {
     fs::write(
         &sample,
         "\
-import typing as typing
+import typing as tp
 from arch import arch_model
 import pandas as pd
 
@@ -1442,7 +1440,7 @@ select = ["python/import-alias", "arch/reindex-is-default"]
         child.wait_with_output().expect("wait xpx")
     };
 
-    let sample = b"import typing as typing\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n";
+    let sample = b"import typing as tp\nfrom arch import arch_model\narch_model(y).fit().forecast(horizon=3, reindex=False)\n";
     let virtual_test = tmp.join("tests/virtual_only.py");
     let virtual_test_str = virtual_test.to_str().expect("utf8 path");
 
@@ -1507,7 +1505,7 @@ select = ["python/import-alias", "arch/reindex-is-default"]
             "json",
             "-",
         ],
-        b"import typing as typing\n",
+        b"import typing as tp\n",
     );
     assert_eq!(bare_dash.status.code(), Some(1));
     let bare_items: serde_json::Value =
@@ -1527,10 +1525,13 @@ select = ["python/import-alias", "arch/reindex-is-default"]
     // `--fix` with `--stdin-filename` writes fixed source to stdout without touching disk.
     let fix_res = run_stdin(
         &["check", "--stdin-filename", virtual_src_str, "--fix"],
-        b"import typing as typing\n",
+        b"def f():\n    import typing as tp\n    return tp\n",
     );
     assert_eq!(fix_res.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&fix_res.stdout), "import typing\n");
+    assert_eq!(
+        String::from_utf8_lossy(&fix_res.stdout),
+        "def f():\n    import typing\n    return typing\n"
+    );
     assert!(!virtual_src.exists(), "stdin --fix must not write to disk");
 
     let _ = fs::remove_dir_all(&tmp);
@@ -1546,7 +1547,7 @@ fn cli_fix_hints_and_markers_match_ruff_modes() {
     fs::create_dir_all(&tmp).expect("create temp dir");
 
     let sample = tmp.join("app.py");
-    let source = "import typing as typing\nimport pandas as pd\ndef f(df):\n    return df['a'].apply(pd.Series)\n";
+    let source = "import pandas as pd\ndef f(df):\n    import typing as tp\n    return df['a'].apply(pd.Series)\n";
     fs::write(&sample, source).expect("write app.py");
     let selector = "python/import-alias,pandas/apply-pd-series";
 
@@ -1634,7 +1635,7 @@ fn cli_fix_hints_with_statistics_json_and_stdin_fix() {
     fs::create_dir_all(&tmp).expect("create temp dir");
 
     let sample = tmp.join("app.py");
-    let source = "import typing as typing\nimport pandas as pd\ndef f(df):\n    return df['a'].apply(pd.Series)\n";
+    let source = "import pandas as pd\ndef f(df):\n    import typing as tp\n    return df['a'].apply(pd.Series)\n";
     fs::write(&sample, source).expect("write app.py");
     let selector = "python/import-alias,pandas/apply-pd-series";
 
@@ -1704,7 +1705,11 @@ fn cli_fix_hints_with_statistics_json_and_stdin_fix() {
         .expect("write stdin");
     let stdin_fix = child.wait_with_output().expect("wait stdin fix");
     assert_eq!(stdin_fix.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&stdin_fix.stdout).starts_with("import typing\n"));
+    assert!(
+        String::from_utf8_lossy(&stdin_fix.stdout).contains("    import typing\n"),
+        "{}",
+        String::from_utf8_lossy(&stdin_fix.stdout)
+    );
     let stdin_err = String::from_utf8_lossy(&stdin_fix.stderr);
     assert!(!stdin_err.contains("[*]"), "{stdin_err}");
     assert!(

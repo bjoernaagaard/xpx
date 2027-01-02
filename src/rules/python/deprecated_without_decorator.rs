@@ -1,6 +1,4 @@
-use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprCall, Stmt, StmtFunctionDef, whitespace::indentation};
-use ruff_source_file::LineRanges;
+use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
@@ -11,7 +9,7 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "deprecated-without-decorator",
     pack: Pack::Python,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Unsafe,
+    fix_safety: FixSafety::None,
     summary: "Mark deprecated functions with a decorator.",
 };
 
@@ -26,89 +24,96 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         return;
     };
     if stmt.value.range() != call.range()
+        || func.name.as_str() == "__getattr__"
         || !sem.matches_qualified_name(&call.func, &["warnings", "warn"])
     {
         return;
     }
-    let Some(category) = call.arguments.iter_source_order().find_map(|arg| {
-        let name = match arg.value() {
-            Expr::Name(n) => n.id.as_str(),
-            Expr::Attribute(a) => a.attr.as_str(),
-            _ => return None,
-        };
-        matches!(name, "DeprecationWarning" | "PendingDeprecationWarning").then_some(arg.value())
-    }) else {
+    // Skip functions already decorated with @deprecated.
+    if func
+        .decorator_list
+        .iter()
+        .any(|d| crate::rules::is_deprecated_decorator(checker, d))
+    {
+        return;
+    }
+    // Skip warning helpers with stacklevel >= 3.
+    if call
+        .arguments
+        .find_argument_value("stacklevel", 2)
+        .and_then(crate::rules::int_value)
+        .is_some_and(|level| level >= 3)
+    {
+        return;
+    }
+    // Require a literal message (skip dynamic warning helper functions).
+    let Some(msg_arg) = call.arguments.find_argument_value("message", 0) else {
         return;
     };
-    // A star import can make the explicitly spelled warning ambiguous at runtime.
-    // Keep the syntactic diagnostic but only move a proven import to the decorator.
+    if !msg_arg.is_string_literal_expr() {
+        return;
+    }
+    // Check only the actual category parameter (positional slot 1 or keyword `category=`),
+    // never unrelated arguments like `source=DeprecationWarning`.
+    let Some(category) = call.arguments.find_argument_value("category", 1) else {
+        return;
+    };
+    let is_deprecation_cat = sem.match_builtin_expr(category, "DeprecationWarning")
+        || sem.match_builtin_expr(category, "PendingDeprecationWarning");
+    if !is_deprecation_cat {
+        return;
+    }
+    // Skip warnings that only fire after an early return, yield, or raise.
+    for prior in &func.body {
+        if prior.range() == stmt.range() {
+            break;
+        }
+        if contains_early_exit(prior) {
+            return;
+        }
+    }
     let unambiguous = checker.resolves_unambiguously_to_module(&call.func, "warnings");
     if !unambiguous && !matches!(checker.slice(call.func.as_ref()), "warn" | "warnings.warn") {
         return;
     }
-    let fix = if unambiguous {
-        decorate(checker, func, call, category)
-    } else {
-        None
-    };
-    checker.report_full(&RULE, RULE.severity, call.range(), MESSAGE, fix);
+    checker.report(&RULE, call.range(), MESSAGE);
 }
 
-fn decorate(
-    checker: &Checker<'_>,
-    func: &StmtFunctionDef,
-    call: &ExprCall,
-    category: &Expr,
-) -> Option<Fix> {
-    let source = checker.source();
-    let stmt = checker.semantic().current_statement();
-    let indent = indentation(source, func)?;
-    indentation(source, stmt)?;
-    if ruff_python_trivia::has_trailing_content(stmt.end(), source)
-        || !func.decorator_list.is_empty()
-        || checker.indexer().comment_ranges().intersects(stmt.range())
-    {
-        return None;
-    }
-    let message = call
-        .arguments
-        .find_argument_value("message", 0)?
-        .as_string_literal_expr()?;
-    let attr = call.func.as_attribute_expr()?;
-    let module = attr.value.as_name_expr()?.id.as_str();
-    if checker.semantic().current_scope().has(module) {
-        return None;
-    }
-    let category = if checker
-        .semantic()
-        .match_builtin_expr(category, "DeprecationWarning")
-    {
-        ""
-    } else if checker
-        .semantic()
-        .match_builtin_expr(category, "PendingDeprecationWarning")
-    {
-        ", category=PendingDeprecationWarning"
-    } else {
-        return None;
-    };
-    let nl = checker.stylist().line_ending().as_str();
-    let dec = format!(
-        "@{module}.deprecated({}{category}){nl}{indent}",
-        checker.slice(message)
-    );
-    let remove = if func.body.len() == 1 {
-        Edit::range_replacement("pass".to_owned(), stmt.range())
-    } else {
-        let lines = source.full_lines_range(stmt.range());
-        if checker.indexer().comment_ranges().intersects(lines) {
-            Edit::range_deletion(stmt.range())
-        } else {
-            Edit::range_deletion(lines)
+fn contains_early_exit(stmt: &Stmt) -> bool {
+    ruff_python_ast::helpers::any_over_stmt(stmt, |expr| {
+        matches!(expr, Expr::Yield(_) | Expr::YieldFrom(_))
+    }) || has_return_or_raise(stmt)
+}
+
+fn has_return_or_raise(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return(_) | Stmt::Raise(_) => true,
+        Stmt::If(s) => {
+            s.body.iter().any(has_return_or_raise)
+                || s.elif_else_clauses
+                    .iter()
+                    .any(|c| c.body.iter().any(has_return_or_raise))
         }
-    };
-    Some(Fix::unsafe_edits(
-        Edit::insertion(dec, func.start()),
-        [remove],
-    ))
+        Stmt::For(s) => {
+            s.body.iter().any(has_return_or_raise) || s.orelse.iter().any(has_return_or_raise)
+        }
+        Stmt::While(s) => {
+            s.body.iter().any(has_return_or_raise) || s.orelse.iter().any(has_return_or_raise)
+        }
+        Stmt::With(s) => s.body.iter().any(has_return_or_raise),
+        Stmt::Try(s) => {
+            s.body.iter().any(has_return_or_raise)
+                || s.handlers.iter().any(|h| {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    eh.body.iter().any(has_return_or_raise)
+                })
+                || s.orelse.iter().any(has_return_or_raise)
+                || s.finalbody.iter().any(has_return_or_raise)
+        }
+        Stmt::Match(s) => s
+            .cases
+            .iter()
+            .any(|c| c.body.iter().any(has_return_or_raise)),
+        _ => false,
+    }
 }

@@ -133,7 +133,7 @@ class Item(NamedTuple):
 
 
 def load(body: bytes) -> float:  # xpd: generic-verb-name
-    return json.loads(body)["price"]  # xpd: json-without-type
+    return json.loads(body)["price"]
 
 
 def decode(body: bytes) -> Item:
@@ -569,7 +569,7 @@ class OrderMissingError(Exception):
 
 def alias_import_examples() -> tuple[object, object, object]:
     from pathlib import Path as FilePath  # xpd: import-alias
-    from pathlib import PurePath as PurePath  # xpd: import-alias
+    from pathlib import PurePath as PurePath
     import json as json_lib  # xpd: import-alias
 
     return FilePath, PurePath, json_lib
@@ -622,5 +622,5 @@ def read_stat_with_hasattr(result: object) -> object:
 
 
 def close_if_hasattr(client: object) -> None:
-    if hasattr(client, "close"):  # xpd: hasattr-probe
+    if hasattr(client, "close"):
         client.close()

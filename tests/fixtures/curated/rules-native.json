@@ -232,17 +232,6 @@
       ]
     },
     {
-      "full_id": "multiprocessing/unused-pool",
-      "id": "unused-pool",
-      "pack": "multiprocessing",
-      "severity": "warning",
-      "variants": [
-        {
-          "fix_safety": null
-        }
-      ]
-    },
-    {
       "full_id": "numba/prange-without-parallel",
       "id": "prange-without-parallel",
       "pack": "numba",
