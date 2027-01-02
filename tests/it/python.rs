@@ -5081,3 +5081,90 @@ fn parenthesized_string_membership_stays_quiet_on_controls() {
         assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
     }
 }
+
+#[test]
+fn exception_only_last_line_reports_direct_negative_one_subscripts() {
+    let rule = "exception-only-last-line";
+    let source = "\
+import sys
+import traceback
+import traceback as tb
+from traceback import format_exception_only
+from traceback import format_exception_only as fmt
+
+def summaries(err: BaseException):
+    return (
+        traceback.format_exception_only(err)[-1].strip(),
+        tb.format_exception_only(type(err), err)[-1],
+        format_exception_only(err)[-1],
+        fmt(err, show_group=False)[-1],
+        traceback.format_exception_only(*sys.exc_info()[:2])[-1],
+        traceback.format_exception_only(err, colorize=True)[-1],
+    )
+
+def in_handler():
+    try:
+        work()
+    except Exception as err:
+        import traceback
+        return traceback.format_exception_only(err)[-1]
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "traceback.format_exception_only(err)[-1]",
+            "tb.format_exception_only(type(err), err)[-1]",
+            "format_exception_only(err)[-1]",
+            "fmt(err, show_group=False)[-1]",
+            "traceback.format_exception_only(*sys.exc_info()[:2])[-1]",
+            "traceback.format_exception_only(err, colorize=True)[-1]",
+            "traceback.format_exception_only(err)[-1]",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| {
+        d.fix.is_none()
+            && d.severity == xpx::registry::Severity::Warning
+            && d.message
+                .contains("The last line is a note when the exception has one")
+    }));
+}
+
+#[test]
+fn exception_only_last_line_stays_quiet_on_safe_uses_and_shadowed_imports() {
+    let rule = "exception-only-last-line";
+    for src in [
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[0]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[1]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[-2]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[-1:]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[:-1]\n",
+        "import traceback\ndef f(e, idx): return traceback.format_exception_only(e)[idx]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[-1.0]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[-True]\n",
+        "import traceback\ndef f(e): return ''.join(traceback.format_exception_only(e))\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e, show_group=True)[-1]\n",
+        "import traceback\ndef f(e, flag): return traceback.format_exception_only(e, show_group=flag)[-1]\n",
+        "import traceback\ndef f(e, opts): return traceback.format_exception_only(e, **opts)[-1]\n",
+        "import traceback\ndef f(e):\n    lines = traceback.format_exception_only(e)\n    return lines[-1]\n",
+        "import traceback\ndef f(e): traceback.format_exception_only(e)[-1] = 'x'\n",
+        "import traceback\ndef f(e): del traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ndef f(): return traceback.format_exception_only()[-1]\n",
+        "import traceback\ndef f(a, b, c): return traceback.format_exception_only(a, b, c)[-1]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(exc=e)[-1]\n",
+        "from custom import traceback\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "from . import traceback\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\nfrom other import *\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ntraceback = custom\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ndef f(traceback, e): return traceback.format_exception_only(e)[-1]\n",
+        "if cond:\n    import traceback\nelse:\n    import other as traceback\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ndef patch():\n    global traceback\n    traceback = other\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ndef f[traceback](e): return traceback.format_exception_only(e)[-1]\n",
+        "from traceback import format_exception_only as __fmt\nclass C:\n    def f(self, e): return __fmt(e)[-1]\n",
+        "import traceback\nclass C:\n    line = traceback.format_exception_only(err)[-1]\n    traceback = custom\n",
+        "import traceback\ndef f(e): return traceback.TracebackException.from_exception(e).format_exception_only()[-1]\n",
+        "import traceback\nx: traceback.format_exception_only(err)[-1]\n",
+    ] {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+}

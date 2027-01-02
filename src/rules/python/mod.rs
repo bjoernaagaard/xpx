@@ -14,6 +14,7 @@ pub mod dual_key_fallback;
 pub mod elapsed_without_perf_counter;
 pub mod elementtree_truth_value;
 pub mod error_message_prefix;
+pub mod exception_only_last_line;
 pub mod exp_minus_one;
 pub mod fallback_on_exception;
 pub mod front_insert_in_loop;
@@ -95,6 +96,7 @@ pub const RULES: &[&RuleMeta] = &[
     &elapsed_without_perf_counter::RULE,
     &elementtree_truth_value::RULE,
     &error_message_prefix::RULE,
+    &exception_only_last_line::RULE,
     &exp_minus_one::RULE,
     &fallback_on_exception::RULE,
     &front_insert_in_loop::RULE,
@@ -352,6 +354,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         Expr::Subscript(sub) => {
             if checker.is_rule_enabled(&dict_str_any::RULE) {
                 dict_str_any::check(checker, sub);
+            }
+            if checker.is_rule_enabled(&exception_only_last_line::RULE) {
+                exception_only_last_line::check(checker, sub);
             }
             if checker.is_rule_enabled(&list_slice_on_iterator::RULE) {
                 list_slice_on_iterator::check(checker, sub);
