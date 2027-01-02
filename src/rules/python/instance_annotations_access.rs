@@ -3,9 +3,9 @@ use ruff_python_ast::{
     helpers::{any_over_body, any_over_stmt, map_subscript},
 };
 use ruff_python_semantic::{
-    BindingKind, Scope, SemanticModel,
+    BindingId, BindingKind, Scope, SemanticModel,
     analyze::{
-        class::iter_super_class,
+        class::{IsMetaclass, is_metaclass, iter_super_class},
         function_type::{FunctionType, classify},
         typing::find_binding_value,
     },
@@ -93,6 +93,9 @@ fn instance_method(sem: &SemanticModel<'_>, scope: &Scope<'_>, method: &StmtFunc
 
 fn supplies_annotations(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
     let sem = checker.semantic();
+    if is_metaclass(class, sem) == IsMetaclass::Yes {
+        return true;
+    }
     let mut inherits_init = true;
     let mut explicit = Vec::new();
     for base in iter_super_class(class, sem) {
@@ -126,7 +129,7 @@ fn supplies_annotations(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
                 continue;
             };
             if name == "__init__" {
-                if !inherits_init && !explicit.contains(&id) {
+                if !inherits_init && !explicit.contains(&bid) {
                     continue;
                 }
                 // A direct B.__init__(self) is independent of whether A calls super().
@@ -139,10 +142,9 @@ fn supplies_annotations(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
                         if is_super(&attr.value) {
                             inherits_init = true;
                         } else if matches!(call.arguments.args.first(), Some(Expr::Name(n)) if n.id == "self")
-                            && let Some(target) = sem.lookup_attribute(&attr.value)
-                            && let BindingKind::ClassDefinition(parent) = sem.binding(target).kind
+                            && let Some(init) = initializer(checker, &attr.value)
                         {
-                            explicit.push(parent);
+                            explicit.push(init);
                         }
                     }
                     false
@@ -156,6 +158,18 @@ fn supplies_annotations(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
         }
     }
     false
+}
+
+// A named base can inherit its initializer. Stop at the first override, even if it stores nothing.
+fn initializer(checker: &Checker<'_>, owner: &Expr) -> Option<BindingId> {
+    let sem = checker.semantic();
+    let binding = sem.binding(sem.lookup_attribute(owner)?);
+    let scope = *binding.kind.as_class_definition()?;
+    let class = sem.scopes[scope].kind.as_class()?;
+    iter_super_class(class, sem).find_map(|ancestor| {
+        let scope = checker.scope_id_for_range(ancestor.range())?;
+        sem.scopes[scope].get("__init__")
+    })
 }
 
 fn is_descriptor(sem: &SemanticModel<'_>, value: &Expr) -> bool {

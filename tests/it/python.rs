@@ -5921,6 +5921,25 @@ def early(text):
 def named(text):
     if PY315: return json.loads(text, array_hook=tuple)
     return tuple(json.loads(text))
+def minor(text):
+    if sys.version_info.minor >= 15: return json.loads(text, array_hook=tuple)
+    return tuple(json.loads(text))
+def chain(text):
+    if sys.version_info < (3, 14): return ()
+    elif sys.version_info < (3, 15): return ()
+    return json.loads(text, array_hook=tuple)
+def closure(text):
+    if sys.version_info < (3, 15): return ()
+    def parse(): return json.loads(text, array_hook=tuple)
+    return parse()
+def falls_through(text, skip):
+    if skip: pass
+    elif sys.version_info < (3, 15): return ()
+    return json.loads(text, array_hook=bad)
+def optional(text, skip):
+    should_skip = sys.version_info < (3, 15) and skip
+    if should_skip: return ()
+    return json.loads(text, array_hook=dict)
 def unsafe_fallback(text, skip):
     if not PY315 and skip: return ()
     return json.loads(text, array_hook=list)
@@ -5940,7 +5959,15 @@ def reversed_flag(text):
         .iter()
         .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
         .collect();
-    assert_eq!(spans, ["array_hook=list", "array_hook=set"]);
+    assert_eq!(
+        spans,
+        [
+            "array_hook=bad",
+            "array_hook=dict",
+            "array_hook=list",
+            "array_hook=set"
+        ]
+    );
 }
 
 #[test]
@@ -6178,6 +6205,62 @@ class OnlyB(A, B):
 }
 
 #[test]
+fn instance_annotations_access_follows_inherited_initializer_on_named_base() {
+    let source = "\
+class Store:
+    def __init__(self): self.__annotations__ = {'x': int}
+class Mid(Store): pass
+class Child(Mid):
+    def __init__(self): Mid.__init__(self)
+    def read(self): return self.__annotations__
+class Override(Store):
+    def __init__(self): pass
+class Skipped(Override):
+    def __init__(self): Override.__init__(self)
+    def read(self): return hasattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["hasattr(self, '__annotations__')"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_respects_indirect_guards_and_enclosing_exits() {
+    let source = "\
+import sys
+V = sys.version_info
+class Record:
+    x: int
+    def minor(self):
+        if sys.version_info.minor < 14: return self.__annotations__
+    def index(self):
+        if sys.version_info[1] < 14: return self.__annotations__
+    def alias(self):
+        if V < (3, 14): return self.__annotations__
+    def chain(self):
+        if sys.version_info >= (3, 15): return {}
+        elif sys.version_info >= (3, 14): return {}
+        return self.__annotations__
+    def closure(self):
+        if sys.version_info >= (3, 14): return {}
+        def inner(): return self.__annotations__
+        return inner()
+    def wrong_branch(self):
+        if V >= (3, 14): return getattr(self, '__annotations__')
+    def shadow(self, V):
+        if V < (3, 14): return hasattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        [
+            "getattr(self, '__annotations__')",
+            "hasattr(self, '__annotations__')"
+        ]
+    );
+}
+
+#[test]
 fn instance_annotations_access_recognizes_equivalent_early_exits() {
     for test in [
         "PY314",
@@ -6275,6 +6358,9 @@ class ScopeAndReceiverChecks:
         with pytest.raises(AttributeError):
             return self.__annotations__
 
+from enum import EnumType
+class MetaEnum(EnumType):
+    def f(self): return self.__annotations__
 class MetaDirect(type):
     def f(self): return self.__annotations__
 class MetaAbc(abc.ABCMeta):

@@ -64,6 +64,7 @@ use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{Truthiness, any_over_expr};
+use ruff_python_ast::stmt_if::if_elif_branches;
 use ruff_python_ast::{
     BoolOp, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator,
     ParameterWithDefault, Parameters, Stmt, StmtFor, UnaryOp,
@@ -75,8 +76,8 @@ use crate::checker::{Checker, expr_head_name};
 use crate::edits::{has_class_scope_name_collision, is_unconditional_in_scope};
 use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::{
-    ambiguous_class_binding, current_suite, int_value, is_integer_literal, is_unshadowed_builtin,
-    last_identifier, lists_every_argument, previous_siblings, suites_in_scope,
+    ambiguous_class_binding, current_suite, enclosing_suite, int_value, is_integer_literal,
+    is_unshadowed_builtin, last_identifier, lists_every_argument, previous_siblings,
 };
 
 pub const RULES: &[&RuleMeta] = &[
@@ -1306,18 +1307,10 @@ fn version_guarded(checker: &Checker<'_>, range: TextRange, guard: VersionGuard)
     let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains_range(range));
     if sem.current_statements().any(|stmt| {
         checker.with_eval_scope(checker.guard_scope(stmt), || match stmt {
-            Stmt::If(branch) => {
-                // Reaching a later clause implies every earlier test failed.
-                let tests = std::iter::once((&*branch.test, &branch.body)).chain(
-                    branch
-                        .elif_else_clauses
-                        .iter()
-                        .filter_map(|clause| Some((clause.test.as_ref()?, &clause.body))),
-                );
-                tests
-                    .take_while(|(e, _)| e.end() <= range.start())
-                    .any(|(e, body)| test(e, contains(body)))
-            }
+            // Reaching a later clause implies every earlier test failed.
+            Stmt::If(branch) => if_elif_branches(branch)
+                .take_while(|arm| arm.test.end() <= range.start())
+                .any(|arm| test(arm.test, contains(arm.body))),
             Stmt::While(w) if !w.test.range().contains_range(range) => {
                 test(&w.test, contains(&w.body))
             }
@@ -1334,81 +1327,100 @@ fn version_guarded(checker: &Checker<'_>, range: TextRange, guard: VersionGuard)
     }) {
         return true;
     }
-    let exits = |body: &[Stmt]| {
-        matches!(
-            body.last(),
-            Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_))
-        )
-    };
+    // A closure cannot be created if its enclosing function already exited.
     guard != VersionGuard::Any
-        && suites_in_scope(checker)
-            .iter()
-            .flat_map(previous_siblings)
-            .any(|stmt| {
+        && sem.current_statement_ids().any(|id| {
+            let Some(suite) = enclosing_suite(checker, sem.statement(id), sem.parent_statement(id))
+            else {
+                return false;
+            };
+            previous_siblings(&suite).iter().any(|stmt| {
                 let Stmt::If(branch) = stmt else { return false };
-                (exits(&branch.body) && test(&branch.test, false))
-                    || matches!(&*branch.elif_else_clauses, [other]
-                        if other.test.is_none() && exits(&other.body) && test(&branch.test, true))
+                checker.with_eval_scope(checker.guard_scope(stmt), || {
+                    guard.after_branch(checker, branch)
+                })
             })
+        })
 }
 
 impl VersionGuard {
-    fn matches(self, checker: &Checker<'_>, expr: &Expr, truth: bool) -> bool {
-        if self == Self::Any {
-            let sem = checker.semantic();
-            let version = |e: &Expr| sem.matches_qualified_name(e, &["sys", "version_info"]);
-            return any_over_expr(expr, |e| {
-                version(e) || checker.all_assignments_match(e, |rhs| any_over_expr(rhs, version))
-            });
+    fn after_branch(self, checker: &Checker<'_>, branch: &ruff_python_ast::StmtIf) -> bool {
+        let exits = |body: &[Stmt]| {
+            matches!(
+                body.last(),
+                Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_))
+            )
+        };
+        for arm in if_elif_branches(branch) {
+            // Every path that can fall through must be safe, not just the final elif.
+            if exits(arm.body) {
+                if self.matches(checker, arm.test, false) {
+                    return true;
+                }
+            } else if !self.matches(checker, arm.test, true) {
+                return false;
+            }
         }
+        branch
+            .elif_else_clauses
+            .last()
+            .is_some_and(|c| c.test.is_none() && exits(&c.body))
+    }
+
+    fn matches(self, checker: &Checker<'_>, expr: &Expr, truth: bool) -> bool {
+        let version = |e: &Expr| is_version_info(checker, e);
+        let mentions_version = |e: &Expr| {
+            any_over_expr(e, |sub| {
+                version(sub)
+                    || checker.all_assignments_match(sub, |rhs| any_over_expr(rhs, version))
+            })
+        };
+        if self == Self::Any {
+            return mentions_version(expr);
+        }
+        let comparison = |e: &Expr| {
+            self.comparison(checker, e, truth)
+                .unwrap_or_else(|| mentions_version(e))
+        };
         match expr {
-            Expr::BoolOp(op) if truth == (op.op == BoolOp::And) => {
-                op.values.iter().any(|v| self.matches(checker, v, truth))
+            Expr::BoolOp(op) => {
+                truth == (op.op == BoolOp::And)
+                    && op.values.iter().any(|v| self.matches(checker, v, truth))
             }
             Expr::UnaryOp(op) if op.op == UnaryOp::Not => {
                 self.matches(checker, &op.operand, !truth)
             }
             Expr::Name(_) => {
-                checker.all_assignments_match(expr, |rhs| self.comparison(checker, rhs, truth))
+                checker.all_assignments_match(expr, |rhs| !rhs.is_bool_op_expr() && comparison(rhs))
             }
-            _ => self.comparison(checker, expr, truth),
+            _ => comparison(expr),
         }
     }
 
-    fn comparison(self, checker: &Checker<'_>, expr: &Expr, truth: bool) -> bool {
-        let Expr::Compare(cmp) = expr else {
-            return false;
-        };
-        let Some((left, op, right)) = cmp.as_single() else {
-            return false;
-        };
+    // None means an unfamiliar test, not a decoded comparison in the wrong direction.
+    fn comparison(self, checker: &Checker<'_>, expr: &Expr, truth: bool) -> Option<bool> {
+        let (left, op, right) = expr.as_compare_expr()?.as_single()?;
         let op = if truth { *op } else { op.negate() };
-        // Orient the comparison so the version, not its literal bound, comes first.
-        let (version, bound) =
-            match (self, op) {
-                (Self::From315, CmpOp::Gt | CmpOp::GtE)
-                | (Self::Before314, CmpOp::Lt | CmpOp::LtE) => (left, right),
-                (Self::From315, CmpOp::Lt | CmpOp::LtE)
-                | (Self::Before314, CmpOp::Gt | CmpOp::GtE) => (right, left),
-                (_, CmpOp::Eq) if left.is_tuple_expr() => (right, left),
-                (_, CmpOp::Eq) => (left, right),
-                _ => return false,
-            };
-        let Expr::Tuple(tuple) = bound else {
-            return false;
+        let (version, tuple, reversed) = match (left, right) {
+            (v, Expr::Tuple(t)) => (v, t, false),
+            (Expr::Tuple(t), v) => (v, t, true),
+            _ => return None,
         };
+        let width = version_width(checker, version)?;
         let [major, minor, rest @ ..] = tuple.elts.as_slice() else {
-            return false;
+            return None;
         };
-        let (Some(major), Some(minor)) = (int_value(major), int_value(minor)) else {
-            return false;
-        };
-        let Some(width) = version_width(checker, version) else {
-            return false;
-        };
+        let (major, minor) = (int_value(major)?, int_value(minor)?);
+        let increasing = (self == Self::From315) != reversed;
+        if !matches!(
+            (op, increasing),
+            (CmpOp::Gt | CmpOp::GtE, true) | (CmpOp::Lt | CmpOp::LtE, false) | (CmpOp::Eq, _)
+        ) {
+            return Some(false);
+        }
         let strict = matches!(op, CmpOp::Gt | CmpOp::Lt);
         // A full version exceeds its (major, minor) prefix, unlike [:2].
-        match self {
+        Some(match self {
             Self::From315 => {
                 (major, minor) >= (3, 15) || (strict && width == 2 && (major, minor) == (3, 14))
             }
@@ -1419,7 +1431,7 @@ impl VersionGuard {
             }
             Self::Before314 => (major, minor) < (3, 14),
             Self::Any => false,
-        }
+        })
     }
 }
 
@@ -1439,7 +1451,14 @@ fn version_width(checker: &Checker<'_>, version: &Expr) -> Option<usize> {
         }
         _ => (version, 5),
     };
-    let sem = checker.semantic();
-    (sem.matches_qualified_name(base, &["sys", "version_info"]) && imported(checker, base, "sys"))
-        .then_some(width)
+    (is_version_info(checker, base)
+        || checker.all_assignments_match(base, |rhs| is_version_info(checker, rhs)))
+    .then_some(width)
+}
+
+fn is_version_info(checker: &Checker<'_>, expr: &Expr) -> bool {
+    checker
+        .semantic()
+        .matches_qualified_name(expr, &["sys", "version_info"])
+        && imported(checker, expr, "sys")
 }
