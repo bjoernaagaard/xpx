@@ -34,6 +34,7 @@ pub mod optional_numpy_scalar;
 pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod pass_through_function;
+pub mod regex_flag_as_position;
 pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
@@ -104,6 +105,7 @@ pub const RULES: &[&RuleMeta] = &[
     &orjson_loads_decoded::RULE,
     &parameter_alias::RULE,
     &pass_through_function::RULE,
+    &regex_flag_as_position::RULE,
     &repeated_block::RULE,
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
@@ -391,6 +393,24 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&test_skip::RULE)
     {
         test_skip::check_call(checker, call);
+    }
+    if checker.semantic().seen_module(Modules::RE)
+        && (matches!(
+            last_identifier(&call.func),
+            Some(
+                "search"
+                    | "match"
+                    | "fullmatch"
+                    | "findall"
+                    | "finditer"
+                    | "sub"
+                    | "subn"
+                    | "split"
+            )
+        ) || call.func.is_name_expr() && !call.arguments.keywords.is_empty())
+        && checker.is_rule_enabled(&regex_flag_as_position::RULE)
+    {
+        regex_flag_as_position::check(checker, call);
     }
     if matches!(last_identifier(&call.func), Some("connect" | "Connection"))
         && checker.is_rule_enabled(&sqlite_connect_keyword_arguments::RULE)
