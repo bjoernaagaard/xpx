@@ -468,6 +468,17 @@
       ]
     },
     {
+      "full_id": "python/comparison-dunder-truth-test",
+      "id": "comparison-dunder-truth-test",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/context-decorator-on-deferred-function",
       "id": "context-decorator-on-deferred-function",
       "pack": "python",

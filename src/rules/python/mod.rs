@@ -2,6 +2,7 @@ pub mod annotations_name_in_body;
 pub mod any_eq_to_in;
 pub mod catch_warnings_action;
 pub mod citation_outside_references;
+pub mod comparison_dunder_truth_test;
 pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
 pub mod comprehension_multi_line;
@@ -84,6 +85,7 @@ pub const RULES: &[&RuleMeta] = &[
     &any_eq_to_in::RULE,
     &catch_warnings_action::RULE,
     &citation_outside_references::RULE,
+    &comparison_dunder_truth_test::RULE,
     &comprehension_among_arguments::RULE,
     &comprehension_merges_dicts::RULE,
     &comprehension_multi_line::RULE,
@@ -565,6 +567,12 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 && checker.is_rule_enabled(&setdefault_without_defaultdict::RULE) =>
         {
             setdefault_without_defaultdict::check(checker, call, a);
+        }
+        Expr::Attribute(a)
+            if a.attr.starts_with("__")
+                && checker.is_rule_enabled(&comparison_dunder_truth_test::RULE) =>
+        {
+            comparison_dunder_truth_test::check(checker, call, a);
         }
         _ => {}
     }

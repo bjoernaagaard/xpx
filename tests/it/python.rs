@@ -5168,3 +5168,311 @@ fn exception_only_last_line_stays_quiet_on_safe_uses_and_shadowed_imports() {
         assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
     }
 }
+
+#[test]
+fn comparison_dunder_truth_test_flags_truth_positions_and_all_dunders() {
+    let rule = "comparison-dunder-truth-test";
+    let source = "\
+import builtins as b
+
+class AllDunders:
+    NotImplemented = False
+
+    def __eq__(self, other):
+        if not isinstance(other, AllDunders):
+            return NotImplemented
+        return self.x == other.x
+
+    def __ne__(self, other):
+        return self.x != other.x if isinstance(other, AllDunders) else NotImplemented
+
+    def __lt__(self, other):
+        if not isinstance(other, AllDunders):
+            return b.NotImplemented
+        return self.x < other.x
+
+    def __le__(self, other):
+        if not isinstance(other, AllDunders):
+            return NotImplemented
+        return self.x <= other.x
+
+    def __gt__(self, other):
+        if not isinstance(other, AllDunders):
+            return NotImplemented
+        return self.x > other.x
+
+    def __ge__(self, other):
+        if not isinstance(other, AllDunders):
+            return NotImplemented
+        return self.x >= other.x
+
+    def check_all(me, other, items, flag):
+        if me.__eq__(other):
+            pass
+        elif me.__lt__(other):
+            pass
+        while me.__gt__(other):
+            break
+        assert me.__ge__(other)
+        _ = 1 if me.__ne__(other) else 0
+        _ = [x for x in items if me.__le__(x)]
+        _ = not (me.__lt__(other) or me.__eq__(other))
+        _ = (flag and me.__le__(other)) or flag
+        _ = bool(me.__eq__(other))
+        _ = b.bool(me.__lt__(other))
+        _ = not bool(me.__gt__(other))
+        if (res := me.__eq__(other)):
+            _ = res
+        if (me.__ge__(other) if flag else False):
+            pass
+        match other:
+            case x if me.__ne__(x):
+                pass
+        _ = lambda x: not me.__eq__(x)
+
+    async def check_async(self, other, /):
+        return not self.__eq__(other)
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "me.__eq__(other)",
+            "me.__lt__(other)",
+            "me.__gt__(other)",
+            "me.__ge__(other)",
+            "me.__ne__(other)",
+            "me.__le__(x)",
+            "me.__lt__(other)",
+            "me.__eq__(other)",
+            "me.__le__(other)",
+            "me.__eq__(other)",
+            "me.__lt__(other)",
+            "me.__gt__(other)",
+            "me.__eq__(other)",
+            "me.__ge__(other)",
+            "me.__ne__(x)",
+            "me.__eq__(x)",
+            "self.__eq__(other)",
+        ]
+    );
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("Write `self == other`")
+    );
+    assert!(
+        result.diagnostics[1]
+            .message
+            .contains("Write `self < other`")
+    );
+    assert!(
+        result.diagnostics[2]
+            .message
+            .contains("Write `self > other`")
+    );
+    assert!(
+        result.diagnostics[3]
+            .message
+            .contains("Write `self >= other`")
+    );
+    assert!(
+        result.diagnostics[4]
+            .message
+            .contains("Write `self != other`")
+    );
+    assert!(
+        result.diagnostics[5]
+            .message
+            .contains("Write `self <= other`")
+    );
+}
+
+#[test]
+fn comparison_dunder_truth_test_tailors_trivial_ne_advice_and_base_caveat() {
+    let rule = "comparison-dunder-truth-test";
+    let source = "\
+class Plain:
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other):
+        '''Return self != other.'''
+        return not self.__eq__(other)
+
+class ExplicitObject(object):
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+class Sub(Base):
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+class NonTrivial:
+    def __eq__(self, other):
+        return NotImplemented
+    @wrap
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+class ExtraArg:
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other=None):
+        return not self.__eq__(other)
+
+class TransformedArg:
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other):
+        return not self.__eq__(other.norm())
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let messages: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 6);
+    assert!(messages[0].ends_with("Delete `__ne__`; Python derives it from `__eq__`."));
+    assert!(messages[1].ends_with("Delete `__ne__`; Python derives it from `__eq__`."));
+    assert!(messages[2].contains("unless a base class overrides `__ne__`"));
+    assert!(messages[3].contains("Write `self == other`"));
+    assert!(messages[4].contains("Write `self == other`"));
+    assert!(messages[5].contains("Write `self == other`"));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+}
+
+#[test]
+fn comparison_dunder_truth_test_respects_guards_non_truth_positions_and_scoping() {
+    let rule = "comparison-dunder-truth-test";
+    let safe_cases = "\
+class Guarded:
+    def __eq__(self, other):
+        if not isinstance(other, Guarded):
+            return NotImplemented
+        return self.x == other.x
+
+    def __ne__(self, other):
+        if not isinstance(other, Guarded):
+            return NotImplemented
+        return not self.__eq__(other)
+
+    def ternary_guard(self, other):
+        return NotImplemented if not isinstance(other, Guarded) else not self.__eq__(other)
+
+    def non_truth_positions(self, other, items, flag, default):
+        equal = self.__eq__(other)
+        _ = equal if equal is NotImplemented else not equal
+        _ = self.__eq__(other) is NotImplemented
+        _ = self.__eq__(other) == True
+        if (res := self.__eq__(other)) is NotImplemented:
+            return res
+        _ = [self.__eq__(x) for x in items]
+        assert True, self.__eq__(other)
+        _ = self.__eq__(other) if flag else False
+        _ = default and (flag or self.__eq__(other))
+        return default or self.__eq__(other)
+
+    def wrong_receivers(self, other):
+        _ = not other.__eq__(self)
+        _ = not super().__eq__(other)
+        _ = not self.inner.__eq__(other)
+        _ = not Guarded.__eq__(self, other)
+        _ = [x for self in [other] if self.__eq__(other)]
+        _ = lambda self: not self.__eq__(other)
+        _ = [x for bool in [other] if bool(self.__eq__(x))]
+        _ = bool(*[self.__eq__(other)])
+
+    def reassigned_self(self, other):
+        self = other
+        return not self.__eq__(other)
+
+    @staticmethod
+    def static_caller(self, other):
+        return not self.__eq__(other)
+
+    @classmethod
+    def class_caller(cls, other):
+        return not cls.__eq__(other)
+
+    def nested_def_with_guard(self, other):
+        def inner(val):
+            if not isinstance(val, Guarded):
+                return NotImplemented
+            return not self.__eq__(val)
+        return inner(other)
+
+    class Inner:
+        def __ne__(self, other):
+            return not self.__eq__(other)
+
+class CalleeVariants:
+    def __eq__(self, other):
+        def helper():
+            return NotImplemented
+        return self.x == other.x
+
+    def __lt__(self, other):
+        return NotImplemented
+    def __lt__(self, other):
+        return self.x < other.x
+
+    def __gt__(self, other):
+        return NotImplemented
+    __gt__ = object.__gt__
+
+    async def __le__(self, other):
+        return NotImplemented
+
+    def check(self, other):
+        return not (self.__eq__(other) or self.__lt__(other) or self.__gt__(other) or self.__le__(other))
+";
+    let shadowing_cases = [
+        "NotImplemented = False\nclass C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "from compat import *\nclass C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "def poison():\n    global NotImplemented\n    NotImplemented = False\nclass C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C[NotImplemented]:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__[NotImplemented](self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__(self, other, NotImplemented=False): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "bool = lambda x: x is True\nclass C:\n    def __eq__(self, other): return NotImplemented\n    def check(self, other): return bool(self.__eq__(other))\n",
+        "from builtins import NotImplemented as __NI\nclass C:\n    def __eq__(self, other): return __NI\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "if flag:\n    from builtins import NotImplemented as NI\nclass C:\n    def __eq__(self, other): return NI\n    def __ne__(self, other): return not self.__eq__(other)\n",
+    ];
+    assert!(
+        marked(rule, safe_cases).is_empty(),
+        "unexpected hit in safe_cases"
+    );
+    for src in shadowing_cases {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+    let replaced_or_generator_negatives = [
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    __eq__: object = lambda self, other: False\n",
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    __eq__, extra = (lambda self, other: False, 1)\n",
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    if flag:\n        def __eq__(self, other): return False\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        yield other\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        yield from (other,)\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        return (yield other)\n    def __ne__(self, other): return not self.__eq__(other)\n",
+    ];
+    for src in replaced_or_generator_negatives {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+    assert_eq!(
+        marked(
+            rule,
+            "class C:\n    def __eq__(self, other):\n        def helper():\n            yield self\n            yield from (other,)\n        if not isinstance(other, C): return NotImplemented\n        return list(helper()) == [other, self]\n    __eq__: object\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        ),
+        ["self.__eq__(other)"]
+    );
+}
