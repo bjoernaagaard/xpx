@@ -66,23 +66,18 @@ fn is_stdlib_strptime(checker: &Checker<'_>, func: &Expr) -> bool {
         .binding_id()
         .is_some_and(|latest| sem.binding(latest).scope == scope);
     if !latest_in_scope
-        || !checker.resolves_unambiguously_to_module(func, root)
         || has_class_scope_name_collision(sem, &head.id)
         || ambiguous_class_binding(checker, func)
         || checker.is_shadowed_by_active_type_param(&head.id, Some(scope))
     {
         return false;
     }
-    if sem.has_builtin_binding(&head.id) {
-        let Some((imp_scope, earliest_end)) = checker.unconditional_module_import_end(func, root)
-        else {
-            return false;
-        };
-        if imp_scope == sem.scope_id && earliest_end > func.start() {
-            return false;
-        }
-    }
-    true
+    let Some((owning_scope, earliest_import_end)) =
+        checker.unconditional_module_import_end(func, root)
+    else {
+        return false;
+    };
+    owning_scope != sem.scope_id || earliest_import_end <= func.start()
 }
 
 fn find_flagged_directive(fmt: &str) -> Option<FlaggedDirective<'_>> {
