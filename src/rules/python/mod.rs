@@ -1,21 +1,27 @@
+pub mod annotations_name_in_body;
 pub mod any_eq_to_in;
 pub mod catch_warnings_action;
 pub mod citation_outside_references;
+pub mod comparison_dunder_truth_test;
 pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
 pub mod comprehension_multi_line;
 pub mod comprehension_two_fors;
+pub mod context_decorator_on_deferred_function;
 pub mod counting_loop_without_counter;
 pub mod deprecated_without_decorator;
 pub mod dict_str_any;
 pub mod dual_key_fallback;
 pub mod elapsed_without_perf_counter;
+pub mod elementtree_truth_value;
 pub mod error_message_prefix;
+pub mod exception_only_last_line;
 pub mod exp_minus_one;
 pub mod fallback_on_exception;
 pub mod front_insert_in_loop;
 pub mod front_pop_in_loop;
 pub mod generic_verb_name;
+pub mod gzip_fileobj_without_mode;
 pub mod hasattr_probe;
 pub mod id_without_newtype;
 pub mod import_alias;
@@ -25,6 +31,7 @@ pub mod interpolated_key;
 pub mod json_without_type;
 pub mod list_slice_on_iterator;
 pub mod list_wrapped_dict_view;
+pub mod memory_stream_truncate_without_seek;
 pub mod mock_return_echo;
 pub mod module_getattr_shim;
 pub mod module_private_name;
@@ -33,11 +40,15 @@ pub mod multi_line_call_argument;
 pub mod optional_numpy_scalar;
 pub mod orjson_loads_decoded;
 pub mod parameter_alias;
+pub mod parenthesized_string_membership;
 pub mod pass_through_function;
+pub mod regex_flag_as_position;
 pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
 pub mod sqlite_connect_keyword_arguments;
+pub mod strptime_day_without_year;
+pub mod strptime_format_flag;
 pub mod strptime_without_fromisoformat;
 pub mod symbol_alias;
 pub mod temporary_directory_discarded_owner;
@@ -47,11 +58,14 @@ pub mod test_suppressed_health_check;
 pub mod toml_without_tomllib;
 pub mod tuple_concat_in_loop;
 pub mod unpacked_comprehension;
+pub mod userdict_popitem_bypasses_override;
 pub mod vague_module_name;
 
+use std::cell::Cell;
 use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::Truthiness;
 use ruff_python_ast::{
     Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator, ParameterWithDefault,
     Parameters, Stmt, StmtFor, UnaryOp,
@@ -68,24 +82,30 @@ use crate::rules::{
 };
 
 pub const RULES: &[&RuleMeta] = &[
+    &annotations_name_in_body::RULE,
     &any_eq_to_in::RULE,
     &catch_warnings_action::RULE,
     &citation_outside_references::RULE,
+    &comparison_dunder_truth_test::RULE,
     &comprehension_among_arguments::RULE,
     &comprehension_merges_dicts::RULE,
     &comprehension_multi_line::RULE,
     &comprehension_two_fors::RULE,
+    &context_decorator_on_deferred_function::RULE,
     &counting_loop_without_counter::RULE,
     &deprecated_without_decorator::RULE,
     &dict_str_any::RULE,
     &dual_key_fallback::RULE,
     &elapsed_without_perf_counter::RULE,
+    &elementtree_truth_value::RULE,
     &error_message_prefix::RULE,
+    &exception_only_last_line::RULE,
     &exp_minus_one::RULE,
     &fallback_on_exception::RULE,
     &front_insert_in_loop::RULE,
     &front_pop_in_loop::RULE,
     &generic_verb_name::RULE,
+    &gzip_fileobj_without_mode::RULE,
     &hasattr_probe::RULE,
     &id_without_newtype::RULE,
     &import_alias::RULE,
@@ -95,6 +115,7 @@ pub const RULES: &[&RuleMeta] = &[
     &json_without_type::RULE,
     &list_slice_on_iterator::RULE,
     &list_wrapped_dict_view::RULE,
+    &memory_stream_truncate_without_seek::RULE,
     &mock_return_echo::RULE,
     &module_getattr_shim::RULE,
     &module_private_name::RULE,
@@ -103,11 +124,15 @@ pub const RULES: &[&RuleMeta] = &[
     &optional_numpy_scalar::RULE,
     &orjson_loads_decoded::RULE,
     &parameter_alias::RULE,
+    &parenthesized_string_membership::RULE,
     &pass_through_function::RULE,
+    &regex_flag_as_position::RULE,
     &repeated_block::RULE,
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
     &sqlite_connect_keyword_arguments::RULE,
+    &strptime_day_without_year::RULE,
+    &strptime_format_flag::RULE,
     &strptime_without_fromisoformat::RULE,
     &symbol_alias::RULE,
     &temporary_directory_discarded_owner::RULE,
@@ -117,6 +142,7 @@ pub const RULES: &[&RuleMeta] = &[
     &toml_without_tomllib::RULE,
     &tuple_concat_in_loop::RULE,
     &unpacked_comprehension::RULE,
+    &userdict_popitem_bypasses_override::RULE,
     &vague_module_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
@@ -207,6 +233,11 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if matches!(stmt, Stmt::If(_) | Stmt::While(_) | Stmt::Assert(_))
+        && checker.is_rule_enabled(&elementtree_truth_value::RULE)
+    {
+        elementtree_truth_value::check_stmt(checker, stmt);
+    }
     match stmt {
         Stmt::ClassDef(c) => {
             if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
@@ -218,6 +249,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             if c.arguments.is_some() && checker.is_rule_enabled(&slotted_base_without_slots::RULE) {
                 slotted_base_without_slots::check(checker, c);
             }
+            if c.arguments.is_some()
+                && checker.semantic().seen_module(Modules::COLLECTIONS)
+                && checker.is_rule_enabled(&userdict_popitem_bypasses_override::RULE)
+            {
+                userdict_popitem_bypasses_override::check(checker, c);
+            }
             if c.decorator_list.is_empty()
                 && c.arguments.is_some()
                 && checker.is_rule_enabled(&symbol_alias::RULE)
@@ -225,18 +262,13 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 symbol_alias::check(checker, stmt);
             }
         }
-        Stmt::Import(_) | Stmt::ImportFrom(_) => {
-            if checker.is_rule_enabled(&import_alias::RULE) {
-                import_alias::check(checker, stmt);
-            }
-            if checker.is_rule_enabled(&test_rerun::RULE) {
-                test_rerun::check_stmt(checker, stmt);
-            }
-            if checker.is_rule_enabled(&toml_without_tomllib::RULE) {
-                toml_without_tomllib::check_stmt(checker, stmt);
-            }
-        }
+        Stmt::Import(_) | Stmt::ImportFrom(_) => check_import(checker, stmt),
         Stmt::FunctionDef(func) => {
+            if func.decorator_list.len() == 1
+                && checker.is_rule_enabled(&context_decorator_on_deferred_function::RULE)
+            {
+                context_decorator_on_deferred_function::check(checker, func);
+            }
             if checker.is_rule_enabled(&pass_through_function::RULE) {
                 pass_through_function::check(checker, func);
             }
@@ -264,6 +296,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 mock_return_echo::check(checker, func);
             }
         }
+        Stmt::Expr(expr)
+            if expr.value.is_call_expr()
+                && checker.is_rule_enabled(&memory_stream_truncate_without_seek::RULE) =>
+        {
+            memory_stream_truncate_without_seek::check(checker, &expr.value);
+        }
         Stmt::For(loop_stmt) => check_for(checker, loop_stmt),
         Stmt::While(loop_stmt) if checker.is_rule_enabled(&front_pop_in_loop::RULE) => {
             front_pop_in_loop::check(checker, loop_stmt);
@@ -286,6 +324,18 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     }
 }
 
+fn check_import<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&import_alias::RULE) {
+        import_alias::check(checker, stmt);
+    }
+    if checker.is_rule_enabled(&test_rerun::RULE) {
+        test_rerun::check_stmt(checker, stmt);
+    }
+    if checker.is_rule_enabled(&toml_without_tomllib::RULE) {
+        toml_without_tomllib::check_stmt(checker, stmt);
+    }
+}
+
 fn check_for<'a>(checker: &mut Checker<'a>, loop_stmt: &'a StmtFor) {
     if checker.is_rule_enabled(&counting_loop_without_counter::RULE) {
         counting_loop_without_counter::check(checker, loop_stmt);
@@ -301,6 +351,12 @@ fn check_for<'a>(checker: &mut Checker<'a>, loop_stmt: &'a StmtFor) {
 #[inline]
 pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
     match expr {
+        Expr::Name(name)
+            if name.id.as_str() == "__annotations__"
+                && checker.is_rule_enabled(&annotations_name_in_body::RULE) =>
+        {
+            annotations_name_in_body::check_name(checker, name);
+        }
         Expr::FString(s) if checker.is_rule_enabled(&interpolated_key::RULE) => {
             interpolated_key::check(checker, s);
         }
@@ -310,6 +366,9 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         Expr::Subscript(sub) => {
             if checker.is_rule_enabled(&dict_str_any::RULE) {
                 dict_str_any::check(checker, sub);
+            }
+            if checker.is_rule_enabled(&exception_only_last_line::RULE) {
+                exception_only_last_line::check(checker, sub);
             }
             if checker.is_rule_enabled(&list_slice_on_iterator::RULE) {
                 list_slice_on_iterator::check(checker, sub);
@@ -332,14 +391,28 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             [ruff_python_ast::CmpOp::Is] if checker.is_rule_enabled(&parameter_alias::RULE) => {
                 parameter_alias::check(checker, expr);
             }
-            [ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn]
-                if checker.is_rule_enabled(&list_wrapped_dict_view::RULE) =>
-            {
-                list_wrapped_dict_view::check(checker, c);
+            [ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn] => {
+                if checker.is_rule_enabled(&list_wrapped_dict_view::RULE) {
+                    list_wrapped_dict_view::check(checker, c);
+                }
+                if matches!(c.as_single(), Some((left, _, Expr::StringLiteral(_))) if !left.is_string_literal_expr())
+                    && checker.is_rule_enabled(&parenthesized_string_membership::RULE)
+                {
+                    parenthesized_string_membership::check(checker, c);
+                }
             }
             _ => {}
         },
+        Expr::UnaryOp(unary)
+            if unary.op == UnaryOp::Not
+                && checker.is_rule_enabled(&elementtree_truth_value::RULE) =>
+        {
+            elementtree_truth_value::check(checker, &unary.operand);
+        }
         Expr::If(_) | Expr::BoolOp(_) => {
+            if checker.is_rule_enabled(&elementtree_truth_value::RULE) {
+                elementtree_truth_value::check_branch(checker, expr);
+            }
             if checker.is_rule_enabled(&parameter_alias::RULE) {
                 parameter_alias::check(checker, expr);
             }
@@ -372,6 +445,14 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         any_eq_to_in::check(checker, call);
     }
+    if let ([arg], []) = (&*call.arguments.args, &*call.arguments.keywords)
+        && (last_identifier(&call.func) == Some("bool")
+            || call.func.is_name_expr() && checker.semantic().seen_module(Modules::BUILTINS))
+        && checker.is_rule_enabled(&elementtree_truth_value::RULE)
+        && is_builtin(checker, &call.func, "bool")
+    {
+        elementtree_truth_value::check(checker, arg);
+    }
     if (last_identifier(&call.func) == Some("int")
         || call.func.is_name_expr() && checker.semantic().seen_module(Modules::BUILTINS))
         && checker.is_rule_enabled(&int_math_sqrt::RULE)
@@ -392,11 +473,57 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         test_skip::check_call(checker, call);
     }
+    if checker.semantic().seen_module(Modules::RE)
+        && (matches!(
+            last_identifier(&call.func),
+            Some(
+                "search"
+                    | "match"
+                    | "fullmatch"
+                    | "findall"
+                    | "finditer"
+                    | "sub"
+                    | "subn"
+                    | "split"
+            )
+        ) || call.func.is_name_expr() && !call.arguments.keywords.is_empty())
+        && checker.is_rule_enabled(&regex_flag_as_position::RULE)
+    {
+        regex_flag_as_position::check(checker, call);
+    }
+    if (call.arguments.args.len() >= 4 || !call.arguments.keywords.is_empty())
+        && (call.func.is_name_expr() || last_identifier(&call.func) == Some("GzipFile"))
+        && checker.is_rule_enabled(&gzip_fileobj_without_mode::RULE)
+    {
+        gzip_fileobj_without_mode::check(checker, call);
+    }
     if matches!(last_identifier(&call.func), Some("connect" | "Connection"))
         && checker.is_rule_enabled(&sqlite_connect_keyword_arguments::RULE)
     {
         sqlite_connect_keyword_arguments::check(checker, call);
     }
+    if matches!(
+        call.arguments.args.as_ref(),
+        [first, Expr::StringLiteral(_), ..] if !first.is_starred_expr()
+    ) && (call.func.is_name_expr() || last_identifier(&call.func) == Some("strptime"))
+        && checker.is_rule_enabled(&strptime_day_without_year::RULE)
+    {
+        strptime_day_without_year::check(checker, call);
+    }
+    if call.arguments.keywords.is_empty()
+        && matches!(
+            call.arguments.args.as_ref(),
+            [first, Expr::StringLiteral(_)] if !first.is_starred_expr()
+        )
+        && (call.func.is_name_expr() || last_identifier(&call.func) == Some("strptime"))
+        && checker.is_rule_enabled(&strptime_format_flag::RULE)
+    {
+        strptime_format_flag::check(checker, call);
+    }
+    check_call_target(checker, call);
+}
+
+fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
             if a.attr.as_str() == "loads" && checker.is_rule_enabled(&orjson_loads_decoded::RULE) {
@@ -436,10 +563,30 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             strptime_without_fromisoformat::check(checker, call, a);
         }
         Expr::Attribute(a)
+            if a.attr.as_str() == "popitem"
+                && call.arguments.is_empty()
+                && checker.semantic().seen_module(Modules::COLLECTIONS)
+                && checker.is_rule_enabled(&userdict_popitem_bypasses_override::RULE) =>
+        {
+            userdict_popitem_bypasses_override::check_call(checker, call, a);
+        }
+        Expr::Attribute(a)
+            if a.attr.as_str() == "get"
+                && checker.is_rule_enabled(&annotations_name_in_body::RULE) =>
+        {
+            annotations_name_in_body::check_call(checker, call, a);
+        }
+        Expr::Attribute(a)
             if a.attr.as_str() == "setdefault"
                 && checker.is_rule_enabled(&setdefault_without_defaultdict::RULE) =>
         {
             setdefault_without_defaultdict::check(checker, call, a);
+        }
+        Expr::Attribute(a)
+            if a.attr.starts_with("__")
+                && checker.is_rule_enabled(&comparison_dunder_truth_test::RULE) =>
+        {
+            comparison_dunder_truth_test::check(checker, call, a);
         }
         _ => {}
     }
@@ -514,6 +661,9 @@ fn plural(item: &Expr) -> Option<String> {
 }
 
 fn check_comprehension(checker: &mut Checker<'_>, expr: &Expr) {
+    if checker.is_rule_enabled(&elementtree_truth_value::RULE) {
+        elementtree_truth_value::check_comprehension(checker, expr);
+    }
     if checker.is_rule_enabled(&comprehension_among_arguments::RULE) {
         comprehension_among_arguments::check(checker, expr);
     }
@@ -937,6 +1087,139 @@ fn sole_binding(checker: &Checker<'_>, expr: &Expr) -> Option<BindingId> {
     .then_some(id)
 }
 
+fn elementtree_member<'a, 'src: 'a>(checker: &Checker<'src>, expr: &'a Expr) -> Option<&'a str> {
+    let qualified = checker.semantic().resolve_qualified_name(expr)?;
+    let ["xml", "etree", "ElementTree" | "cElementTree", member] = qualified.segments() else {
+        return None;
+    };
+    let head = expr_head_name(expr)?;
+    // Deferred method annotations can see class bindings declared after the method.
+    let scope_id = checker.evaluation_scope();
+    let scope = &checker.semantic().scopes[scope_id];
+    let unambiguous = if scope.kind.is_class() && scope.has(&head.id) {
+        checker
+            .unconditional_module_import_end(expr, "xml")
+            .is_some_and(|(owner, end)| owner == scope_id && end <= expr.start())
+    } else {
+        checker.resolves_unambiguously_to_module(expr, "xml")
+    };
+    (unambiguous
+        && !checker
+            .is_shadowed_by_active_type_param(&head.id, checker.eager_head_binding_scope(expr))
+        && !ambiguous_class_binding(checker, expr))
+    .then_some(*member)
+}
+
+fn elementtree_parameter(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let Some(id) = sole_binding(checker, expr) else {
+        return false;
+    };
+    let sem = checker.semantic();
+    let binding = sem.binding(id);
+    let ScopeKind::Function(func) = sem.scopes[binding.scope].kind else {
+        return false;
+    };
+    let Some(annotation) =
+        bound_parameter(&func.parameters, binding).and_then(ParameterWithDefault::annotation)
+    else {
+        return false;
+    };
+    let element = match annotation {
+        Expr::BinOp(op) if op.op == Operator::BitOr && op.right.is_none_literal_expr() => &op.left,
+        Expr::BinOp(op) if op.op == Operator::BitOr && op.left.is_none_literal_expr() => &op.right,
+        _ => annotation,
+    };
+    let Some(parent) = sem.scopes.ancestor_ids(binding.scope).nth(1) else {
+        return false;
+    };
+    checker.with_eval_scope(parent, || {
+        elementtree_member(checker, element) == Some("Element")
+    })
+}
+
+fn default_xml_parser(call: &ExprCall) -> bool {
+    // XMLParser targets can return an arbitrary object from close().
+    lists_every_argument(&call.arguments)
+        && call
+            .arguments
+            .find_argument_value("parser", 1)
+            .is_none_or(Expr::is_none_literal_expr)
+}
+
+#[derive(Clone, Copy)]
+enum XmlOrigin {
+    Element,
+    Tree,
+}
+
+fn is_elementtree_element(checker: &Checker<'_>, expr: &Expr) -> bool {
+    // Bound the entire proof, not just its depth: each assignment may branch again.
+    xml_origin(checker, expr, XmlOrigin::Element, &Cell::new(12))
+}
+
+fn xml_origin(
+    checker: &Checker<'_>,
+    expr: &Expr,
+    expected: XmlOrigin,
+    remaining: &Cell<u8>,
+) -> bool {
+    let Some(next) = remaining.get().checked_sub(1) else {
+        return false;
+    };
+    remaining.set(next);
+    if let Expr::Name(name) = expr {
+        let sem = checker.semantic();
+        let Some(id) = sem.resolve_name(name) else {
+            return false;
+        };
+        let binding = sem.binding(id);
+        return match binding.kind {
+            BindingKind::Argument => {
+                matches!(expected, XmlOrigin::Element) && elementtree_parameter(checker, expr)
+            }
+            BindingKind::Assignment => {
+                !ambiguous_class_binding(checker, expr)
+                    && !sem.scopes[binding.scope].uses_star_imports()
+                    && !checker.is_shadowed_by_active_type_param(&name.id, Some(binding.scope))
+                    && checker.all_assignments_match(expr, |rhs| {
+                        xml_origin(checker, rhs, expected, remaining)
+                    })
+            }
+            _ => false,
+        };
+    }
+    let Expr::Call(call) = expr else { return false };
+    if matches!(expected, XmlOrigin::Element)
+        && let Expr::Attribute(attr) = call.func.as_ref()
+    {
+        match attr.attr.as_str() {
+            "find" => return xml_origin(checker, &attr.value, XmlOrigin::Element, remaining),
+            "getroot" => return xml_origin(checker, &attr.value, XmlOrigin::Tree, remaining),
+            _ => {}
+        }
+    }
+    match (expected, elementtree_member(checker, &call.func)) {
+        (XmlOrigin::Element, Some("Element" | "SubElement")) => true,
+        (XmlOrigin::Element, Some("fromstring" | "XML")) | (XmlOrigin::Tree, Some("parse")) => {
+            default_xml_parser(call)
+        }
+        (XmlOrigin::Tree, Some("ElementTree")) => {
+            // A falsy file leaves the supplied root (even a foreign object) unchanged.
+            let args = &call.arguments;
+            if let Some(root) = args.find_argument_value("element", 0)
+                && !root.is_none_literal_expr()
+            {
+                return xml_origin(checker, root, XmlOrigin::Element, remaining);
+            }
+            lists_every_argument(args)
+                && args.find_argument_value("file", 1).is_some_and(|file| {
+                    Truthiness::from_expr(file, |_| false).into_bool() != Some(false)
+                })
+        }
+        _ => false,
+    }
+}
+
 fn range_iter<'a>(checker: &Checker<'a>, binding: &Binding<'a>) -> Option<&'a Expr> {
     let sem = checker.semantic();
     let generators: &[Comprehension] = match sem.expression(binding.source?) {
@@ -970,4 +1253,82 @@ fn range_bounds<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<(&'a Expr, 
         && lists_every_argument(&call.arguments)
         && is_builtin(checker, &call.func, "range"))
     .then_some(bounds)
+}
+
+fn strptime_format_literal<'a>(
+    checker: &Checker<'_>,
+    call: &'a ExprCall,
+) -> Option<&'a ruff_python_ast::ExprStringLiteral> {
+    let [first, Expr::StringLiteral(fmt_lit), ..] = call.arguments.args.as_ref() else {
+        return None;
+    };
+    if first.is_starred_expr() || !fmt_lit.value.to_str().contains('%') {
+        return None;
+    }
+    let qualified = checker.semantic().resolve_qualified_name(&call.func)?;
+    let root = match qualified.segments() {
+        ["datetime", "datetime" | "date" | "time", "strptime"] => "datetime",
+        ["time", "strptime"] => "time",
+        _ => return None,
+    };
+    let head = expr_head_name(&call.func)?;
+    let binding_scope = checker
+        .semantic()
+        .resolve_name(head)
+        .map(|id| checker.semantic().binding(id).scope);
+    (checker.resolves_unambiguously_to_module(&call.func, root)
+        && !checker.is_shadowed_by_active_type_param(head.id.as_str(), binding_scope)
+        && !ambiguous_class_binding(checker, &call.func))
+    .then_some(fmt_lit)
+}
+
+struct StrptimeDirective<'a> {
+    flags: &'a str,
+    body: &'a str,
+}
+
+/// Yield `CPython` `strptime` directives split into their flag/width run (`[-_0^#]*[0-9]*`)
+/// and body (`[OE]?:?.?`), skipping literal `%%`.
+fn strptime_directives(fmt: &str) -> impl Iterator<Item = StrptimeDirective<'_>> {
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if bytes[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            if i + 1 >= bytes.len() {
+                i = bytes.len();
+                return None;
+            }
+            if bytes[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            let flags_start = i;
+            while i < bytes.len() && matches!(bytes[i], b'-' | b'_' | b'0' | b'^' | b'#') {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let body_start = i;
+            if i < bytes.len() && matches!(bytes[i], b'E' | b'O') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+            }
+            if let Some(ch) = fmt[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            return Some(StrptimeDirective {
+                flags: &fmt[flags_start..body_start],
+                body: &fmt[body_start..i],
+            });
+        }
+        None
+    })
 }

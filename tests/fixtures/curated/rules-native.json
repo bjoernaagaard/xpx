@@ -435,6 +435,17 @@
       ]
     },
     {
+      "full_id": "python/annotations-name-in-body",
+      "id": "annotations-name-in-body",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/any-eq-to-in",
       "id": "any-eq-to-in",
       "pack": "python",
@@ -457,6 +468,50 @@
       ]
     },
     {
+      "full_id": "python/comparison-dunder-truth-test",
+      "id": "comparison-dunder-truth-test",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/context-decorator-on-deferred-function",
+      "id": "context-decorator-on-deferred-function",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/elementtree-truth-value",
+      "id": "elementtree-truth-value",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/exception-only-last-line",
+      "id": "exception-only-last-line",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/exp-minus-one",
       "id": "exp-minus-one",
       "pack": "python",
@@ -472,6 +527,17 @@
       "id": "front-pop-in-loop",
       "pack": "python",
       "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/gzip-fileobj-without-mode",
+      "id": "gzip-fileobj-without-mode",
+      "pack": "python",
+      "severity": "error",
       "variants": [
         {
           "fix_safety": null
@@ -512,10 +578,65 @@
       ]
     },
     {
+      "full_id": "python/memory-stream-truncate-without-seek",
+      "id": "memory-stream-truncate-without-seek",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/parenthesized-string-membership",
+      "id": "parenthesized-string-membership",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/regex-flag-as-position",
+      "id": "regex-flag-as-position",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/sqlite-connect-keyword-arguments",
       "id": "sqlite-connect-keyword-arguments",
       "pack": "python",
       "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/strptime-day-without-year",
+      "id": "strptime-day-without-year",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/strptime-format-flag",
+      "id": "strptime-format-flag",
+      "pack": "python",
+      "severity": "error",
       "variants": [
         {
           "fix_safety": null
@@ -536,6 +657,17 @@
     {
       "full_id": "python/tuple-concat-in-loop",
       "id": "tuple-concat-in-loop",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/userdict-popitem-bypasses-override",
+      "id": "userdict-popitem-bypasses-override",
       "pack": "python",
       "severity": "warning",
       "variants": [

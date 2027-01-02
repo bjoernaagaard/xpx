@@ -25,6 +25,787 @@ fn fixed(rule: &str, source: &str) -> String {
 }
 
 #[test]
+fn memory_stream_truncate_warns_on_reuse_without_editing() {
+    let source = "
+import io as streams
+from io import StringIO as Text
+
+def compare(blocks):
+    with Text() as buf:
+        for block in blocks:
+            buf.truncate(0)
+            block.dump(file=buf)
+            yield buf.getvalue()
+
+data: streams.BytesIO = streams.BytesIO()
+data.write(b'abc')
+(data.truncate(0))
+data.write(b'x')
+
+text = Text(initial_value='abc')
+ch = text.read(1)
+text.truncate(0)
+print(ch, file=text)
+
+with open('in') as src, Text() as dst:
+    dst.writelines(src)
+    dst.truncate(0)
+    count = dst.write('new')
+
+positioned = streams.BytesIO()
+positioned.seek(3)
+positioned.truncate(0)
+positioned.write(b'abc')
+";
+    let rule = "memory-stream-truncate-without-seek";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "buf.truncate(0)",
+            "data.truncate(0)",
+            "text.truncate(0)",
+            "dst.truncate(0)",
+            "positioned.truncate(0)",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(result.diagnostics[0].message.contains("buf.seek(0)"));
+    assert!(result.diagnostics[0].message.contains("NUL"));
+}
+
+#[test]
+fn memory_stream_truncate_requires_cursor_movement_on_the_same_buffer() {
+    let source = "
+import io
+fresh = io.BytesIO(b'abc')
+fresh.truncate(0)
+fresh.write(b'x')
+
+for block in blocks:
+    new = io.StringIO()
+    new.truncate(0)
+    new.write(block)
+    with io.StringIO() as local:
+        local.truncate(0)
+        local.write(block)
+
+empty = io.BytesIO()
+empty.read()
+empty.write(b'')
+empty.writelines([b'', b''])
+empty.writelines((b'',))
+empty.truncate(0)
+empty.write(b'x')
+
+buf = io.StringIO('abc')
+def deferred():
+    buf.write('later')
+buf.read(0)
+buf.getvalue()
+buf.truncate(0)
+buf.write('first')
+";
+    assert_eq!(
+        marked("memory-stream-truncate-without-seek", source),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+fn memory_stream_truncate_ignores_rewinds_and_clear_only_uses() {
+    for next in [
+        "buf.seek(0)",
+        "buf.close()",
+        "buf.write('')",
+        "value = buf.getvalue()",
+        "return buf",
+        "return buf.getvalue()",
+        "raise Error",
+        "other.write(buf.getvalue())",
+        "log()",
+    ] {
+        let source = format!(
+            "from io import StringIO\ndef clear():\n    buf = StringIO()\n    buf.write('a')\n    buf.truncate(0)\n    {next}\n    buf.write('b')\n"
+        );
+        assert!(
+            marked("memory-stream-truncate-without-seek", &source).is_empty(),
+            "{source}"
+        );
+    }
+    let source = "
+import io
+buf = io.BytesIO()
+for part in parts:
+    buf.seek(0)
+    buf.truncate(0)
+    buf.write(part)
+
+text = io.StringIO()
+text.write('abc')
+if clear:
+    text.truncate(0)
+text.write('x')
+";
+    assert_eq!(
+        marked("memory-stream-truncate-without-seek", source),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+fn memory_stream_truncate_ignores_inspections_in_loops() {
+    for next in [
+        "assert not buf.closed",
+        "if buf.closed: break",
+        "if buf: pass",
+        "assert isinstance(buf, io.StringIO)",
+        "assert valid(buf)",
+        "x = buf is not None",
+        "x = isinstance(buf, io.StringIO)",
+        "x = id(buf)",
+        "x = str(buf)",
+        "x = bool(buf)",
+        "x = getattr(buf, 'closed')",
+        "x = len(buf)",
+        "cleanup.append(buf.close)",
+        "t = type(buf)",
+        "if hasattr(buf, 'write'): break",
+        "description = builtins.repr(buf)",
+        "buf()",
+    ] {
+        let source = format!(
+            "import builtins, io\nbuf = io.StringIO()\nfor _ in range(3):\n    buf.truncate(0)\n    {next}\n"
+        );
+        assert!(
+            marked("memory-stream-truncate-without-seek", &source).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn memory_stream_truncate_ignores_advancement_in_exclusive_branches() {
+    let source = "
+import io
+first = io.StringIO('header')
+if keep:
+    first.write(extra)
+else:
+    first.truncate(0)
+    first.write(replacement)
+
+second = io.BytesIO(b'abc')
+if skip:
+    pass
+elif read:
+    second.read()
+elif replace:
+    if ready:
+        second.truncate(0)
+        second.write(data)
+
+third = io.StringIO()
+match mode:
+    case 'skip': third.seek(3)
+    case 'replace':
+        third.truncate(0)
+        third.write(data)
+
+fourth = io.BytesIO()
+try:
+    data = load()
+except ValueError:
+    fourth.write(b'error')
+except KeyError:
+    fourth.truncate(0)
+    fourth.write(b'missing')
+else:
+    fourth.truncate(0)
+    fourth.write(data)
+";
+    assert_eq!(
+        marked("memory-stream-truncate-without-seek", source),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+fn memory_stream_truncate_keeps_reachable_writes() {
+    let source = "
+import io
+buf = io.StringIO()
+if keep:
+    buf.write('first')
+if clear:
+    buf.truncate(0)
+    serialize(buf)
+
+out = io.StringIO()
+try:
+    out.write('first')
+except ValueError:
+    pass
+else:
+    out.truncate(0)
+    out.write('second')
+";
+    assert_eq!(
+        marked("memory-stream-truncate-without-seek", source),
+        ["buf.truncate(0)", "out.truncate(0)"]
+    );
+}
+
+#[test]
+fn memory_stream_truncate_respects_rewinds_in_nested_scopes() {
+    for rewind in [
+        "def reset(): buf.seek(0)\n    reset()",
+        "reset = lambda: buf.seek(0)\n    reset()",
+        "[buf.seek(0) for _ in range(1)]",
+    ] {
+        let source = format!(
+            "import io\ndef render():\n    buf = io.StringIO()\n    buf.write('a')\n    {rewind}\n    buf.truncate(0)\n    buf.write('b')\n"
+        );
+        assert!(
+            marked("memory-stream-truncate-without-seek", &source).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn memory_stream_truncate_rejects_unproven_origins_and_other_calls() {
+    let source = "
+import io
+from custom import StringIO
+
+def shadowed[io]():
+    buf = io.StringIO()
+    buf.write('first')
+    buf.truncate(0)
+    buf.write('second')
+
+def mixed_streams(condition, values):
+    mixed = open('log', 'a')
+    if condition:
+        mixed = io.StringIO()
+    for value in values:
+        mixed.truncate(0)
+        mixed.write(value)
+
+def render(buf, io):
+    fake = io.BytesIO()
+    other = StringIO()
+    with open('log', 'a') as file:
+        for value in values:
+            buf.truncate(0)
+            buf.write(value)
+            fake.truncate(0)
+            fake.write(value)
+            other.truncate(0)
+            other.write(value)
+            file.truncate(0)
+            file.write(value)
+            obj.buf.truncate(0)
+            obj.buf.write(value)
+
+with io.StringIO() as stream, open('log', 'a') as log:
+    for line in lines:
+        log.truncate(0)
+        log.write(line)
+        stream.truncate()
+        stream.write(line)
+        stream.truncate(1)
+        stream.write(line)
+        length = stream.truncate(0)
+        stream.write(line)
+";
+    assert_eq!(
+        marked("memory-stream-truncate-without-seek", source),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+fn elementtree_truth_value_reports_the_tested_element_without_an_edit() {
+    let rule = "elementtree-truth-value";
+    let source = "\
+import xml.etree.ElementTree as ET
+from xml.etree.cElementTree import Element as Node, XML as read
+from builtins import bool as truth
+
+def inspect(text, parent: ET.Element, child: Node | None):
+    tree = ET.parse('items.xml')
+    root = tree.getroot()
+    item = root.find('item')
+    if item: pass
+    elif parent: pass
+    while child: break
+    assert ET.ElementTree(parent).getroot()
+    present = truth(read(text))
+    missing = not ET.SubElement(parent, 'tag')
+    return 'yes' if Node('tag') else 'no'
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "item",
+            "parent",
+            "child",
+            "ET.ElementTree(parent).getroot()",
+            "read(text)",
+            "ET.SubElement(parent, 'tag')",
+            "Node('tag')"
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()
+        && d.message.contains("is not None")
+        && d.message.contains("len(...)")
+        && d.message.contains("DeprecationWarning")));
+}
+
+#[test]
+fn elementtree_truth_value_distinguishes_short_circuit_tests_from_returned_values() {
+    let source = "\
+from xml.etree import ElementTree as ET
+
+def select(a: ET.Element, b: ET.Element, c: ET.Element, flag):
+    if flag or (a and b): pass
+    chosen = flag and (a or c)
+    other = (flag and b) or c
+    return bool(flag and c), not (flag or c)
+";
+    let mut hits = marked("elementtree-truth-value", source);
+    hits.sort_unstable();
+    assert_eq!(hits, ["a", "a", "b", "b", "c", "c"]);
+}
+
+#[test]
+fn elementtree_truth_value_checks_filters_in_the_comprehension_scope() {
+    let source = "\
+import xml.etree.ElementTree as ET
+
+def filters(items, parent: ET.Element):
+    node = ET.Element('item')
+    yield [x for x in items if node]
+    yield {x for x in items if parent.find(x)}
+    yield {x: node for x in items if x and parent}
+    yield (x for x in items if ET.parse(x).getroot())
+    yield [node for node in items if node]
+    yield [x for x in items for parent in x if parent.find('unproven')]
+";
+    assert_eq!(
+        marked("elementtree-truth-value", source),
+        ["node", "parent.find(x)", "parent", "ET.parse(x).getroot()"]
+    );
+}
+
+#[test]
+fn elementtree_truth_value_requires_consistent_origins() {
+    let source = "\
+import xml.etree.ElementTree as ET
+from defusedxml import ElementTree as safe
+from lxml import etree
+
+def lookup(text, other, flag, bool, parser, mixed: ET.Element | str):
+    root = ET.fromstring(text)
+    if flag:
+        node = root.find('a')
+        candidate = ET.XML(text)
+    else:
+        node = root.find('b')
+        candidate = other
+    if node: pass
+    if candidate or candidate.find('a'): pass
+    if other.find('a') or text.find('a') or mixed: pass
+    if root is None or root is not None or len(root) or root.text: pass
+    if root.findtext('a') or root.findall('a') or bool(root): pass
+    if safe.fromstring(text) or etree.XML(text).find('a'): pass
+    if ET.fromstring(text, parser) or ET.XML(text, parser=parser): pass
+    if ET.parse(text, parser).getroot() or other.getroot(): pass
+    if ET.ElementTree(root) or ET.parse(text): pass
+    foreign = etree.Element('item')
+    if ET.ElementTree(foreign).getroot() or ET.ElementTree().getroot(): pass
+    return flag and node
+
+def shadow(ET, item: ET.Element):
+    item = 'text'
+    if item or ET.Element('tag'): pass
+";
+    assert_eq!(marked("elementtree-truth-value", source), ["node"]);
+}
+
+#[test]
+fn elementtree_truth_value_follows_only_stdlib_roots_and_unambiguous_imports() {
+    let source = "\
+import xml.etree.ElementTree as ET
+from xml.etree import cElementTree as legacy
+
+def load(path):
+    tree = legacy.ElementTree(file=path)
+    if tree.getroot(): pass
+    root = ET.Element('item')
+    if ET.ElementTree(element=root).getroot().find('child'): pass
+    node = root.find('child')
+    node = node.find('grandchild')
+    if node: pass
+
+def other():
+    from xml.etree import ElementTree as api
+    if alternate:
+        from lxml import etree as api
+    if api.fromstring(text): pass
+";
+    assert_eq!(
+        marked("elementtree-truth-value", source),
+        [
+            "tree.getroot()",
+            "ET.ElementTree(element=root).getroot().find('child')"
+        ]
+    );
+}
+
+#[test]
+fn elementtree_truth_value_accounts_for_file_fallback_to_the_supplied_root() {
+    let source = "\
+import xml.etree.ElementTree as ET
+
+def load(foreign, maybe_path, args, kwargs, root: ET.Element):
+    if ET.ElementTree(foreign, file=maybe_path).getroot(): pass
+    if ET.ElementTree(foreign, maybe_path).getroot(): pass
+    if ET.ElementTree(*args, file=maybe_path).getroot(): pass
+    if ET.ElementTree(file=maybe_path, **kwargs).getroot(): pass
+    if ET.ElementTree(file='').getroot(): pass
+    if ET.ElementTree(file=b'').getroot(): pass
+    if ET.ElementTree(file=False).getroot(): pass
+    if ET.ElementTree(file=None).getroot(): pass
+    if ET.ElementTree(None, 0).getroot(): pass
+    if ET.ElementTree(root, file='').getroot(): pass
+    if ET.ElementTree(None, maybe_path).getroot(): pass
+";
+    assert_eq!(
+        marked("elementtree-truth-value", source),
+        [
+            "ET.ElementTree(root, file='').getroot()",
+            "ET.ElementTree(None, maybe_path).getroot()",
+        ]
+    );
+}
+
+#[test]
+fn elementtree_truth_value_checks_method_annotations_against_class_bindings() {
+    let source = "\
+import xml.etree.ElementTree as ET
+
+class Shadowed:
+    def inspect(self, x: ET.Element):
+        if x: pass
+    class ET:
+        class Element: pass
+
+class LocalImport:
+    from xml.etree import ElementTree as Local
+    def inspect(self, node: Local.Element | None):
+        if node: pass
+
+class ModuleImport:
+    def inspect(self, root: ET.Element):
+        if root: pass
+";
+    assert_eq!(marked("elementtree-truth-value", source), ["node", "root"]);
+}
+
+#[test]
+fn regex_flag_as_position_reports_numeric_values_on_the_flag_expressions() {
+    let source = "\
+import re as rx
+from re import compile as build, Pattern as Compiled, IGNORECASE as ignore_case
+
+word = build('hello')
+
+def find(pattern: Compiled[str], text):
+    word.search(text, ignore_case)
+    pattern.match(text, pos=rx.M | rx.S)
+    pattern.fullmatch(text, 0, rx.VERBOSE)
+    pattern.findall(text, endpos=rx.RegexFlag.ASCII)
+    rx.compile('a').finditer(string=text, pos=rx.NOFLAG | ignore_case, endpos=rx.DEBUG)
+    other: rx.Pattern = get_pattern()
+    other.sub('b', text, rx.I)
+    other.subn('b', text, count=rx.MULTILINE)
+    pattern.split(text, rx.DOTALL)
+    pattern.split(string=text, maxsplit=rx.X)
+";
+    let rule = "regex-flag-as-position";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "ignore_case",
+            "rx.M | rx.S",
+            "rx.VERBOSE",
+            "rx.RegexFlag.ASCII",
+            "rx.NOFLAG | ignore_case",
+            "rx.DEBUG",
+            "rx.I",
+            "rx.MULTILINE",
+            "rx.DOTALL",
+            "rx.X",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    for (diagnostic, parameter) in result.diagnostics.iter().zip([
+        "`pos` to 2",
+        "`pos` to 24",
+        "`endpos` to 64",
+        "`endpos` to 256",
+        "`pos` to 2",
+        "`endpos` to 128",
+        "`count` to 2",
+        "`count` to 8",
+        "`maxsplit` to 16",
+        "`maxsplit` to 64",
+    ]) {
+        assert!(diagnostic.message.contains(parameter), "{diagnostic:?}");
+        assert!(diagnostic.message.contains("re.compile"));
+        assert!(diagnostic.fix.is_none());
+    }
+}
+
+#[test]
+fn regex_flag_as_position_recognizes_separately_declared_patterns() {
+    let source = "\
+from re import Pattern, I
+
+def find(text):
+    p: Pattern[str]
+    p = load_pattern()
+    return p.search(text, I)
+";
+    assert_eq!(marked("regex-flag-as-position", source), ["I"]);
+}
+
+#[test]
+fn regex_flag_as_position_distinguishes_keyword_limits_from_ruff_b034() {
+    let source = "\
+import re
+from re import split as separate, IGNORECASE as insensitive
+
+re.sub('a', 'b', text, count=re.IGNORECASE)
+re.subn(pattern=b'a', repl=b'b', string=data, count=re.MULTILINE)
+separate(',', text, maxsplit=insensitive)
+re.sub('a', 'b', text, re.I)
+re.subn('a', 'b', text, 1, re.I)
+re.split(',', text, re.I)
+separate(',', text, re.I)
+re.split(',', text, flags=re.I)
+re.sub('a', 'b', text, count=re.I, flags=re.S)
+re.sub(re.compile('a'), 'b', text, count=re.I)
+re.split(',', maxsplit=re.I)
+";
+    let rule = "regex-flag-as-position";
+    assert_eq!(
+        marked(rule, source),
+        ["re.IGNORECASE", "re.MULTILINE", "insensitive"]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.message.contains("flags=") && d.fix.is_none())
+    );
+}
+
+#[test]
+fn regex_flag_as_position_requires_an_unambiguous_pattern_and_flags() {
+    let source = "\
+import re
+import regex
+from re import I as flag
+from other import Pattern
+p = re.compile('a', re.I)
+p.search(text, re.NOFLAG)
+p.match(text, 2, endpos=10)
+p.findall(text, re.M | offset)
+p.search(text, re.I | 4)
+p.finditer(text, flags=re.I)
+p.match(*args, pos=re.I)
+p.search(text, re.I, **kwargs)
+p.search(text, re.I, pos=3)
+p.sub('a', count=re.I)
+re.search('a', text, re.I)
+re.findall('a', text, flags=re.M)
+regex.compile('a').match(text, re.I)
+other = re.compile('a')
+other = custom()
+other.search(text, re.I)
+not_a_pattern: re.Pattern = 'a,b,c'
+not_a_pattern.split(',', re.I)
+
+def unknown(flag, obj):
+    obj.match(text, re.I)
+    p.search(text, flag)
+
+def local_module(re):
+    re.compile('a').match(text, flag)
+    p.search(text, re.I)
+
+if enabled:
+    from re import S as conditional
+    import re as maybe
+p.match(text, conditional)
+maybe.compile('a').search(text, re.I)
+
+def shadowed(p, other: Pattern):
+    p.search(text, re.I)
+    other.search(text, re.I)
+    re.compile('a').search(text, regex.I)
+";
+    assert_eq!(marked("regex-flag-as-position", source), [] as [&str; 0]);
+}
+
+#[test]
+fn context_decorator_reports_the_call_without_a_fix_on_all_supported_targets() {
+    use xpx::python_ast::PythonVersion;
+
+    let source = "\
+import contextlib as ctx
+from contextlib import contextmanager as manager
+
+@ctx.contextmanager
+def opened(): yield
+
+@manager
+def transaction(): yield
+
+@opened()
+async def stream_header():
+    def chunks():
+        with opened(): yield 'chunk'
+    await send(chunks())
+
+@transaction()
+def stream_chunks(items):
+    if items:
+        yield from items
+";
+    let rule = "context-decorator-on-deferred-function";
+    assert_eq!(marked(rule, source), ["opened()", "transaction()"]);
+    for version in [
+        PythonVersion::PY313,
+        PythonVersion::PY314,
+        PythonVersion::PY315,
+    ] {
+        let config = Config::default().with_target_version(version);
+        let result =
+            xpx::check_source_with_config(source, Path::new("example.py"), &rules(rule), &config);
+        assert_eq!(result.diagnostics.len(), 2, "{version:?}");
+        for diagnostic in result.diagnostics {
+            assert!(diagnostic.fix.is_none());
+            assert!(diagnostic.message.contains("Python 3.13 and 3.14"));
+            assert!(diagnostic.message.contains("explicit `with`"));
+        }
+    }
+}
+
+#[test]
+fn context_decorator_distinguishes_the_functions_own_execution_scope() {
+    let source = "\
+from contextlib import contextmanager
+@contextmanager
+def opened(): yield
+
+@opened()
+def ordinary():
+    def inner(): yield from range(5)
+    class Nested:
+        def chunks(self): yield 1
+    return lambda: (yield inner())
+
+@opened()
+async def async_generator():
+    if ready(): yield 1
+
+@opened()
+def explicit():
+    yield 'start'
+    if ready():
+        with opened(): yield 'end'
+
+@opened()
+async def explicit_async():
+    with opened(): await send()
+
+class Client:
+    @opened()
+    async def method(self): pass
+
+def outer():
+    @opened()
+    def nested(): yield 1
+";
+    let rule = "context-decorator-on-deferred-function";
+    assert!(marked(rule, source).is_empty(), "{source}");
+
+    let default_in_outer_scope = "\
+from contextlib import contextmanager
+@contextmanager
+def opened(): yield
+
+@opened()
+def request():
+    def nested(value=(yield 1)): return value
+";
+    assert_eq!(marked(rule, default_in_outer_scope), ["opened()"]);
+}
+
+#[test]
+fn context_decorator_requires_a_single_local_contextmanager_factory() {
+    let rule = "context-decorator-on-deferred-function";
+    let factory = "from contextlib import contextmanager\n@contextmanager\ndef opened(): yield\n";
+    let target = "@opened()\nasync def read(): pass\n";
+    for prefix in [
+        "",
+        "from elsewhere import opened\n",
+        "from elsewhere import contextmanager\n@contextmanager\ndef opened(): yield\n",
+        "from contextlib import asynccontextmanager\n@asynccontextmanager\nasync def opened(): yield\n",
+        "from contextlib import contextmanager\n@contextmanager\nasync def opened(): yield\n",
+        "from contextlib import contextmanager\n@wrapper\n@contextmanager\ndef opened(): yield\n",
+        "from contextlib import contextmanager\nif flag:\n    @contextmanager\n    def opened(): yield\n",
+        "from contextlib import contextmanager\ncontextmanager = custom\n@contextmanager\ndef opened(): yield\n",
+        "@contextmanager\ndef opened(): yield\nfrom contextlib import contextmanager\n",
+    ] {
+        let source = format!("{prefix}{target}");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for decorator in [
+        "@opened(1)",
+        "@opened(mode='r')",
+        "@other.opened()",
+        "@wrapper\n@opened()",
+    ] {
+        let source = format!("{factory}{decorator}\nasync def read(): pass\n");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for change in [
+        "opened = other",
+        "contextmanager = other",
+        "from elsewhere import *",
+        "def patch():\n    global opened\n    opened = other",
+        "def patch():\n    global contextmanager\n    contextmanager = other",
+    ] {
+        let source = format!("{factory}{change}\n{target}");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for source in [
+        format!("{target}{factory}"),
+        format!("{factory}{target}opened = other\n"),
+    ] {
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn int_math_sqrt_reports_the_conversion_without_editing_the_root() {
     let rule = "int-math-sqrt";
     let source = "\
@@ -183,6 +964,148 @@ fn int_math_sqrt_rejects_nonintegral_and_ambiguous_origins() {
     ] {
         let source = format!("import math\n{body}\n");
         assert!(marked("int-math-sqrt", &source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn gzip_fileobj_without_mode_reports_the_whole_call_without_edits() {
+    use xpx::registry::Severity::{Error, Warning};
+
+    let rule = "gzip-fileobj-without-mode";
+    let source = "\
+import gzip as gz
+import compression.gzip
+from compression.gzip import GzipFile as Archive
+from gzip import GzipFile as GZ
+from tempfile import NamedTemporaryFile as Temp
+from io import open as stream
+from builtins import open as builtin_open
+
+with stream(path, 'rb') as src, Temp(delete=False) as tmp:
+    tmp.write(src.read())
+    tmp.seek(0)
+    with gz.GzipFile(fileobj=tmp) as reader:
+        data = reader.read()
+raw: BinaryIO = builtin_open(path, mode='bw')
+GZ(None, None, 9, raw)
+Archive(fileobj=stream(path, 'ab'), mode=None)
+compression.gzip.GzipFile(fileobj=open(path, 'bx'))
+GZ(fileobj=Temp('w+'))
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "gz.GzipFile(fileobj=tmp)",
+            "GZ(None, None, 9, raw)",
+            "Archive(fileobj=stream(path, 'ab'), mode=None)",
+            "compression.gzip.GzipFile(fileobj=open(path, 'bx'))",
+            "GZ(fileobj=Temp('w+'))",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    let diagnostics = &result.diagnostics;
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+    assert_eq!(diagnostics[0].severity, Error);
+    assert_eq!(
+        diagnostics[0].message,
+        "Python 3.15 opens this GzipFile for writing (3.13 and 3.14 read it), because a w+ file now reports mode 'wb+'. Pass mode=\"rb\" to read or mode=\"wb\" to write."
+    );
+    for (diagnostic, mode) in diagnostics[1..4].iter().zip(["wb", "ab", "xb"]) {
+        assert_eq!(diagnostic.severity, Warning);
+        assert_eq!(
+            diagnostic.message,
+            format!("GzipFile warns when it takes write mode from fileobj. Pass mode=\"{mode}\".")
+        );
+    }
+    assert_eq!(diagnostics[4].severity, Error);
+    assert!(diagnostics[4].message.contains("text stream"));
+    assert!(!diagnostics[4].message.contains("3.15"));
+}
+
+#[test]
+fn gzip_fileobj_without_mode_resolves_update_streams() {
+    let source = "\
+from compression import gzip
+import tempfile as temp
+import io
+with open(path, 'r+b') as reader, io.open(path, 'wb+') as writer, gzip.GzipFile(fileobj=writer) as out:
+    gzip.GzipFile(fileobj=reader)
+    out.write(data)
+archive = temp.NamedTemporaryFile(mode='w+b')
+gzip.GzipFile(fileobj=archive)
+gzip.GzipFile(fileobj=temp.TemporaryFile('+bw'))
+gzip.GzipFile(fileobj=open(file=path, mode='b+w'))
+";
+    assert_eq!(
+        marked("gzip-fileobj-without-mode", source),
+        [
+            "gzip.GzipFile(fileobj=writer)",
+            "gzip.GzipFile(fileobj=archive)",
+            "gzip.GzipFile(fileobj=temp.TemporaryFile('+bw'))",
+            "gzip.GzipFile(fileobj=open(file=path, mode='b+w'))",
+        ]
+    );
+}
+
+#[test]
+fn gzip_fileobj_without_mode_skips_explicit_modes_and_unproven_origins() {
+    let source = "\
+import gzip
+from gzip import GzipFile
+import io
+import tempfile
+raw = tempfile.TemporaryFile()
+GzipFile(fileobj=raw, mode='rb')
+GzipFile(None, 'wb', fileobj=raw)
+GzipFile(None, mode, 9, raw)
+GzipFile(fileobj=raw, mode=mode)
+GzipFile(*args, fileobj=raw)
+GzipFile(fileobj=raw, **kwargs)
+GzipFile(None, 'rb', 9, raw, mode=None)
+GzipFile(raw)
+GzipFile(fileobj=io.BytesIO(data))
+GzipFile(fileobj=tempfile.SpooledTemporaryFile())
+GzipFile(fileobj=tempfile.TemporaryFile(**options))
+GzipFile(fileobj=tempfile.NamedTemporaryFile(*args))
+GzipFile(fileobj=tempfile.TemporaryFile('wb'))
+GzipFile(fileobj=open(path, mode))
+GzipFile(fileobj=open(path, 'rb'))
+GzipFile(fileobj=open(path, 'ab+'))
+GzipFile(fileobj=io.open(path, 'x+b'))
+GzipFile(fileobj=open(path, 'w'))
+GzipFile(fileobj=open(path, 'rb', mode='wb'))
+GzipFile(fileobj=open(path, 'wb', **options))
+GzipFile(fileobj=raw.buffer)
+GzipFile(fileobj=make_stream())
+alias = raw
+GzipFile(fileobj=alias)
+raw1, raw2 = open(path, 'w+b')
+GzipFile(fileobj=raw1)
+gzip.open(raw)
+other.GzipFile(fileobj=raw)
+def load(stream): return GzipFile(fileobj=stream)
+def custom(open): return GzipFile(fileobj=open(path, 'w+b'))
+def shadow(gzip): return gzip.GzipFile(fileobj=raw)
+def local(tempfile): return GzipFile(fileobj=tempfile.TemporaryFile())
+";
+    assert_eq!(marked("gzip-fileobj-without-mode", source), [] as [&str; 0]);
+}
+
+#[test]
+fn gzip_fileobj_without_mode_rejects_competing_bindings() {
+    for source in [
+        "import gzip\nf = open(path, 'wb')\ngzip.GzipFile(fileobj=f)\nf = other\n",
+        "import gzip\nwith open(path, 'wb') as f:\n    f = other\n    gzip.GzipFile(fileobj=f)\n",
+        "import gzip\nfrom elsewhere import *\ngzip.GzipFile(fileobj=open(path, 'wb'))\n",
+        "import gzip\nif custom: import other as gzip\ngzip.GzipFile(fileobj=open(path, 'wb'))\n",
+        "from other import GzipFile\nimport gzip\nGzipFile(fileobj=open(path, 'wb'))\n",
+        "import gzip\nimport io\nio = custom\ngzip.GzipFile(fileobj=io.open(path, 'wb'))\n",
+        "import gzip\nfrom elsewhere import open\ngzip.GzipFile(fileobj=open(path, 'wb'))\n",
+    ] {
+        assert!(
+            marked("gzip-fileobj-without-mode", source).is_empty(),
+            "{source}"
+        );
     }
 }
 
@@ -1805,6 +2728,306 @@ fn setdefault_without_defaultdict() {
         "def f(k):\n    found = {}\n    found.setdefault(k, 0)\n",
     ] {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
+}
+
+#[test]
+fn userdict_popitem_reports_both_sites_through_a_local_base() {
+    let source = "\
+import collections as c
+class Base(c.UserDict[str, int]): pass
+class Intermediate(Base): pass
+
+@register
+class Tracked(Intermediate):
+    def __delitem__(self, key):
+        self.deleted.append(key)
+        super().__delitem__(key)
+
+    def evict(this, /):
+        return this.popitem()
+";
+    let rule = "userdict-popitem-bypasses-override";
+    let result = xpx::check_source(source, Path::new("cache.py"), &rules(rule));
+    let [hook, order] = result.diagnostics.as_slice() else {
+        panic!("expected hook and order warnings: {result:?}");
+    };
+    assert_eq!(
+        &source[hook.range],
+        source.split_once("@register\n").unwrap().1.trim_end()
+    );
+    assert_eq!(&source[order.range], "this.popitem()");
+    assert!(hook.message.contains("MutableMapping.popitem"));
+    assert!(order.message.contains("newest"));
+    assert!(hook.fix.is_none() && order.fix.is_none());
+}
+
+#[test]
+fn userdict_popitem_distinguishes_index_updates_from_key_normalization() {
+    let source = "\
+from collections import UserDict as Mapping
+class Lower(Mapping):
+    def __delitem__(self, key):
+        'Normalize the key.'
+        super().__delitem__(key.lower())
+
+class Explicit(Mapping):
+    def __delitem__(this, key):
+        super(Explicit, this).__delitem__(key.lower())
+
+class Direct(Mapping):
+    def __delitem__(this, key):
+        del this.data[normalize(key)]
+
+class Indexed(Mapping):
+    def __delitem__(self, key):
+        super().__delitem__(self._keys.pop(key.lower()))
+";
+    let hits = marked("userdict-popitem-bypasses-override", source);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].starts_with("class Indexed("));
+}
+
+#[test]
+fn userdict_popitem_respects_conditional_and_inherited_overrides() {
+    let source = "\
+import sys
+from collections import UserDict
+from collections.abc import MutableMapping
+
+class Gated(UserDict):
+    def __delitem__(self, key): raise TypeError
+    def evict(self): return self.popitem()
+    if sys.version_info >= (3, 15):
+        def popitem(self): return super(UserDict, self).popitem()
+
+class Patched(UserDict):
+    try:
+        popitem: object = MutableMapping.popitem
+    except AttributeError:
+        pass
+
+class Child(Patched):
+    def __delitem__(self, key): raise TypeError
+    def evict(self): return self.popitem()
+
+class Unpatched(UserDict):
+    def evict(self):
+        popitem = None
+        return self.popitem()
+    class Inner:
+        def popitem(self): pass
+";
+    assert_eq!(
+        marked("userdict-popitem-bypasses-override", source),
+        ["self.popitem()"]
+    );
+}
+
+#[test]
+fn userdict_popitem_requires_an_instance_method_and_its_receiver() {
+    let source = "\
+from collections import UserDict
+class Cache(UserDict):
+    @staticmethod
+    def external(self): return self.popitem()
+    @classmethod
+    def create(cls): return cls.popitem()
+    def evict(self, other):
+        def inner(self): return self.popitem()
+        other.popitem()
+        self.data.popitem()
+        self.popitem(last=False)
+        return [self.popitem() for self in other]
+    def rebound(self):
+        self = {}
+        return self.popitem()
+    def nonlocal_rebound(self):
+        def swap():
+            nonlocal self
+            self = {}
+        swap()
+        return self.popitem()
+    def drain(self): return [self.popitem() for _ in range(len(self))]
+
+Cache().popitem()
+";
+    let result = xpx::check_source(
+        source,
+        Path::new("cache.py"),
+        &rules("userdict-popitem-bypasses-override"),
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(
+        usize::from(result.diagnostics[0].range.start()),
+        source.rfind("self.popitem()").unwrap()
+    );
+}
+
+#[test]
+fn userdict_popitem_resolves_bases_where_the_class_is_defined() {
+    let source = "\
+from collections import UserDict
+class Outer:
+    class Local(UserDict): pass
+    class Sub(Local):
+        def take(self, UserDict): return self.popitem()
+
+class Shadow[UserDict](UserDict):
+    def __delitem__(self, key): raise TypeError
+    def take(self): return self.popitem()
+";
+    let result = xpx::check_source(
+        source,
+        Path::new("cache.py"),
+        &rules("userdict-popitem-bypasses-override"),
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(
+        usize::from(result.diagnostics[0].range.start()),
+        source.find("self.popitem()").unwrap()
+    );
+}
+
+#[test]
+fn userdict_popitem_ignores_stubs_but_not_runtime_no_ops() {
+    let source = "\
+from collections import UserDict
+class Cache(UserDict):
+    def __delitem__(self, key: str) -> None: ...
+    def take(self): return self.popitem()
+";
+    let rule = "userdict-popitem-bypasses-override";
+    let stub = xpx::check_source(source, Path::new("cache.pyi"), &rules(rule));
+    assert!(stub.syntax_error.is_none() && stub.diagnostics.is_empty());
+    assert_eq!(marked(rule, source).len(), 2);
+}
+
+#[test]
+fn userdict_popitem_uses_runtime_definitions_in_both_directions() {
+    let source = "\
+from collections import UserDict
+from typing import TYPE_CHECKING as TC, overload
+import typing
+class Lower(UserDict):
+    @overload
+    def __delitem__(self, key: str) -> None: ...
+    @overload
+    def __delitem__(self, key: int) -> None: ...
+    def __delitem__(self, key): super().__delitem__(str(key).lower())
+
+class Narrow(UserDict):
+    if TC:
+        def __delitem__(self, key: str) -> None: ...
+        def take(self): return self.popitem()
+
+class Patched(UserDict):
+    if typing.TYPE_CHECKING:
+        def popitem(self): ...
+    else:
+        popitem = custom_popitem
+    def __delitem__(self, key): raise TypeError
+
+class Parent(UserDict):
+    if TC:
+        popitem = custom_popitem
+
+class Unpatched(Parent):
+    if typing.TYPE_CHECKING:
+        def popitem(self): ...
+    else:
+        def __delitem__(self, key): raise TypeError
+    @overload
+    def popitem(self): ...
+    def take(self): return self.popitem()
+";
+    let hits = marked("userdict-popitem-bypasses-override", source);
+    assert_eq!(hits.len(), 2);
+    assert!(hits[0].starts_with("class Unpatched("));
+    assert_eq!(hits[1], "self.popitem()");
+}
+
+#[test]
+fn userdict_popitem_rejects_loop_carried_and_type_parameter_shadowing() {
+    let source = "\
+from collections import UserDict
+import collections
+class Base(UserDict): pass
+
+def make_sub():
+    for i in range(2):
+        if i:
+            class Sub(Base):
+                def __delitem__(self, key): raise TypeError
+                def take(self): return self.popitem()
+        Base = dict
+    return Sub
+
+def factory[UserDict]():
+    class Cache(UserDict):
+        def __delitem__(self, key): raise TypeError
+        def take(self): return self.popitem()
+
+class Outer[UserDict]:
+    class Cache(UserDict):
+        def __delitem__(self, key): raise TypeError
+        def take(self): return self.popitem()
+
+def qualified[collections]():
+    class Cache(collections.UserDict):
+        def take(self): return self.popitem()
+
+def indirect[Base]():
+    class Nested:
+        class Cache(Base):
+            def take(self): return self.popitem()
+
+def local[Base]():
+    class Base(UserDict): pass
+    class Cache(Base):
+        def take(cache): return cache.popitem()
+";
+    assert_eq!(
+        marked("userdict-popitem-bypasses-override", source),
+        ["cache.popitem()"]
+    );
+}
+
+#[test]
+fn userdict_popitem_requires_an_unambiguous_single_base_chain() {
+    for (imports, base) in [
+        ("import collections", "dict"),
+        ("import collections", "collections.OrderedDict"),
+        (
+            "from collections.abc import MutableMapping",
+            "MutableMapping",
+        ),
+        ("from collections import UserDict", "UserDict, Mixin"),
+        (
+            "from collections import UserDict\nclass Parent(Mixin, UserDict): pass",
+            "Parent",
+        ),
+        ("import collections\nfrom other import UserDict", "UserDict"),
+        (
+            "from collections import UserDict\nUserDict = dict",
+            "UserDict",
+        ),
+        (
+            "from other import UserDict\nif flag: from collections import UserDict",
+            "UserDict",
+        ),
+        (
+            "from collections import UserDict\nclass Base(UserDict): pass\nif flag: Base = dict",
+            "Base",
+        ),
+    ] {
+        let source = format!(
+            "{imports}\nclass Cache({base}):\n    def __delitem__(self, key): raise TypeError\n    def evict(self): return self.popitem()\n"
+        );
+        assert!(
+            marked("userdict-popitem-bypasses-override", &source).is_empty(),
+            "{source}"
+        );
     }
 }
 
@@ -3476,5 +4699,1082 @@ def unhashable_controls(
             "class A(B):\n    pass\nclass B(A):\n    pass\ndef f(k):\n    return k in list(A().keys())\n",
         ),
         ["list(A().keys())"]
+    );
+}
+
+#[test]
+fn annotations_name_in_body_flags_class_and_module_reads() {
+    let rule = "annotations-name-in-body";
+    let source = "\
+import builtins as b
+from builtins import globals as g, locals as loc, vars as v
+
+class Point:
+    x: int
+    y: int
+    __slots__ = tuple(__annotations__)
+    comp = tuple(k for k in __annotations__)
+    __annotations__['z'] = str
+
+class NestedAnnotated:
+    if flag:
+        x: int
+    seen = locals().get('__annotations__', {})
+    from_vars = vars().get('__annotations__')
+    from_alias = loc().get('__annotations__')
+    from_mod = b.vars().get('__annotations__', {})
+
+    def method(self, default=__annotations__):
+        return default
+
+class BareAnnotationOnly:
+    __annotations__: dict
+    keys = list(__annotations__)
+
+class LateAndSelfBinding:
+    x: int
+    first = list(__annotations__)
+    __annotations__ = dict(__annotations__)
+
+class AugAssignDoesNotBind:
+    x: int
+    __annotations__ |= {'y': int}
+    keys = list(__annotations__)
+
+class ModuleBindingDoesNotExemptClass:
+    pass
+
+__annotations__ = {'m': int}
+
+class InnerStillBreaks:
+    x: int
+    __slots__ = tuple(__annotations__)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+            "locals().get('__annotations__', {})",
+            "vars().get('__annotations__')",
+            "loc().get('__annotations__')",
+            "b.vars().get('__annotations__', {})",
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+            "__annotations__",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| {
+        d.severity == xpx::registry::Severity::Error
+            && d.fix.is_none()
+            && d.message
+                .contains("Python 3.14 does not create __annotations__")
+    }));
+
+    let module_source = "\
+from builtins import globals as g
+
+if flag:
+    limit: int = 1
+
+A = tuple(__annotations__)
+B = locals().get('__annotations__')
+C = vars().get('__annotations__', {})
+D = globals().get('__annotations__', {})
+E = g().get('__annotations__')
+";
+    assert_eq!(
+        marked(rule, module_source),
+        [
+            "__annotations__",
+            "locals().get('__annotations__')",
+            "vars().get('__annotations__', {})",
+            "globals().get('__annotations__', {})",
+            "g().get('__annotations__')",
+        ]
+    );
+}
+
+#[test]
+fn annotations_name_in_body_respects_exemptions_and_guards() {
+    let rule = "annotations-name-in-body";
+    let quiet_cases = [
+        // Future import preserves 3.13 behavior.
+        "from __future__ import annotations\nclass C:\n    x: int\n    __slots__ = tuple(__annotations__)\n",
+        "from __future__ import annotations\nx: int\nEXPORTED = tuple(__annotations__)\n",
+        // Explicit __annotations__ bindings and descriptors in the same scope.
+        "class C:\n    x: int\n    __annotations__ = {'x': int}\n    __slots__ = tuple(__annotations__)\n",
+        "class C:\n    x: int\n    __annotations__: dict = {}\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    x: int\n    __annotations__ = Descriptor()\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    x: int\n    @property\n    def __annotations__(self): return {'x': int}\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    x: int\n    seen = (__annotations__ := {}) and list(__annotations__)\n",
+        "x: int\n__annotations__ = {'x': int}\nEXPORTED = tuple(__annotations__)\n",
+        // Post-body attribute access, functions, lambdas, and comprehension bodies.
+        "class C:\n    x: int\nNAMES = tuple(C.__annotations__)\n",
+        "def f():\n    x: int = 1\n    return locals().get('__annotations__'), vars().get('__annotations__')\n",
+        "class C:\n    x: int\n    fn = lambda: locals().get('__annotations__')\n    comp = [locals().get('__annotations__') for _ in (1,)]\n",
+        // No annotated simple names in the same scope.
+        "class C:\n    __slots__ = tuple(__annotations__)\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    (x): int\n    obj.x: int\n    def f(self):\n        y: int = 1\n    seen = locals().get('__annotations__')\n",
+        "class Inner:\n    x: int\nEXPORTED = tuple(__annotations__)\n",
+        // globals() in class body, vars(arg), wrong key, or shadowed builtins.
+        "class C:\n    x: int\n    a = globals().get('__annotations__')\n    b = vars(object).get('__annotations__')\n    c = locals().get('other')\n",
+        "def locals(): return {}\nclass C:\n    x: int\n    seen = locals().get('__annotations__')\n",
+        "class C:\n    x: int\n    locals = dict\n    seen = locals().get('__annotations__')\n",
+        // sys.version_info guards (if, else, elif, alias, module flag, ternary, boolop, match, enclosing if).
+        "import sys\nclass C:\n    x: int\n    if sys.version_info < (3, 14):\n        __slots__ = tuple(__annotations__)\n",
+        "import sys\nclass C:\n    x: int\n    if sys.version_info >= (3, 14):\n        __slots__ = ('x',)\n    else:\n        __slots__ = tuple(__annotations__)\n",
+        "from sys import version_info as vi\nclass C:\n    x: int\n    if flag:\n        pass\n    elif vi[:2] < (3, 14):\n        __slots__ = tuple(__annotations__)\n",
+        "import sys\nPY314 = sys.version_info >= (3, 14)\nclass C:\n    x: int\n    if not PY314:\n        __slots__ = tuple(__annotations__)\n",
+        "import sys\nclass C:\n    x: int\n    __slots__ = tuple(__annotations__) if sys.version_info < (3, 14) else ('x',)\n    other = sys.version_info < (3, 14) and locals().get('__annotations__')\n",
+        "import sys\nclass C:\n    x: int\n    match sys.version_info[:2]:\n        case (3, 13):\n            __slots__ = tuple(__annotations__)\n",
+        "import sys\nclass C:\n    x: int\n    match sys.platform:\n        case _ if sys.version_info < (3, 14):\n            __slots__ = tuple(__annotations__)\n        case _:\n            __slots__ = ('x',)\n",
+        "import sys\nclass C:\n    x: int\n    while sys.version_info < (3, 14):\n        __slots__ = tuple(__annotations__)\n        break\n    else:\n        __slots__ = ('x',)\n",
+        "import sys\nclass C:\n    x: int\n    while sys.version_info >= (3, 14):\n        __slots__ = ('x',)\n        break\n    else:\n        __slots__ = tuple(__annotations__)\n",
+        "import sys\nif sys.version_info < (3, 14):\n    class C:\n        x: int\n        __slots__ = tuple(__annotations__)\n",
+        // Deferred PEP 695 type alias values and type-parameter bounds do not run eagerly in the body.
+        "x: int\ntype T = __annotations__['x']\n__annotations__ = {'x': int}\n",
+        "x: int\ntype T = locals().get('__annotations__', {}).get('x', str)\n",
+        "class C:\n    x: int\n    type T = tuple(__annotations__)\n    type U = vars().get('__annotations__', {})\n    def f[V: __annotations__](self, v: V) -> V: return v\n",
+    ];
+    for src in quiet_cases {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+
+    // Stub files (.pyi) stay quiet.
+    let stub = xpx::check_source(
+        "class C:\n    x: int\n    __slots__ = tuple(__annotations__)\n",
+        Path::new("example.pyi"),
+        &rules(rule),
+    );
+    assert!(stub.diagnostics.is_empty(), "stub file should stay quiet");
+
+    // Unguarded branches/cases and eager defaults next to deferred aliases still report.
+    let unguarded = "\
+import sys
+class C:
+    x: int
+    if flag:
+        __slots__ = tuple(__annotations__)
+    elif sys.version_info < (3, 14):
+        pass
+    match sys.platform:
+        case 'linux' if sys.version_info < (3, 14):
+            guarded = tuple(__annotations__)
+        case _:
+            sibling = locals().get('__annotations__')
+    type Lazy = __annotations__['x']
+    def eager(self, default=__annotations__):
+        return default
+    eager_body = vars().get('__annotations__')
+";
+    assert_eq!(
+        marked(rule, unguarded),
+        [
+            "__annotations__",
+            "locals().get('__annotations__')",
+            "__annotations__",
+            "vars().get('__annotations__')",
+        ]
+    );
+}
+
+#[test]
+fn strptime_format_flag_detects_flagged_directives() {
+    let rule = "strptime-format-flag";
+    let positives = "\
+import datetime
+import datetime as dt
+import time
+import time as t
+from datetime import date, datetime as DT, time as dtime
+from time import strptime, strptime as parse_time
+
+def parse_all(text: str):
+    datetime.datetime.strptime(text, \"%-m/%-d/%Y\")
+    dt.date.strptime(text, \"%#d %B %Y\")
+    dt.time.strptime(text, \"%-H:%M\")
+    DT.strptime(text, \"%_m-%02d-%4Y\")
+    date.strptime(text, \"%%%-d %Y\")
+    dtime.strptime(text, \"%0H:%-2M\")
+    time.strptime(text, \"%--d %Y\")
+    t.strptime(text, \"%0-d %Y\")
+    strptime(text, \"%#-d %Y\")
+    parse_time(text, r\"%-d \" \"%Y\")
+    DT.strptime(text, \"%^b %-d %Y\")
+    DT.strptime(text, \"%-Od %Y\")
+    DT.strptime(text, \"日付 %-d %Y\")
+    DT.strptime(text, \"%é%-d %Y\")
+";
+    let res = xpx::check_source(positives, Path::new("example.py"), &rules(rule));
+    assert!(res.syntax_error.is_none());
+    let spans: Vec<&str> = res
+        .diagnostics
+        .iter()
+        .map(|d| &positives[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "\"%-m/%-d/%Y\"",
+            "\"%#d %B %Y\"",
+            "\"%-H:%M\"",
+            "\"%_m-%02d-%4Y\"",
+            "\"%%%-d %Y\"",
+            "\"%0H:%-2M\"",
+            "\"%--d %Y\"",
+            "\"%0-d %Y\"",
+            "\"%#-d %Y\"",
+            "r\"%-d \" \"%Y\"",
+            "\"%^b %-d %Y\"",
+            "\"%-Od %Y\"",
+            "\"日付 %-d %Y\"",
+            "\"%é%-d %Y\"",
+        ]
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .all(|d| d.fix.is_none() && d.severity == xpx::registry::Severity::Error)
+    );
+}
+
+#[test]
+fn strptime_format_flag_tailors_messages_by_directive() {
+    let rule = "strptime-format-flag";
+    let msg_cases = [
+        (
+            "\"%-m/%-d/%Y\"",
+            "such as %-m.",
+            "Write %m, which already reads a number without a leading zero.",
+            None,
+        ),
+        ("\"%4Y\"", "such as %4Y.", "Write %Y instead.", None),
+        ("\"%-b %Y\"", "such as %-b.", "Write %b instead.", None),
+        ("\"%-Od %Y\"", "such as %-Od.", "Write %Od instead.", None),
+        (
+            "\"%3f\"",
+            "such as %3f.",
+            "Write %f to read 1 to 6 fractional digits",
+            None,
+        ),
+        (
+            "\"%3N\"",
+            "such as %3N.",
+            "use a supported strptime directive.",
+            Some("Write %N"),
+        ),
+        (
+            "\"%-h %-d %Y\"",
+            "such as %-h.",
+            "use a supported strptime directive.",
+            Some("Write %h"),
+        ),
+        (
+            "\"%-F\"",
+            "such as %-F.",
+            "Write %F on Python 3.15+, or %Y-%m-%d for compatibility with earlier Python versions.",
+            Some("Write %F instead."),
+        ),
+        (
+            "\"%-D\"",
+            "such as %-D.",
+            "Write %D on Python 3.15+, or %m/%d/%y for compatibility with earlier Python versions.",
+            Some("Write %D instead."),
+        ),
+        (
+            "\"%-n %Y\"",
+            "such as %-n.",
+            "Write %n on Python 3.15+",
+            Some("Write %n instead."),
+        ),
+        (
+            "\"%-t %Y\"",
+            "such as %-t.",
+            "Write %t on Python 3.15+",
+            Some("Write %t instead."),
+        ),
+    ];
+    for (lit, needle_raw, needle_advice, forbidden) in msg_cases {
+        let src = format!("from datetime import datetime\ndatetime.strptime(text, {lit})\n");
+        let out = xpx::check_source(&src, Path::new("example.py"), &rules(rule));
+        assert_eq!(out.diagnostics.len(), 1, "{src}");
+        let msg = &out.diagnostics[0].message;
+        assert!(
+            msg.contains(needle_raw),
+            "missing `{needle_raw}` in `{msg}`"
+        );
+        assert!(
+            msg.contains(needle_advice),
+            "missing `{needle_advice}` in `{msg}`"
+        );
+        if let Some(bad) = forbidden {
+            assert!(!msg.contains(bad), "unexpected `{bad}` in `{msg}`");
+        }
+        assert!(out.diagnostics[0].fix.is_none());
+    }
+}
+
+#[test]
+fn strptime_format_flag_ignores_valid_and_guarded_calls() {
+    let rule = "strptime-format-flag";
+    let valid_and_ignored = "\
+import time
+from datetime import datetime
+
+def clean(text: str, fmt: str, sep: str, obj):
+    datetime.strptime(text, \"%m/%d/%Y\")
+    datetime.strptime(text, \"%Y-%m-%d %H:%M:%S\")
+    datetime.strptime(text, \"%Od %Y\")
+    datetime.strptime(text, \"%%-d %Y\")
+    datetime.strptime(text, \"%%%%-d %Y\")
+    datetime.strptime(text, \"%Y-%m-%dT%H:%M:%S%:z\")
+    datetime.strptime(text, \"%^b %Y\")
+    datetime.strptime(text, \"%-^d %Y\")
+    datetime.strptime(text, \"%^-d %Y\")
+    datetime.strptime(text, \"%2-d %Y\")
+    datetime.strptime(text, \"%-\")
+    datetime.strptime(text, \"%0\")
+    datetime.strptime(text, \"%- %Y\")
+    datetime.strptime(text, fmt)
+    datetime.strptime(text, f\"%-d {sep}%Y\")
+    datetime.strptime(text, b\"%-d %Y\")
+    datetime.strptime(*pair)
+    datetime.strptime(*args, \"%-d %Y\")
+    datetime.strptime(text, format=\"%-d %Y\")
+    time.strptime(text)
+    datetime.now().strftime(\"%-d %B\")
+    obj.strptime(text, \"%-d %Y\")
+";
+    assert_eq!(marked(rule, valid_and_ignored), [""; 0]);
+
+    for src in [
+        "datetime.strptime(text, \"%-d %Y\")\n",
+        "from custom import datetime\ndatetime.strptime(text, \"%-d %Y\")\n",
+        "from custom import *\nfrom datetime import datetime\ndatetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\ndef f(datetime, text):\n    return datetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\ndatetime = Custom\ndatetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\ndef f(text):\n    x = datetime.strptime(text, \"%-d %Y\")\n    datetime = Custom\n    return x\n",
+        "from datetime import datetime\ndef patch():\n    global datetime\n    datetime = Custom\ndef f(text):\n    return datetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\nclass C:\n    x = datetime.strptime(text, \"%-d %Y\")\n    datetime = Custom\n",
+        "from datetime import datetime as __dt\nclass C:\n    def f(self, text):\n        return __dt.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\ndef f[datetime](text):\n    return datetime.strptime(text, \"%-d %Y\")\n",
+        "if flag:\n    from time import strptime as format\nformat(text, \"%-d %Y\")\n",
+        "import pytest\nfrom datetime import datetime\nwith pytest.raises(ValueError):\n    datetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\nx: datetime.strptime(text, \"%-d %Y\") = None\n",
+    ] {
+        assert_eq!(marked(rule, src), [""; 0], "unexpected hit:\n{src}");
+    }
+}
+
+#[test]
+fn strptime_day_without_year_flags_d_as_error_and_e_as_warning() {
+    use xpx::registry::Severity;
+
+    let rule = "strptime-day-without-year";
+    let source = "\
+import datetime
+import datetime as dt
+import time
+import time as tm
+from datetime import UTC, date, datetime as DT, time as dtime
+from time import strptime, strptime as parse_time
+
+def parse(line: str) -> None:
+    time.strptime(line, \"%b %d %H:%M:%S\")
+    tm.strptime(line, \"%d.%m.\")
+    strptime(line, \"%m/%d\")
+    parse_time(line, \"%e %m\")
+    datetime.datetime.strptime(line, \"%m/%d\").replace(tzinfo=UTC)
+    dt.date.strptime(line, \"%d %B\")
+    datetime.time.strptime(line, \"%H:%M %d\")
+    DT.strptime(line, r\"%m/%d\")
+    date.strptime(line, \"%m/\" \"%d\")
+    dtime.strptime(line, \"%H:%M %e\")
+    DT.strptime(line, \"%e %d\")
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "\"%b %d %H:%M:%S\"",
+            "\"%d.%m.\"",
+            "\"%m/%d\"",
+            "\"%e %m\"",
+            "\"%m/%d\"",
+            "\"%d %B\"",
+            "\"%H:%M %d\"",
+            "r\"%m/%d\"",
+            "\"%m/\" \"%d\"",
+            "\"%H:%M %e\"",
+            "\"%e %d\"",
+        ]
+    );
+    let severities: Vec<Severity> = result.diagnostics.iter().map(|d| d.severity).collect();
+    assert_eq!(
+        severities,
+        [
+            Severity::Error,
+            Severity::Error,
+            Severity::Error,
+            Severity::Warning,
+            Severity::Error,
+            Severity::Error,
+            Severity::Error,
+            Severity::Error,
+            Severity::Error,
+            Severity::Warning,
+            Severity::Error,
+        ]
+    );
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("Python 3.15 raises ValueError")
+    );
+    assert!(
+        result.diagnostics[3]
+            .message
+            .contains("Python 3.15 deprecates %e")
+    );
+    assert!(
+        result.diagnostics[10]
+            .message
+            .contains("Python 3.15 raises ValueError")
+    );
+}
+
+#[test]
+fn strptime_day_without_year_directive_parsing_and_guards() {
+    use xpx::registry::Severity;
+
+    let rule = "strptime-day-without-year";
+    let positives = "\
+from datetime import datetime
+
+def tricky(s: str) -> None:
+    datetime.strptime(s, \"%x %d\")
+    datetime.strptime(s, \"%c %d\")
+    datetime.strptime(s, \"%Oy %d\")
+    datetime.strptime(s, \"%d %:z\")
+    datetime.strptime(s, \"%%%d\")
+    datetime.strptime(s, \"%-d %m\")
+    datetime.strptime(s, \"%02d %m\")
+    datetime.strptime(s, \"%d %-m\")
+    datetime.strptime(s, \"%e %m\")
+    datetime.strptime(s, \"%-e %m\")
+    datetime.strptime(s, \"%02e %m\")
+    datetime.strptime(s, \"%d日 %m月\")
+";
+    let pos_result = xpx::check_source(positives, Path::new("example.py"), &rules(rule));
+    assert!(pos_result.syntax_error.is_none());
+    let pos_spans: Vec<&str> = pos_result
+        .diagnostics
+        .iter()
+        .map(|d| &positives[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        pos_spans,
+        [
+            "\"%x %d\"",
+            "\"%c %d\"",
+            "\"%Oy %d\"",
+            "\"%d %:z\"",
+            "\"%%%d\"",
+            "\"%-d %m\"",
+            "\"%02d %m\"",
+            "\"%d %-m\"",
+            "\"%e %m\"",
+            "\"%-e %m\"",
+            "\"%02e %m\"",
+            "\"%d日 %m月\"",
+        ]
+    );
+    // Plain %d/%e get direct advice; supported-version flagged co-findings qualify after flag removal.
+    assert!(!pos_result.diagnostics[0].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[5].severity, Severity::Error);
+    assert!(pos_result.diagnostics[5].message.contains("after removing"));
+    assert!(pos_result.diagnostics[6].message.contains("after removing"));
+    assert!(pos_result.diagnostics[7].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[8].severity, Severity::Warning);
+    assert!(!pos_result.diagnostics[8].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[9].severity, Severity::Warning);
+    assert!(pos_result.diagnostics[9].message.contains("after removing"));
+    assert_eq!(pos_result.diagnostics[10].severity, Severity::Warning);
+    assert!(
+        pos_result.diagnostics[10]
+            .message
+            .contains("after removing")
+    );
+}
+
+#[test]
+fn strptime_day_without_year_guards_and_coexistence() {
+    let rule = "strptime-day-without-year";
+    let negatives = [
+        "from datetime import datetime\ndatetime.strptime(s, '%Y-%m-%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%y %m-%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%G-W%V-%u %d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-Y %d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^e')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-^e %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%^Y %d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%d %^b')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%0^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%2^d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%%d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%%%%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%j')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%H:%M')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%c')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%Od %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%O%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%E%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%:d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%-%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, r'%\\d %m')\n",
+        "from datetime import datetime\ndatetime.strptime(s, '%')\n",
+        "from datetime import datetime\ndatetime.strptime(s, fmt)\n",
+        "from datetime import datetime\ndatetime.strptime(s, f'%m/{sep}%d')\n",
+        "from datetime import datetime\ndatetime.strptime(s, b'%m/%d')\n",
+        "from datetime import datetime\ndatetime.strptime(*parts, '%m/%d')\n",
+        "import time\ntime.strptime(s)\n",
+        "custom.strptime(s, '%m/%d')\n",
+        "from mypkg import datetime\ndatetime.strptime(s, '%m/%d')\n",
+        "import time\ndef f(time):\n    return time.strptime(s, '%m/%d')\n",
+        "import time\ntime = Custom\ntime.strptime(s, '%m/%d')\n",
+        "import time\ndef patch():\n    global time\n    time = Custom\ndef f(s):\n    return time.strptime(s, '%m/%d')\n",
+        "from compat import *\nimport time\ntime.strptime(s, '%m/%d')\n",
+        "import time\ndef f[time](s):\n    return time.strptime(s, '%m/%d')\n",
+        "import time\nclass C:\n    time = Custom\n    x = time.strptime(s, '%m/%d')\n",
+        "import pytest\nfrom datetime import datetime\nwith pytest.raises(ValueError):\n    datetime.strptime('02/29', '%m/%d')\nwith pytest.warns(DeprecationWarning):\n    datetime.strptime('5 03', '%e %m')\n",
+    ];
+    for src in negatives {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+
+    // Both strptime rules coexist without interfering when enabled together.
+    let both = RuleSet::from_selectors(
+        &[
+            "python/strptime-day-without-year".to_owned(),
+            "python/strptime-without-fromisoformat".to_owned(),
+        ],
+        &[],
+    )
+    .unwrap();
+    let mixed = "\
+from datetime import datetime
+
+def both(s: str):
+    a = datetime.strptime(s, '%m/%d')
+    b = datetime.strptime(s, '%Y-%m-%d')
+    return a, b
+";
+    let res = xpx::check_source(mixed, Path::new("example.py"), &both);
+    let ids: Vec<&str> = res.diagnostics.iter().map(|d| d.rule.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "python/strptime-day-without-year",
+            "python/strptime-without-fromisoformat",
+        ]
+    );
+}
+
+#[test]
+fn parenthesized_string_membership_flags_parenthesized_single_line_strings_without_fix() {
+    let rule = "parenthesized-string-membership";
+    let source = "\
+def inspect(kind: str, cons: dict[str, str], mode: str, tag: str) -> tuple[bool, ...]:
+    return (
+        kind in (\"string\"),
+        cons['type'] in ('ineq'),
+        mode not in (\"legacy\"),
+        kind in ((\"nested\")),
+        kind in ( \"spaced\" ),
+        kind in (r\"raw_text\"),
+        kind in (u\"unicode\"),
+        kind in (\"\"\"triple\"\"\"),
+        f\"{tag}\" in (\"target\"),
+        bool(kind in (\"inside_call\")),
+        (kind in (\"inside_outer_parens\")),
+        (kind) in (\"left_parens\"),
+        not (kind in (\"negated\")),
+        kind in (\"==\"),
+        (
+            kind
+            in (\"multiline_cmp\")
+        ),
+    )
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "(\"string\")",
+            "('ineq')",
+            "(\"legacy\")",
+            "((\"nested\"))",
+            "( \"spaced\" )",
+            "(r\"raw_text\")",
+            "(u\"unicode\")",
+            "(\"\"\"triple\"\"\")",
+            "(\"target\")",
+            "(\"inside_call\")",
+            "(\"inside_outer_parens\")",
+            "(\"left_parens\")",
+            "(\"negated\")",
+            "(\"==\")",
+            "(\"multiline_cmp\")",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert_eq!(result.diagnostics.len(), 15);
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    let in_msg = &result.diagnostics[0].message;
+    assert!(in_msg.contains("True for empty strings and substrings"));
+    assert!(in_msg.contains("If you intended a whole-string comparison, use `==`"));
+    assert!(in_msg.contains("if a substring test is intended, remove the parentheses"));
+    let not_in_msg = &result.diagnostics[2].message;
+    assert!(not_in_msg.contains("False for empty strings and substrings"));
+    assert!(not_in_msg.contains("If you intended a whole-string comparison, use `!=`"));
+    assert!(not_in_msg.contains("if a substring test is intended, remove the parentheses"));
+}
+
+#[test]
+fn parenthesized_string_membership_stays_quiet_on_controls() {
+    let rule = "parenthesized-string-membership";
+    let cases = [
+        "def f(c): return c in \"abc\"\n",
+        "def f(c): return c not in \"abc\"\n",
+        "def f(c): return c in (\"abc\",)\n",
+        "def f(c): return c in (\"abc\", \"def\")\n",
+        "def f(c): return c in [\"abc\"] or c in {\"abc\"}\n",
+        "def f(b): return b in (b\"abc\") or b in (rb\"abc\") or b in (br\"abc\")\n",
+        "def f(x, y): return x in (f\"abc\") or x in (f\"{y}z\") or x in (t\"abc\")\n",
+        "def f(x): return x in (\"\") or x in (\"a\") or x in (\"\\n\") or x in (\"é\")\n",
+        "def f(): return \"a\" in (\"abc\") or (\"a\") in (\"abc\") or \"\" in (\"abc\")\n",
+        "def f(x): return x in (\"foo\" \"bar\")\n",
+        "def f(x):\n    return x in (\n        \"foo\"\n        \"bar\"\n    )\n",
+        "def f(x):\n    return x in (\"\"\"line1\nline2\"\"\")\n",
+        "def f(x):\n    return x in (\"line1\\\nline2\")\n",
+        "def f(x):\n    return x in (\n        \"wrapped\"\n    )\n",
+        "def f(x): return bool(x in \"abc\") or (x in \"abc\") or (x) in \"abc\"\n",
+        "def f(a, c): return a in (\"abc\") in c or a == \"x\" in (\"abc\")\n",
+        "def f(x): return x in (\"abc\") + \"def\" or x in (\"abc\").lower()\n",
+        "def f(): return [ch for ch in (\"abc\")]\n",
+    ];
+    for src in cases {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+}
+
+#[test]
+fn exception_only_last_line_reports_direct_negative_one_subscripts() {
+    let rule = "exception-only-last-line";
+    let source = "\
+import sys
+import traceback
+import traceback as tb
+from traceback import format_exception_only
+from traceback import format_exception_only as fmt
+
+def summaries(err: BaseException):
+    return (
+        traceback.format_exception_only(err)[-1].strip(),
+        tb.format_exception_only(type(err), err)[-1],
+        format_exception_only(err)[-1],
+        fmt(err, show_group=False)[-1],
+        traceback.format_exception_only(*sys.exc_info()[:2])[-1],
+        traceback.format_exception_only(err, colorize=True)[-1],
+    )
+
+def in_handler():
+    try:
+        work()
+    except Exception as err:
+        import traceback
+        return traceback.format_exception_only(err)[-1]
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "traceback.format_exception_only(err)[-1]",
+            "tb.format_exception_only(type(err), err)[-1]",
+            "format_exception_only(err)[-1]",
+            "fmt(err, show_group=False)[-1]",
+            "traceback.format_exception_only(*sys.exc_info()[:2])[-1]",
+            "traceback.format_exception_only(err, colorize=True)[-1]",
+            "traceback.format_exception_only(err)[-1]",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| {
+        d.fix.is_none()
+            && d.severity == xpx::registry::Severity::Warning
+            && d.message
+                .contains("The last line is a note when the exception has one")
+    }));
+}
+
+#[test]
+fn exception_only_last_line_stays_quiet_on_safe_uses_and_shadowed_imports() {
+    let rule = "exception-only-last-line";
+    for src in [
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[0]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[1]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[-2]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[-1:]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[:-1]\n",
+        "import traceback\ndef f(e, idx): return traceback.format_exception_only(e)[idx]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[-1.0]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e)[-True]\n",
+        "import traceback\ndef f(e): return ''.join(traceback.format_exception_only(e))\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(e, show_group=True)[-1]\n",
+        "import traceback\ndef f(e, flag): return traceback.format_exception_only(e, show_group=flag)[-1]\n",
+        "import traceback\ndef f(e, opts): return traceback.format_exception_only(e, **opts)[-1]\n",
+        "import traceback\ndef f(e):\n    lines = traceback.format_exception_only(e)\n    return lines[-1]\n",
+        "import traceback\ndef f(e): traceback.format_exception_only(e)[-1] = 'x'\n",
+        "import traceback\ndef f(e): del traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ndef f(): return traceback.format_exception_only()[-1]\n",
+        "import traceback\ndef f(a, b, c): return traceback.format_exception_only(a, b, c)[-1]\n",
+        "import traceback\ndef f(e): return traceback.format_exception_only(exc=e)[-1]\n",
+        "from custom import traceback\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "from . import traceback\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\nfrom other import *\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ntraceback = custom\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ndef f(traceback, e): return traceback.format_exception_only(e)[-1]\n",
+        "if cond:\n    import traceback\nelse:\n    import other as traceback\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ndef patch():\n    global traceback\n    traceback = other\ndef f(e): return traceback.format_exception_only(e)[-1]\n",
+        "import traceback\ndef f[traceback](e): return traceback.format_exception_only(e)[-1]\n",
+        "from traceback import format_exception_only as __fmt\nclass C:\n    def f(self, e): return __fmt(e)[-1]\n",
+        "import traceback\nclass C:\n    line = traceback.format_exception_only(err)[-1]\n    traceback = custom\n",
+        "import traceback\ndef f(e): return traceback.TracebackException.from_exception(e).format_exception_only()[-1]\n",
+        "import traceback\nx: traceback.format_exception_only(err)[-1]\n",
+    ] {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+}
+
+#[test]
+fn comparison_dunder_truth_test_flags_truth_positions_and_all_dunders() {
+    let rule = "comparison-dunder-truth-test";
+    let source = "\
+import builtins as b
+
+class AllDunders:
+    NotImplemented = False
+
+    def __eq__(self, other):
+        if not isinstance(other, AllDunders):
+            return NotImplemented
+        return self.x == other.x
+
+    def __ne__(self, other):
+        return self.x != other.x if isinstance(other, AllDunders) else NotImplemented
+
+    def __lt__(self, other):
+        if not isinstance(other, AllDunders):
+            return b.NotImplemented
+        return self.x < other.x
+
+    def __le__(self, other):
+        if not isinstance(other, AllDunders):
+            return NotImplemented
+        return self.x <= other.x
+
+    def __gt__(self, other):
+        if not isinstance(other, AllDunders):
+            return NotImplemented
+        return self.x > other.x
+
+    def __ge__(self, other):
+        if not isinstance(other, AllDunders):
+            return NotImplemented
+        return self.x >= other.x
+
+    def check_all(me, other, items, flag):
+        if me.__eq__(other):
+            pass
+        elif me.__lt__(other):
+            pass
+        while me.__gt__(other):
+            break
+        assert me.__ge__(other)
+        _ = 1 if me.__ne__(other) else 0
+        _ = [x for x in items if me.__le__(x)]
+        _ = not (me.__lt__(other) or me.__eq__(other))
+        _ = (flag and me.__le__(other)) or flag
+        _ = bool(me.__eq__(other))
+        _ = b.bool(me.__lt__(other))
+        _ = not bool(me.__gt__(other))
+        if (res := me.__eq__(other)):
+            _ = res
+        if (me.__ge__(other) if flag else False):
+            pass
+        match other:
+            case x if me.__ne__(x):
+                pass
+        _ = lambda x: not me.__eq__(x)
+
+    async def check_async(self, other, /):
+        return not self.__eq__(other)
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "me.__eq__(other)",
+            "me.__lt__(other)",
+            "me.__gt__(other)",
+            "me.__ge__(other)",
+            "me.__ne__(other)",
+            "me.__le__(x)",
+            "me.__lt__(other)",
+            "me.__eq__(other)",
+            "me.__le__(other)",
+            "me.__eq__(other)",
+            "me.__lt__(other)",
+            "me.__gt__(other)",
+            "me.__eq__(other)",
+            "me.__ge__(other)",
+            "me.__ne__(x)",
+            "me.__eq__(x)",
+            "self.__eq__(other)",
+        ]
+    );
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("Write `self == other`")
+    );
+    assert!(
+        result.diagnostics[1]
+            .message
+            .contains("Write `self < other`")
+    );
+    assert!(
+        result.diagnostics[2]
+            .message
+            .contains("Write `self > other`")
+    );
+    assert!(
+        result.diagnostics[3]
+            .message
+            .contains("Write `self >= other`")
+    );
+    assert!(
+        result.diagnostics[4]
+            .message
+            .contains("Write `self != other`")
+    );
+    assert!(
+        result.diagnostics[5]
+            .message
+            .contains("Write `self <= other`")
+    );
+}
+
+#[test]
+fn comparison_dunder_truth_test_tailors_trivial_ne_advice_and_base_caveat() {
+    let rule = "comparison-dunder-truth-test";
+    let source = "\
+class Plain:
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other):
+        '''Return self != other.'''
+        return not self.__eq__(other)
+
+class ExplicitObject(object):
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+class Sub(Base):
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+class NonTrivial:
+    def __eq__(self, other):
+        return NotImplemented
+    @wrap
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+class ExtraArg:
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other=None):
+        return not self.__eq__(other)
+
+class TransformedArg:
+    def __eq__(self, other):
+        return NotImplemented
+    def __ne__(self, other):
+        return not self.__eq__(other.norm())
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let messages: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 6);
+    assert!(messages[0].ends_with("Delete `__ne__`; Python derives it from `__eq__`."));
+    assert!(messages[1].ends_with("Delete `__ne__`; Python derives it from `__eq__`."));
+    assert!(messages[2].contains("unless a base class overrides `__ne__`"));
+    assert!(messages[3].contains("Write `self == other`"));
+    assert!(messages[4].contains("Write `self == other`"));
+    assert!(messages[5].contains("Write `self == other`"));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+}
+
+#[test]
+fn comparison_dunder_truth_test_respects_guards_non_truth_positions_and_scoping() {
+    let rule = "comparison-dunder-truth-test";
+    let safe_cases = "\
+class Guarded:
+    def __eq__(self, other):
+        if not isinstance(other, Guarded):
+            return NotImplemented
+        return self.x == other.x
+
+    def __ne__(self, other):
+        if not isinstance(other, Guarded):
+            return NotImplemented
+        return not self.__eq__(other)
+
+    def ternary_guard(self, other):
+        return NotImplemented if not isinstance(other, Guarded) else not self.__eq__(other)
+
+    def non_truth_positions(self, other, items, flag, default):
+        equal = self.__eq__(other)
+        _ = equal if equal is NotImplemented else not equal
+        _ = self.__eq__(other) is NotImplemented
+        _ = self.__eq__(other) == True
+        if (res := self.__eq__(other)) is NotImplemented:
+            return res
+        _ = [self.__eq__(x) for x in items]
+        assert True, self.__eq__(other)
+        _ = self.__eq__(other) if flag else False
+        _ = default and (flag or self.__eq__(other))
+        return default or self.__eq__(other)
+
+    def wrong_receivers(self, other):
+        _ = not other.__eq__(self)
+        _ = not super().__eq__(other)
+        _ = not self.inner.__eq__(other)
+        _ = not Guarded.__eq__(self, other)
+        _ = [x for self in [other] if self.__eq__(other)]
+        _ = lambda self: not self.__eq__(other)
+        _ = [x for bool in [other] if bool(self.__eq__(x))]
+        _ = bool(*[self.__eq__(other)])
+
+    def reassigned_self(self, other):
+        self = other
+        return not self.__eq__(other)
+
+    @staticmethod
+    def static_caller(self, other):
+        return not self.__eq__(other)
+
+    @classmethod
+    def class_caller(cls, other):
+        return not cls.__eq__(other)
+
+    def nested_def_with_guard(self, other):
+        def inner(val):
+            if not isinstance(val, Guarded):
+                return NotImplemented
+            return not self.__eq__(val)
+        return inner(other)
+
+    class Inner:
+        def __ne__(self, other):
+            return not self.__eq__(other)
+
+class CalleeVariants:
+    def __eq__(self, other):
+        def helper():
+            return NotImplemented
+        return self.x == other.x
+
+    def __lt__(self, other):
+        return NotImplemented
+    def __lt__(self, other):
+        return self.x < other.x
+
+    def __gt__(self, other):
+        return NotImplemented
+    __gt__ = object.__gt__
+
+    async def __le__(self, other):
+        return NotImplemented
+
+    def check(self, other):
+        return not (self.__eq__(other) or self.__lt__(other) or self.__gt__(other) or self.__le__(other))
+";
+    let shadowing_cases = [
+        "NotImplemented = False\nclass C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "from compat import *\nclass C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "def poison():\n    global NotImplemented\n    NotImplemented = False\nclass C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C[NotImplemented]:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__[NotImplemented](self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__(self, other, NotImplemented=False): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "bool = lambda x: x is True\nclass C:\n    def __eq__(self, other): return NotImplemented\n    def check(self, other): return bool(self.__eq__(other))\n",
+        "from builtins import NotImplemented as __NI\nclass C:\n    def __eq__(self, other): return __NI\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "if flag:\n    from builtins import NotImplemented as NI\nclass C:\n    def __eq__(self, other): return NI\n    def __ne__(self, other): return not self.__eq__(other)\n",
+    ];
+    assert!(
+        marked(rule, safe_cases).is_empty(),
+        "unexpected hit in safe_cases"
+    );
+    for src in shadowing_cases {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+    let replaced_or_generator_negatives = [
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    __eq__: object = lambda self, other: False\n",
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    __eq__, extra = (lambda self, other: False, 1)\n",
+        "class C:\n    def __eq__(self, other): return NotImplemented\n    def __ne__(self, other): return not self.__eq__(other)\n    if flag:\n        def __eq__(self, other): return False\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        yield other\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        yield from (other,)\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        "class C:\n    def __eq__(self, other):\n        if other is None: return NotImplemented\n        return (yield other)\n    def __ne__(self, other): return not self.__eq__(other)\n",
+    ];
+    for src in replaced_or_generator_negatives {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+    assert_eq!(
+        marked(
+            rule,
+            "class C:\n    def __eq__(self, other):\n        def helper():\n            yield self\n            yield from (other,)\n        if not isinstance(other, C): return NotImplemented\n        return list(helper()) == [other, self]\n    __eq__: object\n    def __ne__(self, other): return not self.__eq__(other)\n",
+        ),
+        ["self.__eq__(other)"]
     );
 }
