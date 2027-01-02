@@ -165,6 +165,56 @@ def other():
 }
 
 #[test]
+fn elementtree_truth_value_accounts_for_file_fallback_to_the_supplied_root() {
+    let source = "\
+import xml.etree.ElementTree as ET
+
+def load(foreign, maybe_path, args, kwargs, root: ET.Element):
+    if ET.ElementTree(foreign, file=maybe_path).getroot(): pass
+    if ET.ElementTree(foreign, maybe_path).getroot(): pass
+    if ET.ElementTree(*args, file=maybe_path).getroot(): pass
+    if ET.ElementTree(file=maybe_path, **kwargs).getroot(): pass
+    if ET.ElementTree(file='').getroot(): pass
+    if ET.ElementTree(file=b'').getroot(): pass
+    if ET.ElementTree(file=False).getroot(): pass
+    if ET.ElementTree(file=None).getroot(): pass
+    if ET.ElementTree(None, 0).getroot(): pass
+    if ET.ElementTree(root, file='').getroot(): pass
+    if ET.ElementTree(None, maybe_path).getroot(): pass
+";
+    assert_eq!(
+        marked("elementtree-truth-value", source),
+        [
+            "ET.ElementTree(root, file='').getroot()",
+            "ET.ElementTree(None, maybe_path).getroot()",
+        ]
+    );
+}
+
+#[test]
+fn elementtree_truth_value_checks_method_annotations_against_class_bindings() {
+    let source = "\
+import xml.etree.ElementTree as ET
+
+class Shadowed:
+    def inspect(self, x: ET.Element):
+        if x: pass
+    class ET:
+        class Element: pass
+
+class LocalImport:
+    from xml.etree import ElementTree as Local
+    def inspect(self, node: Local.Element | None):
+        if node: pass
+
+class ModuleImport:
+    def inspect(self, root: ET.Element):
+        if root: pass
+";
+    assert_eq!(marked("elementtree-truth-value", source), ["node", "root"]);
+}
+
+#[test]
 fn int_math_sqrt_reports_the_conversion_without_editing_the_root() {
     let rule = "int-math-sqrt";
     let source = "\

@@ -54,6 +54,7 @@ use std::cell::Cell;
 use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::Truthiness;
 use ruff_python_ast::{
     Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator, ParameterWithDefault,
     Parameters, Stmt, StmtFor, UnaryOp,
@@ -971,7 +972,17 @@ fn elementtree_member<'a, 'src: 'a>(checker: &Checker<'src>, expr: &'a Expr) -> 
         return None;
     };
     let head = expr_head_name(expr)?;
-    (checker.resolves_unambiguously_to_module(expr, "xml")
+    // Deferred method annotations can see class bindings declared after the method.
+    let scope_id = checker.evaluation_scope();
+    let scope = &checker.semantic().scopes[scope_id];
+    let unambiguous = if scope.kind.is_class() && scope.has(&head.id) {
+        checker
+            .unconditional_module_import_end(expr, "xml")
+            .is_some_and(|(owner, end)| owner == scope_id && end <= expr.start())
+    } else {
+        checker.resolves_unambiguously_to_module(expr, "xml")
+    };
+    (unambiguous
         && !checker
             .is_shadowed_by_active_type_param(&head.id, checker.eager_head_binding_scope(expr))
         && !ambiguous_class_binding(checker, expr))
@@ -1072,13 +1083,17 @@ fn xml_origin(
             default_xml_parser(call)
         }
         (XmlOrigin::Tree, Some("ElementTree")) => {
-            // ElementTree also accepts foreign objects with a `tag` and returns them unchanged.
+            // A falsy file leaves the supplied root (even a foreign object) unchanged.
             let args = &call.arguments;
-            args.find_argument_value("file", 1)
-                .is_some_and(|file| !file.is_none_literal_expr())
-                || args
-                    .find_argument_value("element", 0)
-                    .is_some_and(|root| xml_origin(checker, root, XmlOrigin::Element, remaining))
+            if let Some(root) = args.find_argument_value("element", 0)
+                && !root.is_none_literal_expr()
+            {
+                return xml_origin(checker, root, XmlOrigin::Element, remaining);
+            }
+            lists_every_argument(args)
+                && args.find_argument_value("file", 1).is_some_and(|file| {
+                    Truthiness::from_expr(file, |_| false).into_bool() != Some(false)
+                })
         }
         _ => false,
     }
