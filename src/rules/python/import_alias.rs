@@ -18,14 +18,13 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const FROM_ALIAS: &str = "Renaming $NAME to $ALIAS on import gives one symbol two names and breaks plain-text search. Import $NAME under its real name or qualify it with its module.";
 const MODULE_ALIAS: &str = "Aliasing $NAME as $ALIAS uses a non-standard module alias. Import $NAME without an alias so every file uses the same module name.";
-const REEXPORT: &str = "Redundant re-export alias $SAME as $SAME outside __init__.py creates a second import path. Import $SAME from its defining module directly.";
 
 pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
     let Some((aliases, from)) = import_aliases(stmt) else {
         return;
     };
     for alias in aliases {
-        let Some((message, range)) = classify_alias(checker, stmt, alias, from) else {
+        let Some((message, range)) = classify_alias(alias, from) else {
             continue;
         };
         let fix = unalias(checker, alias);
@@ -33,28 +32,13 @@ pub fn check(checker: &mut Checker<'_>, stmt: &Stmt) {
     }
 }
 
-fn classify_alias(
-    checker: &Checker<'_>,
-    stmt: &Stmt,
-    alias: &Alias,
-    from: Option<&str>,
-) -> Option<(String, TextRange)> {
+fn classify_alias(alias: &Alias, from: Option<&str>) -> Option<(String, TextRange)> {
     let asname = alias.asname.as_ref()?;
     let name = alias.name.as_str();
     let old = asname.as_str();
     let (message, range) = if old == name {
-        if checker
-            .path()
-            .file_name()
-            .is_some_and(|p| p == "__init__.py")
-            || checker
-                .path()
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pyi"))
-        {
-            return None;
-        }
-        (REEXPORT.replace("$SAME", name), stmt.range())
+        // Explicit `X as X` re-exports are owned by Ruff PLC0414 (marked unsafe).
+        return None;
     } else if is_conventional_import_alias(from, name, old) {
         return None;
     } else if from.is_some() {

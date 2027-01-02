@@ -556,7 +556,7 @@ mod tests {
     fn suppresses_matching_rule_with_full_id_bare_id_and_trailing_reason() {
         let src = "\
 import pandas as pd
-import typing as typing  # xpx: ignore[python/import-alias] -- intentional re-export
+import typing as tp  # xpx: ignore[python/import-alias] -- intentional alias
 
 def f(df):
     a = df['x'].apply(pd.Series)  # xpx: ignore[pandas/apply-pd-series] # legacy
@@ -580,11 +580,11 @@ def f(df):
     fn supports_multiple_ids_and_coexistence_with_type_ignore_and_noqa() {
         let src = "\
 import pandas as pd
-import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
+import typing as tp  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 
 def f(df):
     a = df['x'].apply(pd.Series)  # type: ignore[arg-type]  # xpx: ignore[pandas/apply-pd-series] -- ok
-    b = df['y'].apply(pd.Series); hasattr(a, 'foo')  # xpx: ignore[pandas/apply-pd-series, python/hasattr-probe]
+    b = df['y'].apply(pd.Series); a.foo if hasattr(a, 'foo') else a.bar  # xpx: ignore[pandas/apply-pd-series, python/hasattr-probe]
     return a, b
 ";
         let rules = RuleSet::from_selectors(
@@ -603,7 +603,7 @@ def f(df):
     #[test]
     fn ignores_directives_inside_string_literals_and_prose_comments() {
         let src = "\
-import typing as typing
+import typing as tp
 msg = \"# xpx: ignore[python/import-alias] # xpx: ignore[bad/rule]\"
 # Note: you can write xpx: ignore[bad/rule] in comments
 ";
@@ -617,7 +617,7 @@ msg = \"# xpx: ignore[python/import-alias] # xpx: ignore[bad/rule]\"
     #[test]
     fn reports_unused_duplicate_unknown_ambiguous_pack_meta_and_malformed_suppressions() {
         let src = "\
-import typing as typing  # xpx: ignore[python/import-alias, python/import-alias]
+import typing as tp  # xpx: ignore[python/import-alias, python/import-alias]
 x = 1  # xpx: ignore[python/import-alias]
 y = 2  # xpx: ignore[no-such-pack/no-such-rule]
 z = 3  # xpx: ignore[early-stop-on-test]
@@ -698,8 +698,7 @@ f = 10  # xpx: ignore[xpx/unused-suppression]
 
     #[test]
     fn malformed_directive_does_not_swallow_following_valid_directive() {
-        let src =
-            "import typing as typing  # xpx: ignore[broken  # xpx: ignore[python/import-alias]\n";
+        let src = "import typing as tp  # xpx: ignore[broken  # xpx: ignore[python/import-alias]\n";
         let rules =
             RuleSet::from_selectors(&["python/import-alias".to_string()], &[]).expect("valid");
         let res = crate::check_source(src, Path::new("recover.py"), &rules);
@@ -833,9 +832,9 @@ def f(df):
     fn chained_multiline_strings_suppress_trailing_directive() {
         let mut src = String::new();
         for _ in 0..800 {
-            src.push_str("hasattr(a, \"x\"); s = \"\"\"\n\"\"\"; ");
+            src.push_str("a.x if hasattr(a, \"x\") else a.y; s = \"\"\"\n\"\"\"; ");
         }
-        src.push_str("hasattr(a, \"x\")  # xpx: ignore[python/hasattr-probe]\n");
+        src.push_str("a.x if hasattr(a, \"x\") else a.y  # xpx: ignore[python/hasattr-probe]\n");
         let rules = RuleSet::from_selectors(&["python/hasattr-probe".to_string()], &[])
             .expect("valid rule");
         let res = crate::check_source(&src, Path::new("chained.py"), &rules);

@@ -1,4 +1,3 @@
-use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{ExprCall, Stmt};
 use ruff_text_size::Ranged;
 
@@ -10,11 +9,11 @@ pub static RULE: RuleMeta = RuleMeta {
     name: "toml-without-tomllib",
     pack: Pack::Python,
     severity: Severity::Warning,
-    fix_safety: FixSafety::Unsafe,
+    fix_safety: FixSafety::None,
     summary: "Use the standard library tomllib instead of tomli or toml.load/loads.",
 };
 
-const MESSAGE: &str = "The standard library reads TOML. Write import tomllib, and call tomllib.load on a file opened with \"rb\" or tomllib.loads on text.";
+const MESSAGE: &str = "The standard library reads TOML. Write import tomllib, and call tomllib.load on a file opened with \"rb\" or tomllib.loads on text (TOML 1.1 support in tomllib requires Python 3.15+).";
 
 pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
     match stmt {
@@ -23,51 +22,18 @@ pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
                 return;
             };
             let name = module.as_str();
-            if name != "tomli" && !name.starts_with("tomli.") {
-                return;
+            if (name == "tomli" || name.starts_with("tomli.")) && !inside_try_or_if(checker) {
+                checker.report(&RULE, import_from.range(), MESSAGE);
             }
-            if inside_try_or_if(checker) {
-                return;
-            }
-            let fix = (name == "tomli"
-                && import_from.names.iter().all(|alias| {
-                    matches!(alias.name.as_str(), "load" | "loads" | "TOMLDecodeError")
-                }))
-            .then(|| {
-                Fix::unsafe_edit(Edit::range_replacement(
-                    "tomllib".to_owned(),
-                    module.range(),
-                ))
-            });
-            checker.report_full(&RULE, RULE.severity, import_from.range(), MESSAGE, fix);
         }
-        Stmt::Import(import_stmt) => {
-            if let [alias] = import_stmt.names.as_slice()
-                && alias.name.as_str() == "tomli"
-                && alias.asname.is_some()
-            {
-                if inside_try_or_if(checker) {
-                    return;
-                }
-                let fix = Fix::unsafe_edit(Edit::range_replacement(
-                    "tomllib".to_owned(),
-                    alias.name.range(),
-                ));
-                checker.report_full(
-                    &RULE,
-                    RULE.severity,
-                    import_stmt.range(),
-                    MESSAGE,
-                    Some(fix),
-                );
-                return;
-            }
-            let first_is_tomli = import_stmt.names.first().is_some_and(|a| {
-                a.name.as_str() == "tomli" || a.name.as_str().starts_with("tomli.")
-            });
-            if first_is_tomli && !inside_try_or_if(checker) {
-                checker.report(&RULE, import_stmt.range(), MESSAGE);
-            }
+        Stmt::Import(import_stmt)
+            if !inside_try_or_if(checker)
+                && import_stmt.names.iter().any(|alias| {
+                    let name = alias.name.as_str();
+                    name == "tomli" || name.starts_with("tomli.")
+                }) =>
+        {
+            checker.report(&RULE, import_stmt.range(), MESSAGE);
         }
         _ => {}
     }
@@ -86,5 +52,5 @@ fn inside_try_or_if(checker: &Checker<'_>) -> bool {
         .semantic()
         .current_statements()
         .skip(1)
-        .any(|stmt| matches!(stmt, Stmt::Try(_) | Stmt::If(_)))
+        .any(|s| matches!(s, Stmt::Try(_) | Stmt::If(_)))
 }

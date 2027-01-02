@@ -4,7 +4,6 @@ use xpx::diagnostic::Diagnostic;
 use xpx::registry::{RuleSet, Severity};
 
 const UNMANAGED: &str = "multiprocessing/unmanaged-pool";
-const UNUSED: &str = "multiprocessing/unused-pool";
 const MAIN_GUARD: &str = "multiprocessing/pool-without-main-guard";
 const MAIN_GUARD_MSG: &str = "Importing this module can start workers again under spawn or forkserver. Guard pool creation and use under `if __name__ == \"__main__\":`, leaving worker definitions importable at module scope.";
 const JOIN: &str = "multiprocessing/join-before-queue-get";
@@ -250,89 +249,7 @@ def patch():
 }
 
 #[test]
-fn unused_pool_warns_on_the_constructor_without_dropping_argument_effects() {
-    for (source, constructor) in [
-        (
-            include_str!("../fixtures/curated/samples/multiprocessing/unused_pool.py"),
-            "mp.Pool(processes=workers)",
-        ),
-        (
-            "import sys\nimport multiprocessing as mp\nif __name__ == '__main__':\n    p = mp.Pool(int(sys.argv[1]))",
-            "mp.Pool(int(sys.argv[1]))",
-        ),
-        (
-            "from multiprocessing import Pool as Workers\nif __name__ == '__main__':\n    p: object = Workers(count())",
-            "Workers(count())",
-        ),
-        (
-            "import multiprocessing as mp\nif '__main__' == __name__:\n    p = mp.get_context('spawn').Pool(processes=args.nbr_workers)",
-            "mp.get_context('spawn').Pool(processes=args.nbr_workers)",
-        ),
-        (
-            "from multiprocessing import get_context as context\nctx = context('fork')\nif __name__ == '__main__':\n    p = ctx.Pool()",
-            "ctx.Pool()",
-        ),
-    ] {
-        let diagnostics = run(source, UNUSED);
-        assert_eq!(diagnostics.len(), 1, "{source}");
-        let diagnostic = &diagnostics[0];
-        assert_eq!(&source[diagnostic.range], constructor);
-        assert_eq!(diagnostic.severity, Severity::Warning);
-        assert!(diagnostic.message.contains("Remove the unused pool"));
-        assert!(diagnostic.message.contains("side effects"));
-        assert!(diagnostic.fix.is_none());
-        quiet(source);
-    }
-}
-
-#[test]
-fn unused_pool_requires_a_direct_top_level_main_guard() {
-    for body in [
-        "p = Pool(2)",
-        "from multiprocessing import get_context as context\nctx = context('fork')\np = ctx.Pool()",
-        "def start():\n    p = Pool()",
-        "class Workers:\n    p = Pool()",
-        "if enabled:\n    p = Pool()",
-        "if __name__ == '__main__': pass\nelse:\n    p = Pool()",
-        "__name__ = other\nif __name__ == '__main__':\n    p = Pool()",
-        "if False:\n    if __name__ == '__main__':\n        p = Pool()",
-        "try:\n    if __name__ == '__main__':\n        p = Pool()\nexcept OSError: pass",
-        "if __name__ == '__main__':\n    try: p = Pool()\n    except OSError: pass",
-    ] {
-        let source = format!("from multiprocessing import Pool\n{body}");
-        assert!(run(&source, UNUSED).is_empty(), "{source}");
-    }
-}
-
-#[test]
-fn unused_pool_allows_for_indirect_namespace_reads() {
-    for (import, use_pool) in [
-        ("from builtins import globals as g", "g()['p'].apply(f)"),
-        ("import builtins", "builtins.globals()['p'].apply(f)"),
-        ("import builtins as b", "b.locals()['p'].apply(f)"),
-        (
-            "from builtins import exec as run_code",
-            "run_code('p.apply(f)')",
-        ),
-        ("import sys", "sys.modules[__name__].p.apply(f)"),
-        (
-            "import sys as runtime",
-            "runtime.modules[__name__].p.apply(f)",
-        ),
-        (
-            "from sys import modules as loaded",
-            "loaded[__name__].p.apply(f)",
-        ),
-    ] {
-        let source = format!(
-            "import multiprocessing as mp\n{import}\nif __name__ == '__main__':\n    p = mp.Pool(2)\n    {use_pool}"
-        );
-        assert!(run(&source, UNUSED).is_empty(), "{source}");
-    }
-}
-
-#[test]
-fn unused_and_unmanaged_advice_are_mutually_exclusive() {
+fn unused_pool_binding_stays_quiet_for_unmanaged_pool() {
     let source = "from multiprocessing import Pool
 if __name__ == '__main__':
     idle = Pool(2)
@@ -343,66 +260,7 @@ if __name__ == '__main__':
         .iter()
         .map(|d| (d.rule.id, &source[d.range]))
         .collect();
-    assert_eq!(actual, [(UNUSED, "Pool(2)"), (UNMANAGED, "Pool(4)")]);
-}
-
-#[test]
-fn unused_pool_needs_an_unread_unexported_module_binding() {
-    for body in [
-        "with Pool() as p: pass",
-        "obj.p = Pool()",
-        "p = q = Pool()",
-        "p = Pool()\np.map(abs, xs)",
-        "p = Pool()\np.close()",
-        "p = Pool()\nregister(p)",
-        "def submit(): return p.apply(f)\np = Pool()",
-        "p = Pool()\nconsume = lambda: p.map(f, xs)",
-        "p = Pool()\n__all__ = ['p']",
-        "p = Pool()\nglobals()['p'].apply(f)",
-        "p = Pool()\nvars()['p'].apply(f)",
-        "p = Pool()\neval('p.apply(f)')",
-        "p = Pool()\ndef publish():\n    global __all__\n    __all__ = ['p']\npublish()",
-        "p = Pool(worker=2)",
-        "p = Pool(2, processes=2)",
-        "p = Pool()\np = other",
-        "p = other\np = Pool()",
-        "p = Pool()\ndel p",
-        "p = Pool()\ndef replace():\n    global p\n    p = other",
-        "p = Pool(initializer=setup)",
-        "p = Pool(2, setup)",
-        "p = Pool(*args)",
-        "p = Pool(processes=workers, **options)",
-    ] {
-        let body = body.replace('\n', "\n    ");
-        let source =
-            format!("from multiprocessing import Pool\nif __name__ == '__main__':\n    {body}");
-        assert!(run(&source, UNUSED).is_empty(), "{source}");
-    }
-}
-
-#[test]
-fn unused_pool_needs_a_proven_constructor() {
-    for body in [
-        "from multiprocessing.dummy import Pool\np = Pool()",
-        "from other import Pool\np = Pool()",
-        "from multiprocessing import Pool as P\nP = custom\np = P()",
-        "from compat import *\np = mp.Pool()",
-        "def change():\n    global mp\n    mp = other\np = mp.Pool()",
-        "def run[mp]():\n    p = mp.Pool()",
-        "mp.Pool = other\np = mp.Pool()",
-        "ctx = mp.get_context()\nctx.Pool = custom\np = ctx.Pool()",
-        "setattr(mp, 'Pool', custom)\np = mp.Pool()",
-        "ctx = other.get_context()\np = ctx.Pool()",
-        "ctx = mp.get_context()\nctx = mp.get_context('spawn')\np = ctx.Pool()",
-        "ctx = mp.get_context()\np = ctx.Pool()\nctx = other",
-        "def f(): return f()\nctx = f()\np = ctx.Pool()",
-        "x = x.copy()\np = x.Pool()",
-    ] {
-        let body = body.replace('\n', "\n    ");
-        let source =
-            format!("import multiprocessing as mp\nif __name__ == '__main__':\n    {body}");
-        assert!(run(&source, UNUSED).is_empty(), "{source}");
-    }
+    assert_eq!(actual, [(UNMANAGED, "Pool(4)")]);
 }
 
 #[test]
@@ -829,7 +687,7 @@ fn all_three_multiprocessing_rules_remain_disjoint() {
     let guarded = "import multiprocessing as mp\nif __name__ == '__main__':\n    idle = mp.Pool(2)\n    busy = mp.Pool(4)\n    busy.map(abs, [-1, 2])\n";
     let res = run(guarded, "multiprocessing");
     let ids: Vec<_> = res.iter().map(|d| d.rule.id).collect();
-    assert_eq!(ids, [UNUSED, UNMANAGED]);
+    assert_eq!(ids, [UNMANAGED]);
 }
 
 #[test]

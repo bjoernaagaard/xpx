@@ -432,24 +432,19 @@ fn counting_loop_without_counter() {
 
 def word_counts(words: list[str]) -> Counter[str]:
     return Counter(words)";
-    assert_eq!(marked(rule, before).len(), 1);
+    let res = xpx::check_source(before, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
     assert_eq!(marked(rule, after), [""; 0]);
 
-    let output = fixed(rule, before);
-    assert!(output.starts_with("from collections import Counter"));
-    assert!(output.contains("counts = Counter(iter(words))"));
-    let separate =
-        "def f(xs):\n    d = dict()\n    log(xs)\n    for x in xs:\n        d[x] = d.get(x, 0) + 1";
-    let result = xpx::check_source(separate, Path::new("example.py"), &rules(rule));
-    assert_eq!(result.diagnostics.len(), 1);
-    assert!(result.diagnostics[0].fix.is_none());
-    assert_eq!(
-        marked(
-            rule,
-            "def f(d,xs):\n    for x in xs:\n        d[x] = d.get(x, 0) + 1"
-        ),
-        [""; 0]
-    );
+    // Non-adjacent (potentially pre-seeded), async, and parameter dicts stay quiet.
+    for ok in [
+        "def f(xs):\n    d = dict()\n    log(xs)\n    for x in xs:\n        d[x] = d.get(x, 0) + 1",
+        "async def f(xs):\n    d = {}\n    async for x in xs:\n        d[x] = d.get(x, 0) + 1",
+        "def f(d,xs):\n    for x in xs:\n        d[x] = d.get(x, 0) + 1",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
 }
 
 #[test]
@@ -467,24 +462,28 @@ def load_orders_csv(path: str) -> str:
 @warnings.deprecated(\"Use load_orders_parquet\")
 def load_orders_csv(path: str) -> str:
     return path";
-    assert_eq!(marked(rule, before).len(), 1);
+    let res = xpx::check_source(before, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
     assert_eq!(marked(rule, after), [""; 0]);
-    assert_eq!(fixed(rule, before), after);
-    assert_eq!(marked(rule,"from warnings import warn\ndef f():\n    warn('old', category=PendingDeprecationWarning)").len(),1);
     assert_eq!(
         marked(
             rule,
-            "import warnings\ndef f(warnings):\n    warnings.warn('old', DeprecationWarning)"
-        ),
-        [""; 0]
-    );
-    assert!(
-        fixed(
-            rule,
-            "import warnings\ndef f():\n    warnings.warn('old', PendingDeprecationWarning)"
+            "from warnings import warn\ndef f():\n    warn('old', category=PendingDeprecationWarning)"
         )
-        .ends_with("def f():\n    pass")
+        .len(),
+        1
     );
+    // Regression checks: source=DeprecationWarning, stacklevel>=3, early return, __getattr__, non-literal msg, shadowed warnings.
+    for ok in [
+        "import warnings\ndef f(warnings):\n    warnings.warn('old', DeprecationWarning)",
+        "import warnings\ndef f():\n    warnings.warn('m', UserWarning, source=DeprecationWarning)",
+        "import warnings\ndef helper(msg):\n    warnings.warn(msg, DeprecationWarning, stacklevel=3)",
+        "import warnings\ndef f(flag):\n    if flag:\n        return 1\n    warnings.warn('old', DeprecationWarning)",
+        "import warnings\ndef __getattr__(name):\n    warnings.warn('old', DeprecationWarning)",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
 }
 
 #[test]
@@ -806,7 +805,9 @@ fn keep_calendar_years_and_quoted_prose() {
 fn preserve_loop_comments_and_names_used_outside_comprehensions() {
     let rule = "counting-loop-without-counter";
     let source = "d={}\nfor x in xs:  # count all events\n    d[x]=d.get(x, 0)+1";
-    assert!(fixed(rule, source).contains("# count all events"));
+    let res = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
     let source = "def f(xs):\n    print(item)\n    return [item\n            for item in xs]";
     let result = xpx::check_source(
         source,
@@ -824,12 +825,17 @@ fn hasattr_probe() {
     return result.tstats if hasattr(result, "tstats") else result.tvalues"#;
     let after = "def read_stat(result: StatResult) -> float:
     return result.tstats";
-    assert_eq!(marked(rule, before).len(), 1);
+    let res = xpx::check_source(before, Path::new("example.py"), &rules(rule));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
     assert_eq!(marked(rule, after), [""; 0]);
-    assert!(fixed(rule, before).ends_with("return result.tstats"));
+    // General hasattr probes stay quiet (only attribute-fallback ternaries fire, advice-only).
     assert_eq!(
-        marked(rule, "hasattr(x, name)\nx.a if hasattr(x,'b') else x.b"),
-        ["hasattr(x,'b')"]
+        marked(
+            rule,
+            "hasattr(x, name)\nhasattr(x, 'b')\nx.a if hasattr(x,'b') else x.b"
+        ),
+        [""; 0]
     );
     for path in ["tests/mod.py", "test_demo.py", "a/b_test.py", "conftest.py"] {
         let result = xpx::check_source(
@@ -838,20 +844,14 @@ fn hasattr_probe() {
             &rules(rule),
         );
         assert_eq!(result.diagnostics.len(), 1);
-        assert!(result.diagnostics[0].fix.is_some());
+        assert!(result.diagnostics[0].fix.is_none());
     }
     let probe = xpx::check_source(
         "if hasattr(est, 'predict_proba'):\n    pass\n",
         Path::new("src/model.py"),
         &rules(rule),
     );
-    assert_eq!(probe.diagnostics.len(), 1);
-    assert!(probe.diagnostics[0].fix.is_none());
-    let msg = &probe.diagnostics[0].message;
-    assert!(msg.contains("typing.Protocol"), "{msg}");
-    assert!(msg.contains("@runtime_checkable Protocol"), "{msg}");
-    assert!(msg.contains("Keep hasattr"), "{msg}");
-    assert!(!msg.contains("getattr("), "{msg}");
+    assert!(probe.diagnostics.is_empty());
 }
 
 #[test]
@@ -886,7 +886,8 @@ fn import_alias() {
         fixed(rule, "import json as j\nj.dumps(1)"),
         "import json\njson.dumps(1)"
     );
-    assert_eq!(fixed(rule, "from a import B as B"), "from a import B");
+    // Explicit `X as X` re-exports are left to Ruff PLC0414.
+    assert_eq!(marked(rule, "from a import B as B"), [""; 0]);
     assert_eq!(
         marked(
             rule,
@@ -978,8 +979,15 @@ fn json_without_type() {
     let after = "import json\nfrom typing import NamedTuple\n\n\nclass Quote(NamedTuple):\n    price: float\n\n\ndef quote(body: bytes) -> Quote:\n    return Quote(**json.loads(body))";
     assert_eq!(marked(rule, before).len(), 1);
     assert_eq!(marked(rule, after), [""; 0]);
-    let src = "import json as j\nclass Shape(typing.TypedDict): pass\ndef f(x)->Shape: return j.load(x)\ndef g(x)->Shape: return j.loads(x)['a'][0]\ndef h(x): return j.load(x)[0][0][0]\ndef k(j): return j.loads(1)";
+    let src = "import json as j\nclass Shape(typing.TypedDict): pass\ndef f(x)->Shape: return j.load(x)\ndef g(x)->Shape: return j.loads(x)['a'][0]\ndef h(x): return j.load(x)[0][0][0]\ndef k(j): return j.loads(1)\ndef untyped(x): return j.loads(x)['a']";
     assert_eq!(marked(rule, src), ["j.loads(x)"]);
+    // Concrete scalar/list/imported return annotations stay quiet.
+    for ok in [
+        "import json\ndef f(b: bytes) -> float:\n    return json.loads(b)['price']\n",
+        "import json\ndef f(b: bytes) -> list[Quote]:\n    return json.loads(b)\n",
+    ] {
+        assert_eq!(marked(rule, ok), [""; 0], "{ok}");
+    }
 }
 
 #[test]
@@ -1285,7 +1293,9 @@ fn pass_through_function() {
 #[test]
 fn multiline_attribute_fallback() {
     let source = "answer = (item\n    .value) if hasattr(item, 'value') else item.old";
-    assert_eq!(fixed("hasattr-probe", source), "answer = item.value");
+    let res = xpx::check_source(source, Path::new("example.py"), &rules("hasattr-probe"));
+    assert_eq!(res.diagnostics.len(), 1);
+    assert!(res.diagnostics[0].fix.is_none());
 }
 
 #[test]
@@ -1592,7 +1602,7 @@ pt.param(1, marks=m.skip)
 m.skip = replacement
 del m.skip
 ";
-    let result = xpx::check_source(source, Path::new("conftest.py"), &rules("test-skip"));
+    let result = xpx::check_source(source, Path::new("test_suite.py"), &rules("test-skip"));
     assert!(result.syntax_error.is_none());
     let spans: Vec<_> = result
         .diagnostics
@@ -1601,6 +1611,19 @@ del m.skip
         .collect();
     assert_eq!(spans, ["pt.mark.skip", "m.skip"]);
     assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+
+    // Conditional skip markers and conftest.py stay quiet.
+    let cond = "import pytest\nif cond:\n    pytestmark = pytest.mark.skip(reason='env')\n";
+    assert!(
+        xpx::check_source(cond, Path::new("test_suite.py"), &rules("test-skip"))
+            .diagnostics
+            .is_empty()
+    );
+    assert!(
+        xpx::check_source(source, Path::new("conftest.py"), &rules("test-skip"))
+            .diagnostics
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1640,34 +1663,15 @@ def test_local(): assert mark.xfail(strict=False) is False
 #[test]
 fn toml_without_tomllib() {
     let rule = "toml-without-tomllib";
-    assert_eq!(
-        fixed(rule, "from tomli import loads\n"),
-        "from tomllib import loads\n"
-    );
-    assert_eq!(
-        fixed(rule, "import tomli as tomllib\n"),
-        "import tomllib as tomllib\n"
-    );
-
     let multiline =
         "from tomli import (\n    load,  # file\n    loads as parse,\n    TOMLDecodeError,\n)\n";
     assert_eq!(marked(rule, multiline), [multiline.trim_end()]);
-    let result = xpx::check_source(multiline, Path::new("example.py"), &rules(rule));
-    assert!(
-        result.diagnostics[0]
-            .fix
-            .as_ref()
-            .unwrap()
-            .applicability()
-            .is_unsafe()
-    );
-    assert_eq!(
-        fixed(rule, multiline),
-        multiline.replacen("tomli", "tomllib", 1)
-    );
 
-    // Unsupported exports, bare imports, submodules, and toml calls are diagnostic-only.
+    // All tomli/toml cases are advice-only (no unsafe autofix).
     for src in [
+        "from tomli import loads\n",
+        "import tomli as tomllib\n",
+        "import os, tomli\n",
         "from tomli import __version__, loads\n",
         "from tomli import __version__ as loads\n",
         "from tomli import load as __version__, missing\n",
@@ -1680,9 +1684,6 @@ fn toml_without_tomllib() {
         let res = xpx::check_source(src, Path::new("example.py"), &rules(rule));
         assert_eq!(res.diagnostics.len(), 1, "{src}");
         assert!(res.diagnostics[0].fix.is_none(), "{src}");
-        if src.starts_with("from tomli") {
-            assert_eq!(marked(rule, src), [src.trim_end()], "{src}");
-        }
     }
 
     // Fallback imports inside try/if and toml.dump/dumps are ignored.
@@ -1700,50 +1701,24 @@ fn toml_without_tomllib() {
 #[test]
 fn strptime_without_fromisoformat() {
     let rule = "strptime-without-fromisoformat";
-    // Variant 0: module-qualified .date()
-    assert_eq!(
-        fixed(
-            rule,
-            "import datetime as dt\n\ndef f(text: str):\n    return dt.datetime.strptime(text, \"%Y-%m-%d\").date()\n"
-        ),
-        "import datetime as dt\n\ndef f(text: str):\n    return dt.date.fromisoformat(text)\n"
-    );
-    // Variant 1: bare datetime with `date` imported from `datetime`
-    assert_eq!(
-        fixed(
-            rule,
-            "from datetime import date, datetime\n\ndef trading_day(text: str) -> date:\n    return datetime.strptime(text, \"%Y-%m-%d\").date()\n"
-        ),
-        "from datetime import date, datetime\n\ndef trading_day(text: str) -> date:\n    return date.fromisoformat(text)\n"
-    );
-    // Variant 2: bare datetime without `date` imported (even with `.date()`!)
-    assert_eq!(
-        fixed(
-            rule,
-            "from datetime import datetime\n\ndef f(text: str):\n    return datetime.strptime(text, \"%Y-%m-%d\").date()\n"
-        ),
-        "from datetime import datetime\n\ndef f(text: str):\n    return datetime.fromisoformat(text).date()\n"
-    );
-    // Variant 2 & 3: full ISO datetime formats with T/space, .%f, %z
-    assert_eq!(
-        fixed(
-            rule,
-            "from datetime import datetime\ndatetime.strptime(s, \"%Y-%m-%dT%H:%M:%S.%f%z\")\n"
-        ),
-        "from datetime import datetime\ndatetime.fromisoformat(s)\n"
-    );
-    assert_eq!(
-        fixed(
-            rule,
-            "import datetime\ndatetime.datetime.strptime(s, \"%Y-%m-%d %H:%M:%S\")\n"
-        ),
-        "import datetime\ndatetime.datetime.fromisoformat(s)\n"
-    );
-    // Non-ISO formats and dynamic format strings are ignored.
+    for src in [
+        "import datetime as dt\n\ndef f(text: str):\n    return dt.datetime.strptime(text, \"%Y-%m-%d\").date()\n",
+        "from datetime import date, datetime\n\ndef trading_day(text: str) -> date:\n    return datetime.strptime(text, \"%Y-%m-%d\").date()\n",
+        "from datetime import datetime\n\ndef f(text: str):\n    return datetime.strptime(text, \"%Y-%m-%d\").date()\n",
+        "from datetime import datetime\nv = datetime.strptime(s, \"%Y-%m-%dT%H:%M:%S.%f%z\")\n",
+        "import datetime\nv = datetime.datetime.strptime(s, \"%Y-%m-%d %H:%M:%S\")\n",
+    ] {
+        let res = xpx::check_source(src, Path::new("example.py"), &rules(rule));
+        assert_eq!(res.diagnostics.len(), 1, "{src}");
+        assert!(res.diagnostics[0].fix.is_none(), "{src}");
+    }
+    // Bare statement validators, unbound datetime, non-ISO formats, and dynamic format strings stay quiet.
     for ok in [
-        "datetime.strptime(text, \"%d-%m-%Y\").date()\n",
-        "datetime.strptime(text, \"%Y/%m/%d\")\n",
-        "datetime.strptime(text, fmt)\n",
+        "from datetime import datetime\ndatetime.strptime(s, \"%Y-%m-%d\")\n",
+        "v = datetime.strptime(text, \"%Y-%m-%d\")\n",
+        "from datetime import datetime\nv = datetime.strptime(text, \"%d-%m-%Y\").date()\n",
+        "from datetime import datetime\nv = datetime.strptime(text, \"%Y/%m/%d\")\n",
+        "from datetime import datetime\nv = datetime.strptime(text, fmt)\n",
     ] {
         assert_eq!(marked(rule, ok), [""; 0], "{ok}");
     }
@@ -1779,33 +1754,7 @@ fn strptime_preserves_comments_in_replacement_ranges() {
         assert!(result.syntax_error.is_none(), "{source}");
         assert_eq!(marked(rule, &source), [expected_span]);
         assert!(result.diagnostics[0].fix.is_none(), "{source}");
-        assert_eq!(apply_fixes(&source, &result.diagnostics, true), (source, 0));
     }
-
-    let source =
-        "from datetime import datetime\nvalue = datetime.strptime(text, \"%Y-%m-%d\")  # outside\n";
-    assert_eq!(
-        fixed(rule, source),
-        "from datetime import datetime\nvalue = datetime.fromisoformat(text)  # outside\n"
-    );
-    for (source, expected) in [
-        (
-            "from datetime import datetime\nvalue = datetime.strptime(text, \"%Y-%m-%d\")#outside\n",
-            "from datetime import datetime\nvalue = datetime.fromisoformat(text)#outside\n",
-        ),
-        (
-            "import datetime as dt\nvalue = dt.datetime.strptime(text, \"%Y-%m-%d\").date()#outside\n",
-            "import datetime as dt\nvalue = dt.date.fromisoformat(text)#outside\n",
-        ),
-    ] {
-        assert_eq!(marked(rule, source).len(), 1);
-        assert_eq!(fixed(rule, source), expected);
-    }
-    let source = "from datetime import datetime\nvalue = datetime.strptime(\"# not a comment\", \"%Y-%m-%d\")\n";
-    assert_eq!(
-        fixed(rule, source),
-        "from datetime import datetime\nvalue = datetime.fromisoformat(\"# not a comment\")\n"
-    );
 }
 
 #[test]
@@ -1838,30 +1787,15 @@ fn unpacked_comprehension() {
 #[test]
 fn setdefault_without_defaultdict() {
     let rule = "setdefault-without-defaultdict";
-    let before = "def by_market(offers: list[Offer]) -> dict[str, list[Offer]]:\n    found: dict[str, list[Offer]] = {}\n    for offer in offers:\n        found.setdefault(offer.market, []).append(offer)\n    return found\n";
-    let out = fixed(rule, before);
-    assert!(
-        out.starts_with("from collections import defaultdict\n"),
-        "{out}"
-    );
-    assert!(
-        out.contains("found: defaultdict[str, list[Offer]] = defaultdict(list)"),
-        "{out}"
-    );
-    assert!(out.contains("found[offer.market].append(offer)"), "{out}");
-
-    // Module-level dict with set() and dict() factories.
-    assert!(
-        fixed(
-            rule,
-            "groups = dict()\ngroups.setdefault(k, set()).add(v)\n"
-        )
-        .contains("groups = defaultdict(set)\ngroups[k].add(v)")
-    );
-    assert!(
-        fixed(rule, "nested = {}\nnested.setdefault(k, {})['x'] = 1\n")
-            .contains("nested = defaultdict(dict)\nnested[k]['x'] = 1")
-    );
+    for src in [
+        "def by_market(offers: list[Offer]) -> dict[str, list[Offer]]:\n    found: dict[str, list[Offer]] = {}\n    for offer in offers:\n        found.setdefault(offer.market, []).append(offer)\n    return found\n",
+        "groups = dict()\ngroups.setdefault(k, set()).add(v)\n",
+        "nested = {}\nnested.setdefault(k, {})['x'] = 1\n",
+    ] {
+        let res = xpx::check_source(src, Path::new("example.py"), &rules(rule));
+        assert_eq!(res.diagnostics.len(), 1, "{src}");
+        assert!(res.diagnostics[0].fix.is_none(), "{src}");
+    }
 
     // Parameters, non-empty dicts, attributes, and non-container defaults are ignored.
     for ok in [
@@ -2074,17 +2008,9 @@ fn audit7a_python_regressions() {
         [""; 0]
     );
     let scoped_date = "from datetime import datetime\n\ndef other():\n    from datetime import date\n    return date\n\ndef parse(text):\n    return datetime.strptime(text, \"%Y-%m-%d\").date()\n";
-    let fixed_scoped = fixed("strptime-without-fromisoformat", scoped_date);
-    assert!(
-        fixed_scoped.contains("return datetime.fromisoformat(text).date()"),
-        "{fixed_scoped}"
-    );
+    check_one_no_fix("strptime-without-fromisoformat", scoped_date);
     let yield_arg = "from datetime import datetime\n\ndef gen():\n    return datetime.strptime((yield text), \"%Y-%m-%d\")\n";
-    let fixed_yield = fixed("strptime-without-fromisoformat", yield_arg);
-    assert!(
-        fixed_yield.contains("datetime.fromisoformat((yield text))"),
-        "{fixed_yield}"
-    );
+    check_one_no_fix("strptime-without-fromisoformat", yield_arg);
 
     // 4. slotted-base-without-slots resolves base lexically and withholds fix on class-variable conflict.
     let nested_shadow = "def helper():\n    class Base:\n        __slots__ = (\"x\",)\n\nclass Base:\n    pass\n\nclass Sub(Base):\n    pass\n";
@@ -2094,14 +2020,9 @@ fn audit7a_python_regressions() {
         "class Base:\n    __slots__ = (\"x\",)\n\nclass Sub(Base):\n    size = 0\n    def __init__(self, size):\n        self.size = size\n",
     );
 
-    // 5. setdefault-without-defaultdict detects inside comprehensions, checks builtin factory, and counts AST calls structurally.
+    // 5. setdefault-without-defaultdict detects inside comprehensions (advice-only).
     let comp_sd = "def f(keys):\n    d = {}\n    return [d.setdefault(k, []) for k in keys]\n";
-    assert_eq!(marked("setdefault-without-defaultdict", comp_sd).len(), 1);
-    assert!(
-        fixed("setdefault-without-defaultdict", comp_sd).contains("d = defaultdict(list)"),
-        "{}",
-        fixed("setdefault-without-defaultdict", comp_sd)
-    );
+    check_one_no_fix("setdefault-without-defaultdict", comp_sd);
     check_one_no_fix(
         "setdefault-without-defaultdict",
         "def f(keys):\n    list = custom_list\n    d = {}\n    d.setdefault(keys[0], [])\n",
@@ -2159,11 +2080,7 @@ fn council_python_import_alias_regressions() {
         Path::new("example.py"),
         &rules("import-alias"),
     );
-    assert_eq!(red_res.diagnostics.len(), 1);
-    assert_eq!(
-        xpx::diagnostic::apply_fixes(redundant_src, &red_res.diagnostics, false).1,
-        1
-    );
+    assert!(red_res.diagnostics.is_empty());
 
     // Unaliasing to a private __name referenced inside a class scope is withheld (Python mangling).
     let mangled_src =

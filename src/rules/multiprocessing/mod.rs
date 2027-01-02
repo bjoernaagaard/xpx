@@ -1,7 +1,6 @@
 pub mod join_before_queue_get;
 pub mod pool_without_main_guard;
 pub mod unmanaged_pool;
-pub mod unused_pool;
 
 pub(crate) use pool_without_main_guard::ModuleCache;
 
@@ -18,7 +17,6 @@ pub const RULES: &[&RuleMeta] = &[
     &join_before_queue_get::RULE,
     &pool_without_main_guard::RULE,
     &unmanaged_pool::RULE,
-    &unused_pool::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[];
 pub const FIX_SAFETY_OVERRIDES: &[(&str, FixSafety, &str)] = &[];
@@ -31,9 +29,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
         return;
     };
     if checker.semantic().binding(binding).is_unused() {
-        if checker.is_rule_enabled(&unused_pool::RULE) {
-            unused_pool::check(checker, stmt, call);
-        }
         return;
     }
     if checker.is_rule_enabled(&join_before_queue_get::RULE) {
