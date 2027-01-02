@@ -479,6 +479,17 @@
       ]
     },
     {
+      "full_id": "python/elementtree-truth-value",
+      "id": "elementtree-truth-value",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/exp-minus-one",
       "id": "exp-minus-one",
       "pack": "python",
