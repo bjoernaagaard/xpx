@@ -10,6 +10,7 @@ pub mod deprecated_without_decorator;
 pub mod dict_str_any;
 pub mod dual_key_fallback;
 pub mod elapsed_without_perf_counter;
+pub mod elementtree_truth_value;
 pub mod error_message_prefix;
 pub mod exp_minus_one;
 pub mod fallback_on_exception;
@@ -49,6 +50,7 @@ pub mod tuple_concat_in_loop;
 pub mod unpacked_comprehension;
 pub mod vague_module_name;
 
+use std::cell::Cell;
 use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
@@ -80,6 +82,7 @@ pub const RULES: &[&RuleMeta] = &[
     &dict_str_any::RULE,
     &dual_key_fallback::RULE,
     &elapsed_without_perf_counter::RULE,
+    &elementtree_truth_value::RULE,
     &error_message_prefix::RULE,
     &exp_minus_one::RULE,
     &fallback_on_exception::RULE,
@@ -207,6 +210,11 @@ pub fn check_module<'a>(checker: &mut Checker<'a>, _module: &'a ModModule) {
 
 #[inline]
 pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if matches!(stmt, Stmt::If(_) | Stmt::While(_) | Stmt::Assert(_))
+        && checker.is_rule_enabled(&elementtree_truth_value::RULE)
+    {
+        elementtree_truth_value::check_stmt(checker, stmt);
+    }
     match stmt {
         Stmt::ClassDef(c) => {
             if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
@@ -339,7 +347,16 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             }
             _ => {}
         },
+        Expr::UnaryOp(unary)
+            if unary.op == UnaryOp::Not
+                && checker.is_rule_enabled(&elementtree_truth_value::RULE) =>
+        {
+            elementtree_truth_value::check(checker, &unary.operand);
+        }
         Expr::If(_) | Expr::BoolOp(_) => {
+            if checker.is_rule_enabled(&elementtree_truth_value::RULE) {
+                elementtree_truth_value::check_branch(checker, expr);
+            }
             if checker.is_rule_enabled(&parameter_alias::RULE) {
                 parameter_alias::check(checker, expr);
             }
@@ -371,6 +388,14 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&any_eq_to_in::RULE)
     {
         any_eq_to_in::check(checker, call);
+    }
+    if let ([arg], []) = (&*call.arguments.args, &*call.arguments.keywords)
+        && (last_identifier(&call.func) == Some("bool")
+            || call.func.is_name_expr() && checker.semantic().seen_module(Modules::BUILTINS))
+        && checker.is_rule_enabled(&elementtree_truth_value::RULE)
+        && is_builtin(checker, &call.func, "bool")
+    {
+        elementtree_truth_value::check(checker, arg);
     }
     if (last_identifier(&call.func) == Some("int")
         || call.func.is_name_expr() && checker.semantic().seen_module(Modules::BUILTINS))
@@ -514,6 +539,9 @@ fn plural(item: &Expr) -> Option<String> {
 }
 
 fn check_comprehension(checker: &mut Checker<'_>, expr: &Expr) {
+    if checker.is_rule_enabled(&elementtree_truth_value::RULE) {
+        elementtree_truth_value::check_comprehension(checker, expr);
+    }
     if checker.is_rule_enabled(&comprehension_among_arguments::RULE) {
         comprehension_among_arguments::check(checker, expr);
     }
@@ -935,6 +963,125 @@ fn sole_binding(checker: &Checker<'_>, expr: &Expr) -> Option<BindingId> {
         && !has_class_scope_name_collision(sem, name)
         && !ambiguous_class_binding(checker, expr))
     .then_some(id)
+}
+
+fn elementtree_member<'a, 'src: 'a>(checker: &Checker<'src>, expr: &'a Expr) -> Option<&'a str> {
+    let qualified = checker.semantic().resolve_qualified_name(expr)?;
+    let ["xml", "etree", "ElementTree" | "cElementTree", member] = qualified.segments() else {
+        return None;
+    };
+    let head = expr_head_name(expr)?;
+    (checker.resolves_unambiguously_to_module(expr, "xml")
+        && !checker
+            .is_shadowed_by_active_type_param(&head.id, checker.eager_head_binding_scope(expr))
+        && !ambiguous_class_binding(checker, expr))
+    .then_some(*member)
+}
+
+fn elementtree_parameter(checker: &Checker<'_>, expr: &Expr) -> bool {
+    let Some(id) = sole_binding(checker, expr) else {
+        return false;
+    };
+    let sem = checker.semantic();
+    let binding = sem.binding(id);
+    let ScopeKind::Function(func) = sem.scopes[binding.scope].kind else {
+        return false;
+    };
+    let Some(annotation) =
+        bound_parameter(&func.parameters, binding).and_then(ParameterWithDefault::annotation)
+    else {
+        return false;
+    };
+    let element = match annotation {
+        Expr::BinOp(op) if op.op == Operator::BitOr && op.right.is_none_literal_expr() => &op.left,
+        Expr::BinOp(op) if op.op == Operator::BitOr && op.left.is_none_literal_expr() => &op.right,
+        _ => annotation,
+    };
+    let Some(parent) = sem.scopes.ancestor_ids(binding.scope).nth(1) else {
+        return false;
+    };
+    checker.with_eval_scope(parent, || {
+        elementtree_member(checker, element) == Some("Element")
+    })
+}
+
+fn default_xml_parser(call: &ExprCall) -> bool {
+    // XMLParser targets can return an arbitrary object from close().
+    lists_every_argument(&call.arguments)
+        && call
+            .arguments
+            .find_argument_value("parser", 1)
+            .is_none_or(Expr::is_none_literal_expr)
+}
+
+#[derive(Clone, Copy)]
+enum XmlOrigin {
+    Element,
+    Tree,
+}
+
+fn is_elementtree_element(checker: &Checker<'_>, expr: &Expr) -> bool {
+    // Bound the entire proof, not just its depth: each assignment may branch again.
+    xml_origin(checker, expr, XmlOrigin::Element, &Cell::new(12))
+}
+
+fn xml_origin(
+    checker: &Checker<'_>,
+    expr: &Expr,
+    expected: XmlOrigin,
+    remaining: &Cell<u8>,
+) -> bool {
+    let Some(next) = remaining.get().checked_sub(1) else {
+        return false;
+    };
+    remaining.set(next);
+    if let Expr::Name(name) = expr {
+        let sem = checker.semantic();
+        let Some(id) = sem.resolve_name(name) else {
+            return false;
+        };
+        let binding = sem.binding(id);
+        return match binding.kind {
+            BindingKind::Argument => {
+                matches!(expected, XmlOrigin::Element) && elementtree_parameter(checker, expr)
+            }
+            BindingKind::Assignment => {
+                !ambiguous_class_binding(checker, expr)
+                    && !sem.scopes[binding.scope].uses_star_imports()
+                    && !checker.is_shadowed_by_active_type_param(&name.id, Some(binding.scope))
+                    && checker.all_assignments_match(expr, |rhs| {
+                        xml_origin(checker, rhs, expected, remaining)
+                    })
+            }
+            _ => false,
+        };
+    }
+    let Expr::Call(call) = expr else { return false };
+    if matches!(expected, XmlOrigin::Element)
+        && let Expr::Attribute(attr) = call.func.as_ref()
+    {
+        match attr.attr.as_str() {
+            "find" => return xml_origin(checker, &attr.value, XmlOrigin::Element, remaining),
+            "getroot" => return xml_origin(checker, &attr.value, XmlOrigin::Tree, remaining),
+            _ => {}
+        }
+    }
+    match (expected, elementtree_member(checker, &call.func)) {
+        (XmlOrigin::Element, Some("Element" | "SubElement")) => true,
+        (XmlOrigin::Element, Some("fromstring" | "XML")) | (XmlOrigin::Tree, Some("parse")) => {
+            default_xml_parser(call)
+        }
+        (XmlOrigin::Tree, Some("ElementTree")) => {
+            // ElementTree also accepts foreign objects with a `tag` and returns them unchanged.
+            let args = &call.arguments;
+            args.find_argument_value("file", 1)
+                .is_some_and(|file| !file.is_none_literal_expr())
+                || args
+                    .find_argument_value("element", 0)
+                    .is_some_and(|root| xml_origin(checker, root, XmlOrigin::Element, remaining))
+        }
+        _ => false,
+    }
 }
 
 fn range_iter<'a>(checker: &Checker<'a>, binding: &Binding<'a>) -> Option<&'a Expr> {

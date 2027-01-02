@@ -25,6 +25,146 @@ fn fixed(rule: &str, source: &str) -> String {
 }
 
 #[test]
+fn elementtree_truth_value_reports_the_tested_element_without_an_edit() {
+    let rule = "elementtree-truth-value";
+    let source = "\
+import xml.etree.ElementTree as ET
+from xml.etree.cElementTree import Element as Node, XML as read
+from builtins import bool as truth
+
+def inspect(text, parent: ET.Element, child: Node | None):
+    tree = ET.parse('items.xml')
+    root = tree.getroot()
+    item = root.find('item')
+    if item: pass
+    elif parent: pass
+    while child: break
+    assert ET.ElementTree(parent).getroot()
+    present = truth(read(text))
+    missing = not ET.SubElement(parent, 'tag')
+    return 'yes' if Node('tag') else 'no'
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "item",
+            "parent",
+            "child",
+            "ET.ElementTree(parent).getroot()",
+            "read(text)",
+            "ET.SubElement(parent, 'tag')",
+            "Node('tag')"
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()
+        && d.message.contains("is not None")
+        && d.message.contains("len(...)")
+        && d.message.contains("DeprecationWarning")));
+}
+
+#[test]
+fn elementtree_truth_value_distinguishes_short_circuit_tests_from_returned_values() {
+    let source = "\
+from xml.etree import ElementTree as ET
+
+def select(a: ET.Element, b: ET.Element, c: ET.Element, flag):
+    if flag or (a and b): pass
+    chosen = flag and (a or c)
+    other = (flag and b) or c
+    return bool(flag and c), not (flag or c)
+";
+    let mut hits = marked("elementtree-truth-value", source);
+    hits.sort_unstable();
+    assert_eq!(hits, ["a", "a", "b", "b", "c", "c"]);
+}
+
+#[test]
+fn elementtree_truth_value_checks_filters_in_the_comprehension_scope() {
+    let source = "\
+import xml.etree.ElementTree as ET
+
+def filters(items, parent: ET.Element):
+    node = ET.Element('item')
+    yield [x for x in items if node]
+    yield {x for x in items if parent.find(x)}
+    yield {x: node for x in items if x and parent}
+    yield (x for x in items if ET.parse(x).getroot())
+    yield [node for node in items if node]
+    yield [x for x in items for parent in x if parent.find('unproven')]
+";
+    assert_eq!(
+        marked("elementtree-truth-value", source),
+        ["node", "parent.find(x)", "parent", "ET.parse(x).getroot()"]
+    );
+}
+
+#[test]
+fn elementtree_truth_value_requires_consistent_origins() {
+    let source = "\
+import xml.etree.ElementTree as ET
+from defusedxml import ElementTree as safe
+from lxml import etree
+
+def lookup(text, other, flag, bool, parser, mixed: ET.Element | str):
+    root = ET.fromstring(text)
+    if flag:
+        node = root.find('a')
+        candidate = ET.XML(text)
+    else:
+        node = root.find('b')
+        candidate = other
+    if node: pass
+    if candidate or candidate.find('a'): pass
+    if other.find('a') or text.find('a') or mixed: pass
+    if root is None or root is not None or len(root) or root.text: pass
+    if root.findtext('a') or root.findall('a') or bool(root): pass
+    if safe.fromstring(text) or etree.XML(text).find('a'): pass
+    if ET.fromstring(text, parser) or ET.XML(text, parser=parser): pass
+    if ET.parse(text, parser).getroot() or other.getroot(): pass
+    if ET.ElementTree(root) or ET.parse(text): pass
+    foreign = etree.Element('item')
+    if ET.ElementTree(foreign).getroot() or ET.ElementTree().getroot(): pass
+    return flag and node
+
+def shadow(ET, item: ET.Element):
+    item = 'text'
+    if item or ET.Element('tag'): pass
+";
+    assert_eq!(marked("elementtree-truth-value", source), ["node"]);
+}
+
+#[test]
+fn elementtree_truth_value_follows_only_stdlib_roots_and_unambiguous_imports() {
+    let source = "\
+import xml.etree.ElementTree as ET
+from xml.etree import cElementTree as legacy
+
+def load(path):
+    tree = legacy.ElementTree(file=path)
+    if tree.getroot(): pass
+    root = ET.Element('item')
+    if ET.ElementTree(element=root).getroot().find('child'): pass
+    node = root.find('child')
+    node = node.find('grandchild')
+    if node: pass
+
+def other():
+    from xml.etree import ElementTree as api
+    if alternate:
+        from lxml import etree as api
+    if api.fromstring(text): pass
+";
+    assert_eq!(
+        marked("elementtree-truth-value", source),
+        [
+            "tree.getroot()",
+            "ET.ElementTree(element=root).getroot().find('child')"
+        ]
+    );
+}
+
+#[test]
 fn int_math_sqrt_reports_the_conversion_without_editing_the_root() {
     let rule = "int-math-sqrt";
     let source = "\
