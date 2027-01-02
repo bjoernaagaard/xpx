@@ -1,6 +1,6 @@
 use ruff_python_ast::{Arguments, Expr, ExprCall, Stmt};
 use ruff_python_semantic::{Binding, BindingKind};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextSize};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
@@ -109,43 +109,105 @@ fn reused_without_rewind(
     let mut reused = false;
     for id in binding.references() {
         let reference = sem.reference(id);
-        if reference.scope_id() != sem.scope_id || !reference.is_load() {
+        let Some(node) = reference.expression_id().filter(|_| reference.is_load()) else {
+            continue;
+        };
+        let local = reference.scope_id() == sem.scope_id;
+        let in_next = local && next.range().contains_range(reference.range());
+        let mut parents = sem.expressions(node).skip(1);
+        if let Some(Expr::Call(call)) = parents.next() {
+            // A writer may take the buffer directly, e.g. block.dump(file=buf).
+            reused |= in_next
+                && call.func.range() != reference.range()
+                && is_possible_writer(checker, next, call);
             continue;
         }
-        let method = reference
-            .expression_id()
-            .and_then(|node| sem.expressions(node).nth(2))
-            .and_then(method_call)
-            .filter(|(attr, _)| attr.value.range() == reference.range())
-            .map(|(attr, args)| (attr.attr.as_str(), args));
-        let before = reference.start() < truncate.start();
-        let in_next = next.range().contains_range(reference.range());
-        match method {
-            // A positive absolute offset advances the cursor. Other seeks may rewind it.
-            Some(("seek", args)) if before && seeks_forward(args) => advanced = true,
-            Some(("seek", _)) => return false,
-            Some(("write" | "writelines", args))
-                if args.args.first().is_some_and(could_be_nonempty) =>
-            {
-                advanced |= before;
-                reused |= in_next;
-            }
-            Some(("read" | "readline" | "read1", args))
-                if before
-                    && !matches!(args.args.first(), Some(size) if super::integer(size, 0)) =>
-            {
-                advanced |= has_initial_data(ctor);
-            }
-            Some(("readlines", _)) if before => advanced |= has_initial_data(ctor),
-            // The buffer can also be passed to another writer, e.g. block.dump(file=buf).
-            None if in_next && !matches!(next, Stmt::Raise(_) | Stmt::Return(_)) => reused = true,
-            _ => {}
+        let Some((attr, args)) = parents.next().and_then(method_call) else {
+            continue;
+        };
+        if attr.value.range() != reference.range() {
+            continue;
+        }
+        let method = attr.attr.as_str();
+        // A nested helper may rewind this buffer, but its writes need not execute.
+        if method == "seek"
+            && (!local || reference.start() >= truncate.start() || !seeks_forward(args))
+        {
+            return false;
+        }
+        if !local {
+            continue;
+        }
+        let writes = writes_data(method, args);
+        reused |= in_next && writes;
+        if !advanced
+            && reference.start() < truncate.start()
+            && (writes || method == "seek" || reads_data(method, args, ctor))
+        {
+            advanced = !in_sibling_branch(checker, reference.start());
         }
     }
     advanced && reused
 }
 
+fn is_possible_writer(checker: &Checker<'_>, next: &Stmt, call: &ExprCall) -> bool {
+    !matches!(next, Stmt::Assert(_) | Stmt::Raise(_) | Stmt::Return(_))
+        && !matches!(
+            checker.semantic().resolve_builtin_symbol(&call.func),
+            Some(
+                "isinstance"
+                    | "type"
+                    | "id"
+                    | "repr"
+                    | "str"
+                    | "bool"
+                    | "getattr"
+                    | "hasattr"
+                    | "len"
+            )
+        )
+}
+
+fn in_sibling_branch(checker: &Checker<'_>, pos: TextSize) -> bool {
+    let sem = checker.semantic();
+    let truncate = sem.current_statement().start();
+    // Only the innermost statement containing both uses can separate them.
+    // Tests and guards can execute even if their branch bodies are skipped.
+    let earlier_body = |body: &[Stmt]| {
+        body.first().is_some_and(|s| s.start() <= pos)
+            && body
+                .last()
+                .is_some_and(|s| pos < s.end() && s.end() <= truncate)
+    };
+    match sem.current_statements().find(|stmt| stmt.start() <= pos) {
+        Some(Stmt::If(stmt)) => {
+            let clauses = &stmt.elif_else_clauses;
+            earlier_body(&stmt.body)
+                || clauses
+                    .get(clauses.partition_point(|c| c.end() <= pos))
+                    .is_some_and(|c| earlier_body(&c.body))
+        }
+        Some(Stmt::Match(stmt)) => stmt
+            .cases
+            .get(stmt.cases.partition_point(|c| c.end() <= pos))
+            .is_some_and(|c| earlier_body(&c.body)),
+        Some(Stmt::Try(stmt)) => {
+            // Handlers exclude `else` and each other (except for `except*`), but not `finally`.
+            let handlers = &stmt.handlers;
+            handlers
+                .get(handlers.partition_point(|h| h.end() <= pos))
+                .is_some_and(|h| h.start() <= pos && h.end() <= truncate)
+                && stmt.finalbody.first().is_none_or(|s| truncate < s.start())
+                && (!stmt.is_star || stmt.orelse.first().is_some_and(|s| s.start() <= truncate))
+        }
+        _ => false,
+    }
+}
+
 fn seeks_forward(args: &Arguments) -> bool {
+    if !args.keywords.is_empty() {
+        return false;
+    }
     match args.args.as_ref() {
         [offset] => matches!(int_value(offset), Some(1..)),
         [offset, whence] => super::integer(whence, 0) && matches!(int_value(offset), Some(1..)),
@@ -153,11 +215,29 @@ fn seeks_forward(args: &Arguments) -> bool {
     }
 }
 
-fn has_initial_data(ctor: &ExprCall) -> bool {
-    ctor.arguments
-        .find_argument_value("initial_value", 0)
-        .or_else(|| crate::rules::keyword_value(ctor, "initial_bytes"))
-        .is_some_and(could_be_nonempty)
+fn writes_data(method: &str, args: &Arguments) -> bool {
+    match (method, args.args.first()) {
+        ("writelines", Some(Expr::List(lines))) => lines.elts.iter().any(could_be_nonempty),
+        ("writelines", Some(Expr::Tuple(lines))) => lines.elts.iter().any(could_be_nonempty),
+        ("write" | "writelines", Some(value)) => could_be_nonempty(value),
+        _ => false,
+    }
+}
+
+fn reads_data(method: &str, args: &Arguments, ctor: &ExprCall) -> bool {
+    let reads = match method {
+        "read" | "readline" | "read1" => {
+            !matches!(args.args.first(), Some(size) if super::integer(size, 0))
+        }
+        "readlines" => true,
+        _ => false,
+    };
+    reads
+        && ctor
+            .arguments
+            .find_argument_value("initial_value", 0)
+            .or_else(|| crate::rules::keyword_value(ctor, "initial_bytes"))
+            .is_some_and(could_be_nonempty)
 }
 
 fn could_be_nonempty(expr: &Expr) -> bool {
@@ -165,8 +245,6 @@ fn could_be_nonempty(expr: &Expr) -> bool {
         Expr::NoneLiteral(_) => false,
         Expr::StringLiteral(s) => !s.value.is_empty(),
         Expr::BytesLiteral(b) => !b.value.is_empty(),
-        Expr::List(l) => !l.elts.is_empty(),
-        Expr::Tuple(t) => !t.elts.is_empty(),
         _ => true,
     }
 }

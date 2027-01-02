@@ -93,6 +93,8 @@ for block in blocks:
 empty = io.BytesIO()
 empty.read()
 empty.write(b'')
+empty.writelines([b'', b''])
+empty.writelines((b'',))
 empty.truncate(0)
 empty.write(b'x')
 
@@ -149,6 +151,126 @@ text.write('x')
         marked("memory-stream-truncate-without-seek", source),
         [] as [&str; 0]
     );
+}
+
+#[test]
+fn memory_stream_truncate_ignores_inspections_in_loops() {
+    for next in [
+        "assert not buf.closed",
+        "if buf.closed: break",
+        "if buf: pass",
+        "assert isinstance(buf, io.StringIO)",
+        "assert valid(buf)",
+        "x = buf is not None",
+        "x = isinstance(buf, io.StringIO)",
+        "x = id(buf)",
+        "x = str(buf)",
+        "x = bool(buf)",
+        "x = getattr(buf, 'closed')",
+        "x = len(buf)",
+        "cleanup.append(buf.close)",
+        "t = type(buf)",
+        "if hasattr(buf, 'write'): break",
+        "description = builtins.repr(buf)",
+        "buf()",
+    ] {
+        let source = format!(
+            "import builtins, io\nbuf = io.StringIO()\nfor _ in range(3):\n    buf.truncate(0)\n    {next}\n"
+        );
+        assert!(
+            marked("memory-stream-truncate-without-seek", &source).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn memory_stream_truncate_ignores_advancement_in_exclusive_branches() {
+    let source = "
+import io
+first = io.StringIO('header')
+if keep:
+    first.write(extra)
+else:
+    first.truncate(0)
+    first.write(replacement)
+
+second = io.BytesIO(b'abc')
+if skip:
+    pass
+elif read:
+    second.read()
+elif replace:
+    if ready:
+        second.truncate(0)
+        second.write(data)
+
+third = io.StringIO()
+match mode:
+    case 'skip': third.seek(3)
+    case 'replace':
+        third.truncate(0)
+        third.write(data)
+
+fourth = io.BytesIO()
+try:
+    data = load()
+except ValueError:
+    fourth.write(b'error')
+except KeyError:
+    fourth.truncate(0)
+    fourth.write(b'missing')
+else:
+    fourth.truncate(0)
+    fourth.write(data)
+";
+    assert_eq!(
+        marked("memory-stream-truncate-without-seek", source),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+fn memory_stream_truncate_keeps_reachable_writes() {
+    let source = "
+import io
+buf = io.StringIO()
+if keep:
+    buf.write('first')
+if clear:
+    buf.truncate(0)
+    serialize(buf)
+
+out = io.StringIO()
+try:
+    out.write('first')
+except ValueError:
+    pass
+else:
+    out.truncate(0)
+    out.write('second')
+";
+    assert_eq!(
+        marked("memory-stream-truncate-without-seek", source),
+        ["buf.truncate(0)", "out.truncate(0)"]
+    );
+}
+
+#[test]
+fn memory_stream_truncate_respects_rewinds_in_nested_scopes() {
+    for rewind in [
+        "def reset(): buf.seek(0)\n    reset()",
+        "reset = lambda: buf.seek(0)\n    reset()",
+        "[buf.seek(0) for _ in range(1)]",
+    ] {
+        let source = format!(
+            "import io\ndef render():\n    buf = io.StringIO()\n    buf.write('a')\n    {rewind}\n    buf.truncate(0)\n    buf.write('b')\n"
+        );
+        assert!(
+            marked("memory-stream-truncate-without-seek", &source).is_empty(),
+            "{source}"
+        );
+    }
 }
 
 #[test]
