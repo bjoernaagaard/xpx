@@ -4,18 +4,55 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-02
+
+### Added
+
+- 33 new rules across 6 new library packs (`dagster`, `fastapi`, `httpx`, `pyarrow`, `pydantic`, `pytest`) and `python`, bringing the catalog to **674 domain rules across 54 active packs** plus 2 inline suppression checks (676 total, after retiring 4 rules) (#120, #138, #140):
+  - `dagster` (new pack): `dagster/asset-context-isinstance-op-context`, `dagster/deprecated-asset-selection-method`, `dagster/deprecated-compute-kind`, `dagster/env-var-in-configurable-resource`, `dagster/superseded-freshness-api`.
+  - `fastapi` (new pack): `fastapi/json-response-jsonable-encoder`, `fastapi/lifespan-overrides-event-handlers`.
+  - `httpx` (new pack): `httpx/client-in-loop`, `httpx/deprecated-verify-str`, `httpx/ignored-transport-options`, `httpx/incomplete-timeout-config`, `httpx/invalid-mount-key`.
+  - `pyarrow` (new pack): `pyarrow/concat-in-loop`, `pyarrow/parquet-null-comparison-filter`, `pyarrow/read-parquet-all-columns`.
+  - `pydantic` (new pack): `pydantic/after-validator-classmethod`, `pydantic/default-factory-later-field`.
+  - `pytest` (new pack): `pytest/wide-scope-instance-fixture` (plus 3 test rules moved from `python`, below).
+  - `python`: `python/annotations-name-in-body`, `python/comparison-dunder-truth-test`, `python/context-decorator-on-deferred-function`, `python/counter-fromkeys`, `python/elementtree-truth-value`, `python/exception-only-last-line`, `python/gzip-fileobj-without-mode`, `python/instance-annotations-access`, `python/json-unknown-keyword`, `python/memory-stream-truncate-without-seek`, `python/parenthesized-string-membership`, `python/regex-flag-as-position`, `python/strptime-day-without-year`, `python/strptime-format-flag`, `python/userdict-popitem-bypasses-override`.
+- Target Python version configuration via `target-version` in `[tool.xpx]` (falling back to `[tool.ruff] target-version`, `[project] requires-python` lower bound, and `PythonVersion::latest()`), wired into `SemanticModel` and version-aware rules (#136).
+- Enforced `cargo-deny` dependency bans (`deny.toml`) and an unconditional 12 MiB stripped release binary size gate in CI (#99).
+
 ### Changed
 
-- **Breaking:** moved four third-party rules out of the always-active `python` pack. Update full IDs in `select`, `ignore`, `per-file-ignores` and inline suppressions; short names are unchanged. Selecting or ignoring `python` no longer covers these rules.
+- **Breaking:** moved four third-party rules out of the always-active `python` pack into import-gated library packs. Update full IDs in `select`, `ignore`, `per-file-ignores`, and inline suppressions; short names are unchanged. Selecting or ignoring `python` no longer covers these rules (#139):
   - `python/test-rerun` is now `pytest/test-rerun`.
   - `python/test-skip` is now `pytest/test-skip`.
   - `python/test-suppressed-health-check` is now `pytest/test-suppressed-health-check`.
   - `python/optional-numpy-scalar` is now `numpy/optional-numpy-scalar`.
-- The `pytest` pack now activates on `pytest`, `unittest`, `flaky` or `hypothesis` imports. `test-skip` and `optional-numpy-scalar` no longer match names that the file never imports.
+- The `pytest` pack now activates on `pytest`, `unittest`, `flaky`, or `hypothesis` imports; `pytest/test-skip` and `numpy/optional-numpy-scalar` no longer match names that the file never imports, and `numpy/optional-numpy-scalar` preserves original expression source text in autofixes (#139).
+- Extended `python/sqlite-connect-keyword-arguments` to cover `sqlite3.Connection` and `sqlite3.dbapi2.{connect,Connection}` (#137).
+- Dropped risky unsafe autofixes across six `python` rules (`python/hasattr-probe`, `python/deprecated-without-decorator`, `python/toml-without-tomllib`, `python/strptime-without-fromisoformat`, `python/counting-loop-without-counter`, `python/setdefault-without-defaultdict`) and scoped `python/setdefault-without-defaultdict` loop phrasing to loops (#137).
 
 ### Removed
 
-- **Breaking:** retired `python/orjson-loads-decoded`, which had no hits in about 329,000 local Python files.
+- **Breaking:** retired 4 low-signal or unsafe rules (#136, #137, #139):
+  - `python/fraction-to-float` (#136).
+  - `python/record-without-namedtuple` (#136).
+  - `multiprocessing/unused-pool` (#137).
+  - `python/orjson-loads-decoded` (#139).
+
+### Fixed
+
+- Tightened existing `python` and `pytest` rules and autofixes to eliminate false positives (#136, #137):
+  - `python/import-alias`: removed the redundant `X as X` branch (owned by Ruff `PLC0414`), preserving explicit re-exports under `mypy --strict` (#119, #137).
+  - `python/comprehension-merges-dicts`: stopped flagging `[factory(**row) for row in rows]` keyword forwarding as dict merging (#136).
+  - `python/comprehension-multi-line` & `python/unpacked-comprehension`: withheld `out[k] = v` dict-expansion autofixes when both key and value are non-atomic expressions (#136).
+  - `python/comprehension-two-fors`: restricted PEP 798 `[*xs for xs in lists]` advice to simple unfiltered list flattening and adapted wording to `target-version` (#136).
+  - `python/hasattr-probe`: removed the noisy probe branch (#137).
+  - `python/deprecated-without-decorator`: checked only positional slot 1 / `category=` for proven builtin `DeprecationWarning`/`PendingDeprecationWarning` and skipped early-return, `__getattr__`, `stacklevel >= 3`, and non-literal messages (#137).
+  - `python/fallback-on-exception`: recognized standard logging (`_logger`, `self.logger`, `LOGGER`, `getLogger(...)`), `warnings.warn`, `traceback.*`, and `sys.exc_info`/`sys.exception` (#137).
+  - `python/json-without-type`: stopped flagging concrete typed returns (`-> float`, `-> list[Quote]`, imported `TypedDict`) (#137).
+  - `python/list-wrapped-dict-view`: silenced proven `sqlite3.Row` receivers (#137).
+  - `python/strptime-without-fromisoformat`: skipped bare expression-statement validators and removed the unbound-`datetime` fallback (#137).
+  - `python/counting-loop-without-counter`: excluded `async for` and non-adjacent dicts (#137).
+  - `pytest/test-skip` (formerly `python/test-skip`): skipped conditional non-decorator markers and `conftest.py` (#137).
 
 ## [0.8.0] - 2027-01-01
 
@@ -206,7 +243,9 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 - `feature-engineering` (3 rules) and `time-series` (5 rules) workflow packs remain empty stubs pending a decision on import gating.
 - `python/source-derived-name` requires project-level `[tool.xpd.references]` configuration and remains unregistered in `0.1.0`.
 
-[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/bjoernaagaard/xpx/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/bjoernaagaard/xpx/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/bjoernaagaard/xpx/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/bjoernaagaard/xpx/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/bjoernaagaard/xpx/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/bjoernaagaard/xpx/compare/v0.4.0...v0.5.0
