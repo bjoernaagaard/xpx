@@ -490,6 +490,17 @@
       ]
     },
     {
+      "full_id": "python/counter-fromkeys",
+      "id": "counter-fromkeys",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/elementtree-truth-value",
       "id": "elementtree-truth-value",
       "pack": "python",
@@ -545,10 +556,32 @@
       ]
     },
     {
+      "full_id": "python/instance-annotations-access",
+      "id": "instance-annotations-access",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/int-math-sqrt",
       "id": "int-math-sqrt",
       "pack": "python",
       "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
+      "full_id": "python/json-unknown-keyword",
+      "id": "json-unknown-keyword",
+      "pack": "python",
+      "severity": "error",
       "variants": [
         {
           "fix_safety": null

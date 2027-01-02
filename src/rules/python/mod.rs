@@ -8,6 +8,7 @@ pub mod comprehension_merges_dicts;
 pub mod comprehension_multi_line;
 pub mod comprehension_two_fors;
 pub mod context_decorator_on_deferred_function;
+pub mod counter_fromkeys;
 pub mod counting_loop_without_counter;
 pub mod deprecated_without_decorator;
 pub mod dict_str_any;
@@ -26,8 +27,10 @@ pub mod hasattr_probe;
 pub mod id_without_newtype;
 pub mod import_alias;
 pub mod import_side_effect;
+pub mod instance_annotations_access;
 pub mod int_math_sqrt;
 pub mod interpolated_key;
+pub mod json_unknown_keyword;
 pub mod json_without_type;
 pub mod list_slice_on_iterator;
 pub mod list_wrapped_dict_view;
@@ -60,10 +63,11 @@ use std::cell::Cell;
 use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::Truthiness;
+use ruff_python_ast::helpers::{Truthiness, any_over_expr, extract_handled_exceptions};
+use ruff_python_ast::stmt_if::if_elif_branches;
 use ruff_python_ast::{
-    Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator, ParameterWithDefault,
-    Parameters, Stmt, StmtFor, UnaryOp,
+    BoolOp, CmpOp, Comprehension, ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule,
+    Operator, ParameterWithDefault, Parameters, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::{Binding, BindingId, BindingKind, Modules, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
@@ -72,8 +76,8 @@ use crate::checker::{Checker, expr_head_name};
 use crate::edits::{has_class_scope_name_collision, is_unconditional_in_scope};
 use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::{
-    ambiguous_class_binding, current_suite, is_integer_literal, is_unshadowed_builtin,
-    last_identifier, lists_every_argument,
+    ambiguous_class_binding, current_suite, enclosing_suite, int_value, is_integer_literal,
+    is_unshadowed_builtin, last_identifier, lists_every_argument, previous_siblings,
 };
 
 pub const RULES: &[&RuleMeta] = &[
@@ -87,6 +91,7 @@ pub const RULES: &[&RuleMeta] = &[
     &comprehension_multi_line::RULE,
     &comprehension_two_fors::RULE,
     &context_decorator_on_deferred_function::RULE,
+    &counter_fromkeys::RULE,
     &counting_loop_without_counter::RULE,
     &deprecated_without_decorator::RULE,
     &dict_str_any::RULE,
@@ -105,8 +110,10 @@ pub const RULES: &[&RuleMeta] = &[
     &id_without_newtype::RULE,
     &import_alias::RULE,
     &import_side_effect::RULE,
+    &instance_annotations_access::RULE,
     &int_math_sqrt::RULE,
     &interpolated_key::RULE,
+    &json_unknown_keyword::RULE,
     &json_without_type::RULE,
     &list_slice_on_iterator::RULE,
     &list_wrapped_dict_view::RULE,
@@ -479,6 +486,21 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if matches!(call.arguments.args.as_ref(), [Expr::Name(n), Expr::StringLiteral(_), ..] if n.id == "self")
+        && checker.is_rule_enabled(&instance_annotations_access::RULE)
+    {
+        instance_annotations_access::check_call(checker, call);
+    }
+    if !call.arguments.keywords.is_empty()
+        && (call.func.is_name_expr()
+            || matches!(
+                last_identifier(&call.func),
+                Some("load" | "loads" | "dump" | "dumps")
+            ))
+        && checker.is_rule_enabled(&json_unknown_keyword::RULE)
+    {
+        json_unknown_keyword::check(checker, call);
+    }
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
             if checker.is_rule_enabled(&json_without_type::RULE) {
@@ -523,6 +545,12 @@ fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
             userdict_popitem_bypasses_override::check_call(checker, call, a);
         }
         Expr::Attribute(a)
+            if a.attr.as_str() == "fromkeys"
+                && checker.is_rule_enabled(&counter_fromkeys::RULE) =>
+        {
+            counter_fromkeys::check(checker, call, a);
+        }
+        Expr::Attribute(a)
             if a.attr.as_str() == "get"
                 && checker.is_rule_enabled(&annotations_name_in_body::RULE) =>
         {
@@ -546,6 +574,13 @@ fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 
 #[inline]
 pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
+    if attr.attr.as_str() == "__annotations__"
+        && attr.ctx.is_load()
+        && let Expr::Name(receiver) = attr.value.as_ref()
+        && checker.is_rule_enabled(&instance_annotations_access::RULE)
+    {
+        instance_annotations_access::check(checker, receiver, attr.range(), None);
+    }
     if attr.attr.as_str() == "name"
         && checker.is_rule_enabled(&temporary_directory_discarded_owner::RULE)
     {
@@ -1231,4 +1266,238 @@ fn strptime_directives(fmt: &str) -> impl Iterator<Item = StrptimeDirective<'_>>
         }
         None
     })
+}
+
+fn in_try_body(checker: &Checker<'_>, range: TextRange, error: &str) -> bool {
+    let sem = checker.semantic();
+    let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains_range(range));
+    // A handler surrounding a definition does not protect its deferred body.
+    if sem.current_expressions().any(|e| match e {
+        Expr::Lambda(l) => l.body.range().contains_range(range),
+        Expr::Generator(g) => g
+            .generators
+            .first()
+            .is_some_and(|c| !c.iter.range().contains_range(range)),
+        _ => false,
+    }) {
+        return false;
+    }
+    sem.current_statements()
+        .take_while(|stmt| !matches!(stmt, Stmt::FunctionDef(f) if contains(&f.body)))
+        .any(|stmt| {
+            let Stmt::Try(t) = stmt else { return false };
+            contains(&t.body)
+                && extract_handled_exceptions(&t.handlers)
+                    .into_iter()
+                    .any(|ty| is_builtin(checker, ty, error))
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VersionGuard {
+    // Class/module body reads opt out of any version-dependent branch.
+    Any,
+    Before314,
+    From315,
+}
+
+fn version_guarded(checker: &Checker<'_>, range: TextRange, guard: VersionGuard) -> bool {
+    let sem = checker.semantic();
+    let test = |expr: &Expr, truth| guard.matches(checker, expr, truth);
+    let filtered = |generators: &[Comprehension]| {
+        generators
+            .iter()
+            .take_while(|g| !g.iter.range().contains_range(range))
+            .flat_map(|g| &g.ifs)
+            .take_while(|e| !e.range().contains_range(range))
+            .any(|e| test(e, true))
+    };
+    if sem.current_expressions().any(|e| match e {
+        Expr::If(i) if !i.test.range().contains_range(range) => {
+            test(&i.test, i.body.range().contains_range(range))
+        }
+        Expr::BoolOp(op) => op
+            .values
+            .iter()
+            .take_while(|v| v.end() <= range.start())
+            .any(|v| test(v, op.op == BoolOp::And)),
+        Expr::ListComp(c) => filtered(&c.generators),
+        Expr::SetComp(c) => filtered(&c.generators),
+        Expr::Generator(c) => filtered(&c.generators),
+        Expr::DictComp(c) => filtered(&c.generators),
+        _ => false,
+    }) {
+        return true;
+    }
+    let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains_range(range));
+    if sem.current_statements().any(|stmt| {
+        checker.with_eval_scope(checker.guard_scope(stmt), || match stmt {
+            // Reaching a later clause implies every earlier test failed.
+            Stmt::If(branch) => if_elif_branches(branch)
+                .take_while(|arm| arm.test.end() <= range.start())
+                .any(|arm| test(arm.test, contains(arm.body))),
+            Stmt::While(w) if !w.test.range().contains_range(range) => {
+                test(&w.test, contains(&w.body))
+            }
+            Stmt::Match(m) => {
+                (guard == VersionGuard::Any
+                    && !m.subject.range().contains_range(range)
+                    && test(&m.subject, true))
+                    || m.cases.iter().any(|case| {
+                        contains(&case.body) && case.guard.as_deref().is_some_and(|e| test(e, true))
+                    })
+            }
+            _ => false,
+        })
+    }) {
+        return true;
+    }
+    // A closure cannot be created if its enclosing function already exited.
+    guard != VersionGuard::Any
+        && sem.current_statement_ids().any(|id| {
+            let Some(suite) = enclosing_suite(checker, sem.statement(id), sem.parent_statement(id))
+            else {
+                return false;
+            };
+            previous_siblings(&suite).iter().any(|stmt| {
+                let Stmt::If(branch) = stmt else { return false };
+                checker.with_eval_scope(checker.guard_scope(stmt), || {
+                    guard.after_branch(checker, branch)
+                })
+            })
+        })
+}
+
+fn exits(body: &[Stmt]) -> bool {
+    match body.last() {
+        Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_)) => true,
+        Some(Stmt::With(w)) => exits(&w.body),
+        Some(Stmt::If(i)) => {
+            i.elif_else_clauses.last().is_some_and(|c| c.test.is_none())
+                && exits(&i.body)
+                && i.elif_else_clauses.iter().all(|c| exits(&c.body))
+        }
+        Some(Stmt::Try(t)) => {
+            exits(&t.finalbody)
+                || ((exits(&t.body) || exits(&t.orelse))
+                    && t.handlers
+                        .iter()
+                        .all(|ExceptHandler::ExceptHandler(h)| exits(&h.body)))
+        }
+        _ => false,
+    }
+}
+
+impl VersionGuard {
+    fn after_branch(self, checker: &Checker<'_>, branch: &ruff_python_ast::StmtIf) -> bool {
+        for arm in if_elif_branches(branch) {
+            // Every path that can fall through must be safe, not just the final elif.
+            if exits(arm.body) {
+                if self.matches(checker, arm.test, false) {
+                    return true;
+                }
+            } else if !self.matches(checker, arm.test, true) {
+                return false;
+            }
+        }
+        branch
+            .elif_else_clauses
+            .last()
+            .is_some_and(|c| c.test.is_none() && exits(&c.body))
+    }
+
+    fn matches(self, checker: &Checker<'_>, expr: &Expr, truth: bool) -> bool {
+        let version = |e: &Expr| is_version_info(checker, e);
+        let mentions_version = |e: &Expr| {
+            any_over_expr(e, |sub| {
+                version(sub)
+                    || checker.all_assignments_match(sub, |rhs| any_over_expr(rhs, version))
+            })
+        };
+        if self == Self::Any {
+            return mentions_version(expr);
+        }
+        let comparison = |e: &Expr| {
+            self.comparison(checker, e, truth)
+                .unwrap_or_else(|| mentions_version(e))
+        };
+        match expr {
+            Expr::BoolOp(op) => {
+                truth == (op.op == BoolOp::And)
+                    && op.values.iter().any(|v| self.matches(checker, v, truth))
+            }
+            Expr::UnaryOp(op) if op.op == UnaryOp::Not => {
+                self.matches(checker, &op.operand, !truth)
+            }
+            Expr::Name(_) => {
+                checker.all_assignments_match(expr, |rhs| !rhs.is_bool_op_expr() && comparison(rhs))
+            }
+            _ => comparison(expr),
+        }
+    }
+
+    // None means an unfamiliar test, not a decoded comparison in the wrong direction.
+    fn comparison(self, checker: &Checker<'_>, expr: &Expr, truth: bool) -> Option<bool> {
+        let (left, op, right) = expr.as_compare_expr()?.as_single()?;
+        let op = if truth { *op } else { op.negate() };
+        let (version, tuple, reversed) = match (left, right) {
+            (v, Expr::Tuple(t)) => (v, t, false),
+            (Expr::Tuple(t), v) => (v, t, true),
+            _ => return None,
+        };
+        let width = version_width(checker, version)?;
+        let [major, minor, rest @ ..] = tuple.elts.as_slice() else {
+            return None;
+        };
+        let (major, minor) = (int_value(major)?, int_value(minor)?);
+        let increasing = (self == Self::From315) != reversed;
+        if !matches!(
+            (op, increasing),
+            (CmpOp::Gt | CmpOp::GtE, true) | (CmpOp::Lt | CmpOp::LtE, false) | (CmpOp::Eq, _)
+        ) {
+            return Some(false);
+        }
+        let strict = matches!(op, CmpOp::Gt | CmpOp::Lt);
+        // A full version exceeds its (major, minor) prefix, unlike [:2].
+        Some(match self {
+            Self::From315 => {
+                (major, minor) >= (3, 15) || (strict && width == 2 && (major, minor) == (3, 14))
+            }
+            Self::Before314 if (major, minor) == (3, 14) => {
+                let zero_patch =
+                    rest.is_empty() || matches!(rest, [patch] if int_value(patch) == Some(0));
+                zero_patch && (width > tuple.elts.len() || (strict && width == tuple.elts.len()))
+            }
+            Self::Before314 => (major, minor) < (3, 14),
+            Self::Any => false,
+        })
+    }
+}
+
+fn version_width(checker: &Checker<'_>, version: &Expr) -> Option<usize> {
+    let (base, width) = match version {
+        Expr::Subscript(sub) => {
+            let slice = sub.slice.as_slice_expr()?;
+            let lower = slice.lower.as_deref();
+            let width = usize::try_from(int_value(slice.upper.as_deref()?)?).ok()?;
+            if slice.step.is_some()
+                || lower.is_some_and(|e| int_value(e) != Some(0))
+                || !matches!(width, 2 | 3)
+            {
+                return None;
+            }
+            (&*sub.value, width)
+        }
+        _ => (version, 5),
+    };
+    (is_version_info(checker, base)
+        || checker.all_assignments_match(base, |rhs| is_version_info(checker, rhs)))
+    .then_some(width)
+}
+
+fn is_version_info(checker: &Checker<'_>, expr: &Expr) -> bool {
+    checker
+        .semantic()
+        .matches_qualified_name(expr, &["sys", "version_info"])
+        && imported(checker, expr, "sys")
 }

@@ -5419,3 +5419,1159 @@ class CalleeVariants:
         ["self.__eq__(other)"]
     );
 }
+
+#[test]
+fn counter_fromkeys_reports_direct_and_aliased_class_calls() {
+    let rule = "counter-fromkeys";
+    let source = "\
+import collections
+import collections as col
+from collections import Counter
+from collections import Counter as C
+
+keys = 'abac'
+a = Counter.fromkeys(keys, 0)
+b = Counter.fromkeys(keys)
+c = C.fromkeys(keys, 1)
+d = C.fromkeys(keys)
+e = collections.Counter.fromkeys(keys, 0)
+f = col.Counter.fromkeys(keys)
+
+def build(items):
+    from collections import Counter as LocalCounter
+    return LocalCounter.fromkeys(items, 0)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "Counter.fromkeys(keys, 0)",
+            "Counter.fromkeys(keys)",
+            "C.fromkeys(keys, 1)",
+            "C.fromkeys(keys)",
+            "collections.Counter.fromkeys(keys, 0)",
+            "col.Counter.fromkeys(keys)",
+            "LocalCounter.fromkeys(items, 0)",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| {
+        d.fix.is_none()
+            && d.severity == xpx::registry::Severity::Error
+            && d.message
+                == "Counter.fromkeys() raises NotImplementedError. To seed counts, use Counter(dict.fromkeys(keys, 0)); to count occurrences, pass the iterable instead."
+    }));
+}
+
+#[test]
+fn counter_fromkeys_suppresses_explicit_not_implemented_error_handlers() {
+    let rule = "counter-fromkeys";
+    let suppressed = "\
+import builtins
+import contextlib
+import pytest
+import pytest as pt
+from builtins import NotImplementedError as NIE
+from collections import Counter
+from pytest import raises
+
+def tests(self, keys):
+    with pytest.raises(NotImplementedError):
+        Counter.fromkeys(keys, 0)
+    with pt.raises(NotImplementedError, match='fromkeys'):
+        Counter.fromkeys(keys)
+    with raises(expected_exception=NotImplementedError):
+        Counter.fromkeys(keys, 0)
+    with pytest.raises((TypeError, builtins.NotImplementedError)):
+        Counter.fromkeys(keys, 0)
+    with self.assertRaises(NotImplementedError):
+        Counter.fromkeys(keys, 0)
+    with self.assertRaisesRegex(NIE, 'fromkeys'):
+        Counter.fromkeys(keys)
+    with contextlib.suppress(NotImplementedError):
+        Counter.fromkeys(keys, 0)
+    pytest.raises(NotImplementedError, lambda: Counter.fromkeys(keys, 0))
+    self.assertRaises(NotImplementedError, lambda: Counter.fromkeys(keys, 0))
+    self.assertRaisesRegex(NotImplementedError, 'fromkeys', lambda: Counter.fromkeys(keys))
+    try:
+        Counter.fromkeys(keys, 0)
+    except NotImplementedError:
+        pass
+    try:
+        Counter.fromkeys(keys)
+    except (TypeError, NotImplementedError):
+        pass
+    try:
+        Counter.fromkeys(keys, 0)
+    except* NotImplementedError:
+        pass
+    with self.assertRaises(NotImplementedError):
+        (lambda: Counter.fromkeys(keys))()
+    try:
+        (lambda: Counter.fromkeys(keys))()
+    except NotImplementedError:
+        pass
+    with pytest.raises(NotImplementedError):
+        (lambda: (lambda: Counter.fromkeys(keys))())()
+    try:
+        values = (x for x in Counter.fromkeys(keys))
+        eager = list(Counter.fromkeys(s) for s in ['ab'])
+    except NotImplementedError:
+        pass
+";
+    assert!(marked(rule, suppressed).is_empty(), "{suppressed}");
+}
+
+#[test]
+fn counter_fromkeys_reports_unprotected_handler_edge_cases() {
+    let rule = "counter-fromkeys";
+    let still_reported = "\
+import pytest
+from collections import Counter
+
+def raises(exc):
+    return contextlib.nullcontext()
+
+def cases(self, keys):
+    with pytest.raises(ValueError):
+        Counter.fromkeys(keys, 1)
+    with pytest.raises(Exception):
+        Counter.fromkeys(keys, 2)
+    with self.assertRaises(TypeError):
+        Counter.fromkeys(keys, 3)
+    with pytest.warns(UserWarning):
+        Counter.fromkeys(keys, 4)
+    with raises(NotImplementedError):
+        Counter.fromkeys(keys, 5)
+    try:
+        Counter.fromkeys(keys, 6)
+    except ValueError:
+        pass
+    try:
+        Counter.fromkeys(keys, 7)
+    except Exception:
+        pass
+    try:
+        Counter.fromkeys(keys, 8)
+    except:
+        pass
+    try:
+        work()
+    except NotImplementedError:
+        Counter.fromkeys(keys, 9)
+    else:
+        Counter.fromkeys(keys, 10)
+    finally:
+        Counter.fromkeys(keys, 11)
+    try:
+        def inner(k):
+            return Counter.fromkeys(k, 12)
+    except NotImplementedError:
+        pass
+    with pytest.raises(NotImplementedError):
+        fn = lambda k: Counter.fromkeys(k, 13)
+    self.assertRaises(NotImplementedError, Counter.fromkeys(keys, 14))
+    with pytest.raises(NotImplementedError, match=Counter.fromkeys(keys, 15)):
+        pass
+    try:
+        stored = lambda: (lambda: Counter.fromkeys(keys, 17))()
+        deferred_gen = (Counter.fromkeys(s, 18) for s in ['ab'])
+    except NotImplementedError:
+        pass
+    (lambda: Counter.fromkeys(keys, 19))()
+
+def shadowed_error(keys):
+    NotImplementedError = ValueError
+    try:
+        return Counter.fromkeys(keys, 16)
+    except NotImplementedError:
+        return None
+";
+    assert_eq!(
+        marked(rule, still_reported),
+        [
+            "Counter.fromkeys(keys, 1)",
+            "Counter.fromkeys(keys, 2)",
+            "Counter.fromkeys(keys, 3)",
+            "Counter.fromkeys(keys, 4)",
+            "Counter.fromkeys(keys, 5)",
+            "Counter.fromkeys(keys, 6)",
+            "Counter.fromkeys(keys, 7)",
+            "Counter.fromkeys(keys, 8)",
+            "Counter.fromkeys(keys, 9)",
+            "Counter.fromkeys(keys, 10)",
+            "Counter.fromkeys(keys, 11)",
+            "Counter.fromkeys(k, 12)",
+            "Counter.fromkeys(k, 13)",
+            "Counter.fromkeys(keys, 14)",
+            "Counter.fromkeys(keys, 15)",
+            "Counter.fromkeys(keys, 17)",
+            "Counter.fromkeys(s, 18)",
+            "Counter.fromkeys(keys, 19)",
+            "Counter.fromkeys(keys, 16)",
+        ]
+    );
+}
+
+#[test]
+fn counter_fromkeys_respects_writes_after_the_alias_disappears() {
+    for patch in [
+        "from collections import Counter as C\nC.fromkeys = dict.fromkeys\ndel C",
+        "import collections as col\ncol.Counter.fromkeys = dict.fromkeys\ncol = None",
+        "class Patch:\n    from collections import Counter as C\n    C.fromkeys = dict.fromkeys",
+    ] {
+        let source =
+            format!("{patch}\nfrom collections import Counter\nCounter.fromkeys('ab', 0)\n");
+        assert!(marked("counter-fromkeys", &source).is_empty(), "{patch}");
+    }
+}
+
+#[test]
+fn counter_fromkeys_distinguishes_consumed_and_stored_generators() {
+    let source = "\
+from collections import Counter
+from unittest import TestCase
+with TestCase().assertRaises(NotImplementedError):
+    values = [*(Counter.fromkeys(s) for s in ['ab'])]
+with TestCase().assertRaises(NotImplementedError):
+    value, = (Counter.fromkeys(s) for s in ['ab'])
+with TestCase().assertRaises(NotImplementedError):
+    values = [x for x in (Counter.fromkeys(s) for s in ['ab'])]
+with TestCase().assertRaises(NotImplementedError):
+    values = Counter(Counter.fromkeys(s) for s in ['ab'])
+try:
+    stored = (Counter.fromkeys(s, 0) for s in ['ab'])
+except NotImplementedError:
+    pass
+next(stored)
+";
+    assert_eq!(
+        marked("counter-fromkeys", source),
+        ["Counter.fromkeys(s, 0)"]
+    );
+}
+
+#[test]
+fn counter_fromkeys_skips_exclusions_shadowing_and_replacements() {
+    let rule = "counter-fromkeys";
+    for src in [
+        "from collections import Counter\ndict.fromkeys('ab', 0)\n",
+        "from collections import Counter\nclass MyCounter(Counter):\n    pass\nMyCounter.fromkeys('ab')\n",
+        "from collections import Counter\nobj.fromkeys('ab')\n",
+        "from collections import Counter\nCounter().fromkeys('ab', 0)\n",
+        "from collections import Counter\nc = Counter()\nc.fromkeys('ab', 0)\n",
+        "from collections import Counter\nref = Counter.fromkeys\n",
+        "from collections import Counter\nCounter.fromkeys(*args)\nCounter.fromkeys('ab', *rest)\n",
+        "from collections import Counter\nCounter.fromkeys('ab', v=0)\nCounter.fromkeys(**kw)\n",
+        "from collections import Counter\nCounter.fromkeys()\nCounter.fromkeys('a', 0, 1)\n",
+        "from collections import Counter\ndef f(Counter):\n    return Counter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nCounter.fromkeys('ab', 0)\nCounter = Custom\n",
+        "from collections import Counter\ndef patch():\n    global Counter\n    Counter = Custom\nCounter.fromkeys('ab', 0)\n",
+        "if flag:\n    from collections import Counter\nCounter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nfrom other import *\nCounter.fromkeys('ab', 0)\n",
+        "from collections import *\nCounter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nx: Counter.fromkeys('ab', 0)\ntype T = Counter.fromkeys('ab', 0)\n",
+        "from collections import Counter\ndef f[Counter](keys):\n    return Counter.fromkeys(keys, 0)\n",
+        "from collections import Counter as __C\nclass A:\n    def f(self):\n        return __C.fromkeys('ab', 0)\n",
+        "from collections import Counter\nclass A:\n    x = Counter.fromkeys('ab', 0)\n    Counter = Custom\n",
+        "class Counter:\n    @classmethod\n    def fromkeys(cls, keys, v=0):\n        return {}\nCounter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nCounter.fromkeys = custom\nCounter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nCounter.fromkeys = custom\ndef f(keys):\n    return Counter.fromkeys(keys, 0)\n",
+        "import collections\ncollections.Counter.fromkeys = custom\ncollections.Counter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nfrom collections import Counter as C\nCounter.fromkeys = dict.fromkeys\nC.fromkeys('ab', 0)\n",
+        "import collections\nfrom collections import Counter\ncollections.Counter.fromkeys = dict.fromkeys\nCounter.fromkeys('ab', 0)\n",
+        "import collections\ncollections.Counter = dict\ncollections.Counter.fromkeys('ab', 0)\n",
+        "import collections\nsetattr(collections, 'Counter', dict)\ncollections.Counter.fromkeys('ab', 0)\n",
+        "from collections import Counter\ndef f():\n    Counter.fromkeys = dict.fromkeys\n    return [Counter.fromkeys(s, 0) for s in ['ab']]\n",
+        "from collections import Counter\nclass Patch:\n    Counter.fromkeys = dict.fromkeys\nCounter.fromkeys('ab', 0)\n",
+    ] {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+
+    let mut after_64_refs = String::from("from collections import Counter\n");
+    for _ in 0..64 {
+        after_64_refs.push_str("Counter()\n");
+    }
+    let mut over_budget = after_64_refs.clone();
+    for _ in 0..200 {
+        over_budget.push_str("Counter()\n");
+    }
+    over_budget.push_str("Counter.fromkeys('ab', 0)\n");
+    assert_eq!(marked(rule, &over_budget), [] as [&str; 0]);
+
+    let mut after_64_no_write = after_64_refs.clone();
+    after_64_no_write.push_str("Counter.fromkeys('ab', 0)\n");
+    assert_eq!(
+        marked(rule, &after_64_no_write),
+        ["Counter.fromkeys('ab', 0)"]
+    );
+
+    after_64_refs.push_str("Counter.fromkeys = dict.fromkeys\nCounter.fromkeys('ab', 0)\n");
+    assert_eq!(marked(rule, &after_64_refs), [] as [&str; 0]);
+
+    assert_eq!(
+        marked(
+            rule,
+            "from collections import Counter\nCounter.fromkeys('ab', 0)\nCounter.fromkeys = custom\n",
+        ),
+        ["Counter.fromkeys('ab', 0)"]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "from collections import Counter\ndef f():\n    x = [Counter.fromkeys(s, 0) for s in ['ab']]\n    Counter.fromkeys = dict.fromkeys\n    return x\n",
+        ),
+        ["Counter.fromkeys(s, 0)"]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "from collections import Counter\ndef patch():\n    Counter.fromkeys = custom\nCounter.fromkeys('ab', 0)\n",
+        ),
+        ["Counter.fromkeys('ab', 0)"]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "from collections import Counter\nclass Helper:\n    def patch(self):\n        Counter.fromkeys = custom\nCounter.fromkeys('ab', 0)\n",
+        ),
+        ["Counter.fromkeys('ab', 0)"]
+    );
+}
+
+#[test]
+fn json_unknown_keyword_reports_invalid_kwargs_without_fix() {
+    let rule = "json-unknown-keyword";
+    let source = "\
+import io
+import json
+import json as j
+from json import loads, load, dumps as encode_json, dump
+
+def f(text: str, buf: io.StringIO) -> None:
+    json.loads(text, encoding='utf-8')
+    json.load(buf, encoding='latin-1')
+    json.dumps(text, ensure_ascii=False, encoding='utf-8')
+    json.dump(text, buf, use_decimal=True)
+    j.loads(text, encoding='utf-8', use_decimal=True)
+    loads(text, fp=buf)
+    load(buf, s=text)
+    encode_json(text, fp=buf, strict=False)
+    dump(text, buf, s=text)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "encoding='utf-8'",
+            "encoding='latin-1'",
+            "encoding='utf-8'",
+            "use_decimal=True",
+            "encoding='utf-8'",
+            "use_decimal=True",
+            "fp=buf",
+            "s=text",
+            "fp=buf",
+            "strict=False",
+            "s=text",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert_eq!(result.diagnostics.len(), 11);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| { d.fix.is_none() && d.severity == xpx::registry::Severity::Error })
+    );
+    assert!(result.diagnostics[0].message.contains("JSONDecoder"));
+    assert!(result.diagnostics[0].message.contains("non-UTF-8"));
+    assert!(result.diagnostics[2].message.contains("JSONEncoder"));
+    assert!(result.diagnostics[3].message.contains("JSONEncoder"));
+    assert!(result.diagnostics[7].message.contains("json.loads"));
+    assert!(result.diagnostics[7].message.contains("multiple values"));
+    assert!(!result.diagnostics[7].message.contains("JSONDecoder"));
+}
+
+#[test]
+fn json_unknown_keyword_gates_array_hook_by_target_version() {
+    let rule = "json-unknown-keyword";
+    let rule_set = rules(rule);
+    let source = "\
+import io
+import json
+
+def f(text: str, buf: io.StringIO) -> None:
+    json.loads(text, array_hook=tuple)
+    json.load(buf, array_hook=tuple)
+    json.dumps([1], array_hook=tuple)
+    json.dump([1], buf, array_hook=tuple)
+";
+    for version in [
+        xpx::python_ast::PythonVersion::PY313,
+        xpx::python_ast::PythonVersion::PY314,
+    ] {
+        let cfg = Config::default().with_target_version(version);
+        let res = xpx::check_source_with_config(source, Path::new("example.py"), &rule_set, &cfg);
+        assert_eq!(res.diagnostics.len(), 4, "{version:?}");
+        assert!(res.diagnostics[0].message.contains("Python 3.15"));
+        assert!(res.diagnostics[1].message.contains("Python 3.15"));
+        assert!(res.diagnostics[2].message.contains("JSONEncoder"));
+        assert!(res.diagnostics[3].message.contains("JSONEncoder"));
+    }
+
+    let cfg_315 = Config::default().with_target_version(xpx::python_ast::PythonVersion::PY315);
+    let res_315 =
+        xpx::check_source_with_config(source, Path::new("example.py"), &rule_set, &cfg_315);
+    assert_eq!(res_315.diagnostics.len(), 2);
+    assert!(
+        res_315
+            .diagnostics
+            .iter()
+            .all(|d| d.message.contains("JSONEncoder"))
+    );
+
+    let guarded = "\
+import io
+import json
+import sys
+
+if sys.version_info >= (3, 15):
+    top_level = json.loads('[1]', array_hook=tuple)
+else:
+    top_level = tuple(json.loads('[1]'))
+
+def f(text: str, buf: io.StringIO, flag: bool) -> None:
+    if sys.version_info >= (3, 15):
+        data = json.loads(text, array_hook=tuple)
+        other = json.load(buf, array_hook=tuple)
+    else:
+        data = tuple(json.loads(text))
+    if sys.version_info < (3, 15):
+        fallback = tuple(json.loads(text))
+    else:
+        fallback = json.loads(text, array_hook=tuple)
+    if (3, 15) <= sys.version_info and flag:
+        json.loads(text, array_hook=tuple)
+    if sys.version_info[:2] > (3, 14):
+        json.loads(text, array_hook=tuple)
+    if sys.version_info[:3] >= (3, 15, 0):
+        json.loads(text, array_hook=tuple)
+    if sys.version_info >= (3, 15) and json.loads('[1]', array_hook=tuple) == (1,):
+        print('ok')
+    if flag:
+        pass
+    elif sys.version_info >= (3, 15):
+        json.loads(text, array_hook=tuple)
+    inline = json.loads(text, array_hook=tuple) if sys.version_info >= (3, 15) else tuple(json.loads(text))
+";
+    let cfg_313 = Config::default().with_target_version(xpx::python_ast::PythonVersion::PY313);
+    let res_guarded =
+        xpx::check_source_with_config(guarded, Path::new("example.py"), &rule_set, &cfg_313);
+    assert!(res_guarded.diagnostics.is_empty(), "{res_guarded:?}");
+
+    let still_bad = "\
+import io
+import json
+import sys
+
+def f(text: str, buf: io.StringIO, flag: bool) -> None:
+    if sys.version_info >= (3, 15):
+        json.loads(text, encoding='utf-8')
+        json.dumps([1], array_hook=tuple)
+    else:
+        json.loads(text, array_hook=tuple)
+    if sys.version_info >= (3, 14):
+        json.loads(text, array_hook=tuple)
+    if sys.version_info > (3, 14):
+        json.loads(text, array_hook=tuple)
+    if sys.platform == 'linux':
+        json.loads(text, array_hook=tuple)
+    if sys.version_info >= (3, 15) or flag:
+        json.loads(text, array_hook=tuple)
+";
+    let res_bad =
+        xpx::check_source_with_config(still_bad, Path::new("example.py"), &rule_set, &cfg_313);
+    let spans: Vec<&str> = res_bad
+        .diagnostics
+        .iter()
+        .map(|d| &still_bad[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "encoding='utf-8'",
+            "array_hook=tuple",
+            "array_hook=tuple",
+            "array_hook=tuple",
+            "array_hook=tuple",
+            "array_hook=tuple",
+            "array_hook=tuple",
+        ]
+    );
+    assert!(res_bad.diagnostics[1].message.contains("JSONEncoder"));
+}
+
+#[test]
+fn json_unknown_keyword_checks_the_reachable_branch_of_version_flags() {
+    let source = "\
+import json, sys
+PY315 = sys.version_info >= (3, 15)
+def early(text):
+    if sys.version_info < (3, 15): return tuple(json.loads(text))
+    return json.loads(text, array_hook=tuple)
+def named(text):
+    if PY315: return json.loads(text, array_hook=tuple)
+    return tuple(json.loads(text))
+def probe(text):
+    try: return json.loads(text, array_hook=tuple)
+    except TypeError: return json.loads(text)
+def nested(text, hook):
+    if sys.version_info < (3, 15):
+        if hook: return tuple(json.loads(text))
+        else: return json.loads(text)
+    return json.loads(text, array_hook=tuple)
+def minor(text):
+    if sys.version_info.minor >= 15: return json.loads(text, array_hook=tuple)
+    return tuple(json.loads(text))
+def chain(text):
+    if sys.version_info < (3, 14): return ()
+    elif sys.version_info < (3, 15): return ()
+    return json.loads(text, array_hook=tuple)
+def closure(text):
+    if sys.version_info < (3, 15): return ()
+    def parse(): return json.loads(text, array_hook=tuple)
+    return parse()
+def falls_through(text, skip):
+    if skip: pass
+    elif sys.version_info < (3, 15): return ()
+    return json.loads(text, array_hook=bad)
+def optional(text, skip):
+    should_skip = sys.version_info < (3, 15) and skip
+    if should_skip: return ()
+    return json.loads(text, array_hook=dict)
+def unsafe_fallback(text, skip):
+    if not PY315 and skip: return ()
+    return json.loads(text, array_hook=list)
+def reversed_flag(text):
+    if PY315: return ()
+    return json.loads(text, array_hook=set)
+";
+    let config = Config::default().with_target_version(xpx::python_ast::PythonVersion::PY313);
+    let result = xpx::check_source_with_config(
+        source,
+        Path::new("example.py"),
+        &rules("json-unknown-keyword"),
+        &config,
+    );
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "array_hook=bad",
+            "array_hook=dict",
+            "array_hook=list",
+            "array_hook=set"
+        ]
+    );
+}
+
+#[test]
+fn json_unknown_keyword_stays_silent_on_valid_and_guarded_calls() {
+    let rule = "json-unknown-keyword";
+    let valid_calls = "\
+import io
+import json
+
+def f(text: str, buf: io.StringIO, opts: dict, CustomDecoder, CustomEncoder) -> None:
+    json.loads(s=text, object_hook=None, parse_float=float, parse_int=int, parse_constant=None, object_pairs_hook=None, strict=False, array_hook=tuple)
+    json.load(fp=buf, object_hook=None, parse_float=float, parse_int=int, parse_constant=None, object_pairs_hook=None, strict=False, array_hook=tuple)
+    json.dumps(obj=text, skipkeys=False, ensure_ascii=True, check_circular=True, allow_nan=True, indent=2, separators=(',', ':'), default=str, sort_keys=True)
+    json.dump(obj=text, fp=buf, skipkeys=False, ensure_ascii=True, check_circular=True, allow_nan=True, indent=2, separators=(',', ':'), default=str, sort_keys=True)
+    json.loads(text, cls=CustomDecoder, encoding='utf-8')
+    json.dumps(text, cls=CustomEncoder, use_decimal=True)
+    json.loads(text, **opts)
+    json.loads(text, encoding='utf-8', **opts)
+    json.dump(text, buf, use_decimal=True, **opts)
+    json.load(open('data.json', encoding='utf-8'))
+";
+    assert!(marked(rule, valid_calls).is_empty(), "{valid_calls}");
+
+    for source in [
+        "import simplejson\nsimplejson.loads(text, use_decimal=True)\n",
+        "import simplejson as json\njson.loads(text, use_decimal=True)\n",
+        "try:\n    import simplejson as json\nexcept ImportError:\n    import json\njson.loads(text, use_decimal=True)\n",
+        "try:\n    import json\nexcept ImportError:\n    import simplejson as json\njson.loads(text, use_decimal=True)\n",
+        "import json\njson = other\njson.loads(text, encoding='utf-8')\n",
+        "import json\ndef f(json):\n    json.loads(text, encoding='utf-8')\n",
+        "from json import loads\ndef f(loads):\n    loads(text, encoding='utf-8')\n",
+        "import json\nfrom compat import *\njson.loads(text, encoding='utf-8')\n",
+        "import json\ndef f[json](x):\n    return json.loads(x, encoding='utf-8')\n",
+        "import simplejson as json\nclass C:\n    if flag:\n        import json\n    x = json.loads(text, encoding='utf-8')\n",
+        "import json as __j\nclass C:\n    def f(self, text):\n        return __j.loads(text, encoding='utf-8')\n",
+        "import json\nimport pytest\nwith pytest.raises(TypeError):\n    json.loads('1', encoding='utf-8')\n",
+        "json.loads(text, encoding='utf-8')\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "unexpected hit:\n{source}");
+    }
+}
+
+#[test]
+fn instance_annotations_access_flags_attribute_and_builtin_forms_with_severities() {
+    use xpx::registry::Severity;
+
+    let rule = "instance-annotations-access";
+    let source = "\
+import builtins
+from builtins import hasattr as has_attr
+
+class Model:
+    x: int = 1
+
+    def direct(self):
+        return self.__annotations__
+
+    def get_with_default(self):
+        return getattr(self, '__annotations__', {})
+
+    def get_no_default(self):
+        return builtins.getattr(self, '__annotations__')
+
+    def check_has(self):
+        return has_attr(self, '__annotations__')
+
+    def nested(self, /):
+        def inner():
+            return self.__annotations__
+        fn = lambda: self.__annotations__
+        return [k for k in self.__annotations__], inner(), fn()
+
+    async def async_reader(self):
+        return self.__annotations__
+";
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<(&str, Severity)> = result
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                &source[usize::from(d.range.start())..usize::from(d.range.end())],
+                d.severity,
+            )
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("self.__annotations__", Severity::Error),
+            ("getattr(self, '__annotations__', {})", Severity::Warning),
+            (
+                "builtins.getattr(self, '__annotations__')",
+                Severity::Warning
+            ),
+            ("has_attr(self, '__annotations__')", Severity::Warning),
+            ("self.__annotations__", Severity::Error),
+            ("self.__annotations__", Severity::Error),
+            ("self.__annotations__", Severity::Error),
+            ("self.__annotations__", Severity::Error),
+        ]
+    );
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()
+        && d.message.contains("Python 3.14")
+        && d.message.contains("inherited data")
+        && d.message.contains("type(self).__annotations__")));
+    assert!(result.diagnostics[0].message.contains("AttributeError"));
+    assert!(result.diagnostics[1].message.contains("supplied default"));
+    assert!(!result.diagnostics[1].message.contains("AttributeError"));
+    assert!(result.diagnostics[2].message.contains("AttributeError"));
+    assert!(result.diagnostics[3].message.contains("False"));
+    assert!(!result.diagnostics[3].message.contains("AttributeError"));
+}
+
+#[test]
+fn instance_annotations_access_does_not_exempt_broken_patterns() {
+    let rule = "instance-annotations-access";
+    let source = "\
+import sys
+
+class PostAssigned:
+    x: int
+    def keys(self): return list(self.__annotations__)
+PostAssigned.__annotations__ = {'x': int}
+
+class BareAnnotationDecl:
+    __annotations__: dict
+    def __init__(self): self.__annotations__: dict
+    def keys(self): return list(self.__annotations__)
+
+class BaseExplicit:
+    __annotations__ = {'a': int}
+
+class ChildUnexplicit(BaseExplicit):
+    b: str
+    def keys(self): return list(self.__annotations__)
+
+class NewStoresOnCls:
+    x: int
+    def __new__(cls):
+        cls.__annotations__ = {'x': int}
+        return super().__new__(cls)
+    def keys(self): return list(self.__annotations__)
+
+class MyMeta(type):
+    pass
+
+class UsesMetaclass(metaclass=MyMeta):
+    x: int
+    def keys(self): return list(self.__annotations__)
+
+class BadGuards:
+    x: int
+    def wrong_branch(self, flag):
+        if flag: return self.__annotations__
+        elif sys.version_info < (3, 14): return {}
+    def wrong_order(self):
+        if self.__annotations__ and sys.version_info < (3, 14): return True
+        return False
+    def read_before_return(self):
+        val = self.__annotations__
+        if sys.version_info >= (3, 14): return type(self).__annotations__
+        return val
+    def non_terminating_if(self, log):
+        if sys.version_info >= (3, 14): log('3.14+')
+        return self.__annotations__
+    def comp_iter_before_filter(self):
+        return [k for k in self.__annotations__ if sys.version_info < (3, 14)]
+    def comp_filter_before_version(self):
+        return [1 for _ in range(1) if self.__annotations__ if sys.version_info < (3, 14)]
+";
+    assert_eq!(marked(rule, source), ["self.__annotations__"; 11]);
+}
+
+#[test]
+fn instance_annotations_access_distinguishes_inherited_stores_from_class_data() {
+    let source = "\
+class Base:
+    __annotations__ = {'base': int}.copy()
+class Changed(Base):
+    own: str
+    def read(self): return self.__annotations__
+
+class Parent:
+    def __init__(self): self.__annotations__ = {'stored': int}
+class Child(Parent):
+    own: str
+    def __init__(self): self.own = 'abc'
+    def read(self): return getattr(self, '__annotations__')
+class Inherits(Parent):
+    def read(self): return hasattr(self, '__annotations__')
+class Delegates(Parent):
+    def __init__(self): super().__init__()
+    def read(self): return hasattr(self, '__annotations__')
+class Direct(Parent):
+    def __init__(self): Parent.__init__(self)
+    def read(self): return hasattr(self, '__annotations__')
+class Descriptor:
+    def __get__(self, obj, owner): return {}
+class UsesDescriptor:
+    __annotations__ = Descriptor()
+class InheritsDescriptor(UsesDescriptor):
+    def read(self): return hasattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["self.__annotations__", "getattr(self, '__annotations__')"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_tracks_each_explicit_parent_initializer() {
+    let source = "\
+class A:
+    def __init__(self): self.a = 1
+class B:
+    def __init__(self): self.__annotations__ = {'s': int}
+class Both(A, B):
+    def __init__(self):
+        A.__init__(self)
+        B.__init__(self)
+    def read(self): return self.__annotations__
+class OnlyA(A, B):
+    def __init__(self): A.__init__(self)
+    def read(self): return getattr(self, '__annotations__')
+class OnlyB(A, B):
+    def __init__(self): B.__init__(self)
+    def read(self): return self.__annotations__
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["getattr(self, '__annotations__')"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_follows_inherited_initializer_on_named_base() {
+    let source = "\
+class Store:
+    def __init__(self): self.__annotations__ = {'x': int}
+class Mid(Store): pass
+class Child(Mid):
+    def __init__(self): Mid.__init__(self)
+    def read(self): return self.__annotations__
+class Override(Store):
+    def __init__(self): pass
+class Skipped(Override):
+    def __init__(self): Override.__init__(self)
+    def read(self): return hasattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["hasattr(self, '__annotations__')"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_respects_indirect_guards_and_enclosing_exits() {
+    let source = "\
+import sys
+V = sys.version_info
+class Record:
+    x: int
+    def minor(self):
+        if sys.version_info.minor < 14: return self.__annotations__
+    def index(self):
+        if sys.version_info[1] < 14: return self.__annotations__
+    def alias(self):
+        if V < (3, 14): return self.__annotations__
+    def chain(self):
+        if sys.version_info >= (3, 15): return {}
+        elif sys.version_info >= (3, 14): return {}
+        return self.__annotations__
+    def closure(self):
+        if sys.version_info >= (3, 14): return {}
+        def inner(): return self.__annotations__
+        return inner()
+    def wrong_branch(self):
+        if V >= (3, 14): return getattr(self, '__annotations__')
+    def shadow(self, V):
+        if V < (3, 14): return hasattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        [
+            "getattr(self, '__annotations__')",
+            "hasattr(self, '__annotations__')"
+        ]
+    );
+}
+
+#[test]
+fn instance_annotations_access_recognizes_equivalent_early_exits() {
+    for test in [
+        "PY314",
+        "sys.version_info[:2] >= (3, 14)",
+        "sys.version_info >= (3, 14, 0)",
+        "(3, 14) <= sys.version_info",
+        "not sys.version_info < (3, 14)",
+    ] {
+        let source = format!(
+            "\
+import sys
+PY314 = sys.version_info >= (3, 14)
+class Record:
+    x: int
+    def names(self):
+        if {test}: return type(self).__annotations__
+        return self.__annotations__
+"
+        );
+        assert!(
+            marked("instance-annotations-access", &source).is_empty(),
+            "{test}"
+        );
+    }
+}
+
+#[test]
+fn compatibility_handlers_only_protect_matching_try_bodies() {
+    let source = "\
+import builtins, json
+class C:
+    x: int
+    def read(self):
+        try: return self.__annotations__
+        except AttributeError: return type(self).__annotations__
+    def probe(self):
+        try: return getattr(self, '__annotations__')
+        except (KeyError, builtins.AttributeError): return {}
+    def unrelated(self):
+        try: return self.__annotations__
+        except TypeError: return {}
+    def deferred(self):
+        try:
+            def later(): return getattr(self, '__annotations__')
+            return later
+        except AttributeError: return None
+try:
+    json.loads(text, encoding='handled')
+    later = lambda: json.loads(text, encoding='lambda')
+    items = (json.loads(t, encoding='deferred') for t in texts)
+except (ValueError, TypeError):
+    json.loads(text, encoding='handler')
+else:
+    json.loads(text, encoding='else')
+finally:
+    json.loads(text, encoding='finally')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["self.__annotations__", "getattr(self, '__annotations__')"]
+    );
+    assert_eq!(
+        marked("json-unknown-keyword", source),
+        [
+            "encoding='lambda'",
+            "encoding='deferred'",
+            "encoding='handler'",
+            "encoding='else'",
+            "encoding='finally'"
+        ]
+    );
+}
+
+#[test]
+fn instance_annotations_access_requires_all_nested_paths_to_exit() {
+    let source = "\
+import sys
+class C:
+    x: int
+    def branch(self, own):
+        if sys.version_info >= (3, 14):
+            if own: return type(self).__annotations__
+            else: return {}
+        return self.__annotations__
+    def guarded(self):
+        if sys.version_info >= (3, 14):
+            try: return type(self).__annotations__
+            except NameError: return {}
+        return self.__annotations__
+    def locked(self, lock):
+        if sys.version_info >= (3, 14):
+            with lock: return type(self).__annotations__
+        return self.__annotations__
+    def partial(self, own):
+        if sys.version_info >= (3, 14):
+            if own: return {}
+        return getattr(self, '__annotations__')
+    def fallthrough(self):
+        if sys.version_info >= (3, 14):
+            try: return type(self).__annotations__
+            except NameError: pass
+        return hasattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        [
+            "getattr(self, '__annotations__')",
+            "hasattr(self, '__annotations__')"
+        ]
+    );
+}
+
+#[test]
+fn instance_annotations_access_considers_all_conditional_initializers_in_a_class() {
+    let source = "\
+import sys
+class Record:
+    x: int
+    if sys.version_info >= (3, 14):
+        def __init__(self): self.__annotations__ = type(self).__annotations__
+    else:
+        def __init__(self): pass
+    def read(self): return self.__annotations__
+class Direct(Record):
+    def __init__(self): Record.__init__(self)
+    def read(self): return self.__annotations__
+class Override(Record):
+    def __init__(self): pass
+    def read(self): return getattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["getattr(self, '__annotations__')"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_requires_the_version_alone_to_trigger_an_early_exit() {
+    let source = "\
+import sys
+class Guard:
+    x: int
+    def conditional(self, skip=False):
+        if sys.version_info >= (3, 14) and skip: return {}
+        return self.__annotations__
+    def unconditional(self):
+        if sys.version_info >= (3, 14): return {}
+        return getattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["self.__annotations__"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_respects_scopes_future_stubs_and_metaclasses() {
+    let rule = "instance-annotations-access";
+    let future_src = "from __future__ import annotations\nclass C:\n    x: int\n    def f(self): return self.__annotations__\n";
+    assert_eq!(marked(rule, future_src), [] as [&str; 0]);
+    let stub_src = "class C:\n    x: int\n    def f(self): return self.__annotations__\n";
+    assert_eq!(
+        xpx::check_source(stub_src, Path::new("example.pyi"), &rules(rule))
+            .diagnostics
+            .len(),
+        0
+    );
+    let star_src = "from other import *\nclass M(type):\n    def f(self): return self.__annotations__\nclass S:\n    @staticmethod\n    def f(self): return self.__annotations__\n";
+    assert_eq!(marked(rule, star_src), [] as [&str; 0]);
+    let cyclic_src =
+        "class A(B):\n    def f(self): return self.__annotations__\nclass B(A):\n    pass\n";
+    assert_eq!(marked(rule, cyclic_src), ["self.__annotations__"]);
+
+    let scope_and_meta = "\
+import abc, builtins, pytest
+
+def standalone(self):
+    return self.__annotations__
+
+class ScopeAndReceiverChecks:
+    x: int
+    def unguarded(self): return self.__annotations__
+    @staticmethod
+    def s(self): return self.__annotations__
+    @builtins.classmethod
+    def c(self): return self.__annotations__
+    def __new__(self): return self.__annotations__
+    def __init_subclass__(self): return self.__annotations__
+    def __class_getitem__(self, item): return self.__annotations__
+    def second(a, self): return self.__annotations__
+    def kwonly(*, self): return self.__annotations__
+    def shadowed_inner(self):
+        def inner(self): return self.__annotations__
+        fn = lambda self: self.__annotations__
+        return inner, fn, [self.__annotations__ for self in []]
+    def reassigned(self, other):
+        self = other
+        return self.__annotations__
+    def shadowed_builtins(self, getattr, hasattr):
+        return getattr(self, '__annotations__', {}), hasattr(self, '__annotations__')
+    def safe_reads(self, other):
+        del self.__annotations__
+        return type(self).__annotations__, self.__class__.__annotations__, other.__annotations__
+    def raises_test(self):
+        with pytest.raises(AttributeError):
+            return self.__annotations__
+
+from enum import EnumType
+class MetaEnum(EnumType):
+    def f(self): return self.__annotations__
+class MetaDirect(type):
+    def f(self): return self.__annotations__
+class MetaAbc(abc.ABCMeta):
+    def f(self): return self.__annotations__
+class MetaByName(SomeBaseMeta):
+    def f(self): return self.__annotations__
+class MetaSub(MetaDirect):
+    def f(self): return self.__annotations__
+";
+    assert_eq!(marked(rule, scope_and_meta), ["self.__annotations__"]);
+}
+
+#[test]
+fn instance_annotations_access_respects_explicit_definitions_stores_and_guards() {
+    let rule = "instance-annotations-access";
+    let safe_cases = "\
+import sys
+from sys import version_info as vi
+
+PY314 = sys.version_info >= (3, 14)
+
+class ExplicitAssign:
+    __annotations__ = {'x': int}
+    def f(self): return self.__annotations__
+class ExplicitAnnAssign:
+    __annotations__: dict[str, object] = {}
+    def f(self): return self.__annotations__
+class PropertyDescriptor:
+    @property
+    def __annotations__(self): return {}
+    def f(self): return self.__annotations__
+class ChildOfProperty(PropertyDescriptor):
+    def f(self): return self.__annotations__
+class CustomDescriptor:
+    __annotations__ = property(lambda self: {})
+    def f(self): return self.__annotations__
+class ChildOfDescriptor(CustomDescriptor):
+    def f(self): return self.__annotations__
+class GetAttrClass:
+    def __getattr__(self, name): return {}
+    def f(self): return self.__annotations__
+class ChildOfGetAttr(GetAttrClass):
+    def f(self): return self.__annotations__
+class GetAttributeClass:
+    def __getattribute__(self, name): return {}
+    def f(self): return self.__annotations__
+class StoreInSibling:
+    def __init__(self): self.__annotations__ = {'field': int}
+    def f(self): return self.__annotations__
+class ChildOfStore(StoreInSibling):
+    def read(self): return self.__annotations__
+class AllocateInNew:
+    def __new__(cls):
+        self = super().__new__(cls)
+        self.__annotations__ = {'field': int}
+        return self
+    def read(self): return self.__annotations__
+class ChildOfNew(AllocateInNew):
+    def read(self): return self.__annotations__
+class SetAttrInSibling:
+    def __init__(self): setattr(self, '__annotations__', {})
+    def f(self): return self.__annotations__
+class ObjectSetAttrInSibling:
+    def __init__(self): object.__setattr__(self, '__annotations__', {})
+    def f(self): return self.__annotations__
+class SuperSetAttrInSibling:
+    def __init__(self): super().__setattr__('__annotations__', {})
+    def f(self): return self.__annotations__
+class DictStoreInSibling:
+    def __init__(self): self.__dict__['__annotations__'] = {}
+    def f(self): return self.__annotations__
+class DictSetDefaultInSibling:
+    def __init__(self): self.__dict__.setdefault('__annotations__', {})
+    def f(self): return self.__annotations__
+class VersionGuarded:
+    x: int
+    def branch(self):
+        if sys.version_info < (3, 14): return self.__annotations__
+        return type(self).__annotations__
+    def else_branch(self):
+        if vi >= (3, 14): return type(self).__annotations__
+        else: return self.__annotations__
+    def early_return(self):
+        if sys.version_info >= (3, 14): return type(self).__annotations__
+        return self.__annotations__
+    def flag_guard(self):
+        if not PY314: return self.__annotations__
+        return {}
+    def expr_and_comp_guards(self):
+        a = self.__annotations__ if sys.version_info < (3, 14) else {}
+        b = sys.version_info < (3, 14) and self.__annotations__
+        c = [self.__annotations__ for _ in range(1) if sys.version_info < (3, 14)]
+        return a, b, c
+";
+    assert_eq!(marked(rule, safe_cases), [] as [&str; 0]);
+}
