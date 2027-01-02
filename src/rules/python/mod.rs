@@ -5,6 +5,7 @@ pub mod comprehension_among_arguments;
 pub mod comprehension_merges_dicts;
 pub mod comprehension_multi_line;
 pub mod comprehension_two_fors;
+pub mod context_decorator_on_deferred_function;
 pub mod counting_loop_without_counter;
 pub mod deprecated_without_decorator;
 pub mod dict_str_any;
@@ -75,6 +76,7 @@ pub const RULES: &[&RuleMeta] = &[
     &comprehension_merges_dicts::RULE,
     &comprehension_multi_line::RULE,
     &comprehension_two_fors::RULE,
+    &context_decorator_on_deferred_function::RULE,
     &counting_loop_without_counter::RULE,
     &deprecated_without_decorator::RULE,
     &dict_str_any::RULE,
@@ -237,6 +239,11 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
         }
         Stmt::FunctionDef(func) => {
+            if func.decorator_list.len() == 1
+                && checker.is_rule_enabled(&context_decorator_on_deferred_function::RULE)
+            {
+                context_decorator_on_deferred_function::check(checker, func);
+            }
             if checker.is_rule_enabled(&pass_through_function::RULE) {
                 pass_through_function::check(checker, func);
             }
