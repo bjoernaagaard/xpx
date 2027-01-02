@@ -567,6 +567,17 @@
       ]
     },
     {
+      "full_id": "python/json-unknown-keyword",
+      "id": "json-unknown-keyword",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/list-slice-on-iterator",
       "id": "list-slice-on-iterator",
       "pack": "python",

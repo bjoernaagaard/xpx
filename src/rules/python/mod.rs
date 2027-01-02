@@ -29,6 +29,7 @@ pub mod import_alias;
 pub mod import_side_effect;
 pub mod int_math_sqrt;
 pub mod interpolated_key;
+pub mod json_unknown_keyword;
 pub mod json_without_type;
 pub mod list_slice_on_iterator;
 pub mod list_wrapped_dict_view;
@@ -109,6 +110,7 @@ pub const RULES: &[&RuleMeta] = &[
     &import_side_effect::RULE,
     &int_math_sqrt::RULE,
     &interpolated_key::RULE,
+    &json_unknown_keyword::RULE,
     &json_without_type::RULE,
     &list_slice_on_iterator::RULE,
     &list_wrapped_dict_view::RULE,
@@ -481,6 +483,16 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 }
 
 fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
+    if !call.arguments.keywords.is_empty()
+        && (call.func.is_name_expr()
+            || matches!(
+                last_identifier(&call.func),
+                Some("load" | "loads" | "dump" | "dumps")
+            ))
+        && checker.is_rule_enabled(&json_unknown_keyword::RULE)
+    {
+        json_unknown_keyword::check(checker, call);
+    }
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
             if checker.is_rule_enabled(&json_without_type::RULE) {

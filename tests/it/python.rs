@@ -5737,3 +5737,215 @@ fn counter_fromkeys_skips_exclusions_shadowing_and_replacements() {
         ["Counter.fromkeys('ab', 0)"]
     );
 }
+
+#[test]
+fn json_unknown_keyword_reports_invalid_kwargs_without_fix() {
+    let rule = "json-unknown-keyword";
+    let source = "\
+import io
+import json
+import json as j
+from json import loads, load, dumps as encode_json, dump
+
+def f(text: str, buf: io.StringIO) -> None:
+    json.loads(text, encoding='utf-8')
+    json.load(buf, encoding='latin-1')
+    json.dumps(text, ensure_ascii=False, encoding='utf-8')
+    json.dump(text, buf, use_decimal=True)
+    j.loads(text, encoding='utf-8', use_decimal=True)
+    loads(text, fp=buf)
+    load(buf, s=text)
+    encode_json(text, fp=buf, strict=False)
+    dump(text, buf, s=text)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "encoding='utf-8'",
+            "encoding='latin-1'",
+            "encoding='utf-8'",
+            "use_decimal=True",
+            "encoding='utf-8'",
+            "use_decimal=True",
+            "fp=buf",
+            "s=text",
+            "fp=buf",
+            "strict=False",
+            "s=text",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert_eq!(result.diagnostics.len(), 11);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| { d.fix.is_none() && d.severity == xpx::registry::Severity::Error })
+    );
+    assert!(result.diagnostics[0].message.contains("JSONDecoder"));
+    assert!(result.diagnostics[0].message.contains("non-UTF-8"));
+    assert!(result.diagnostics[2].message.contains("JSONEncoder"));
+    assert!(result.diagnostics[3].message.contains("JSONEncoder"));
+    assert!(result.diagnostics[7].message.contains("json.loads"));
+    assert!(result.diagnostics[7].message.contains("multiple values"));
+    assert!(!result.diagnostics[7].message.contains("JSONDecoder"));
+}
+
+#[test]
+fn json_unknown_keyword_gates_array_hook_by_target_version() {
+    let rule = "json-unknown-keyword";
+    let rule_set = rules(rule);
+    let source = "\
+import io
+import json
+
+def f(text: str, buf: io.StringIO) -> None:
+    json.loads(text, array_hook=tuple)
+    json.load(buf, array_hook=tuple)
+    json.dumps([1], array_hook=tuple)
+    json.dump([1], buf, array_hook=tuple)
+";
+    for version in [
+        xpx::python_ast::PythonVersion::PY313,
+        xpx::python_ast::PythonVersion::PY314,
+    ] {
+        let cfg = Config::default().with_target_version(version);
+        let res = xpx::check_source_with_config(source, Path::new("example.py"), &rule_set, &cfg);
+        assert_eq!(res.diagnostics.len(), 4, "{version:?}");
+        assert!(res.diagnostics[0].message.contains("Python 3.15"));
+        assert!(res.diagnostics[1].message.contains("Python 3.15"));
+        assert!(res.diagnostics[2].message.contains("JSONEncoder"));
+        assert!(res.diagnostics[3].message.contains("JSONEncoder"));
+    }
+
+    let cfg_315 = Config::default().with_target_version(xpx::python_ast::PythonVersion::PY315);
+    let res_315 =
+        xpx::check_source_with_config(source, Path::new("example.py"), &rule_set, &cfg_315);
+    assert_eq!(res_315.diagnostics.len(), 2);
+    assert!(
+        res_315
+            .diagnostics
+            .iter()
+            .all(|d| d.message.contains("JSONEncoder"))
+    );
+
+    let guarded = "\
+import io
+import json
+import sys
+
+if sys.version_info >= (3, 15):
+    top_level = json.loads('[1]', array_hook=tuple)
+else:
+    top_level = tuple(json.loads('[1]'))
+
+def f(text: str, buf: io.StringIO, flag: bool) -> None:
+    if sys.version_info >= (3, 15):
+        data = json.loads(text, array_hook=tuple)
+        other = json.load(buf, array_hook=tuple)
+    else:
+        data = tuple(json.loads(text))
+    if sys.version_info < (3, 15):
+        fallback = tuple(json.loads(text))
+    else:
+        fallback = json.loads(text, array_hook=tuple)
+    if (3, 15) <= sys.version_info and flag:
+        json.loads(text, array_hook=tuple)
+    if sys.version_info[:2] > (3, 14):
+        json.loads(text, array_hook=tuple)
+    if sys.version_info[:3] >= (3, 15, 0):
+        json.loads(text, array_hook=tuple)
+    if sys.version_info >= (3, 15) and json.loads('[1]', array_hook=tuple) == (1,):
+        print('ok')
+    if flag:
+        pass
+    elif sys.version_info >= (3, 15):
+        json.loads(text, array_hook=tuple)
+    inline = json.loads(text, array_hook=tuple) if sys.version_info >= (3, 15) else tuple(json.loads(text))
+";
+    let cfg_313 = Config::default().with_target_version(xpx::python_ast::PythonVersion::PY313);
+    let res_guarded =
+        xpx::check_source_with_config(guarded, Path::new("example.py"), &rule_set, &cfg_313);
+    assert!(res_guarded.diagnostics.is_empty(), "{res_guarded:?}");
+
+    let still_bad = "\
+import io
+import json
+import sys
+
+def f(text: str, buf: io.StringIO, flag: bool) -> None:
+    if sys.version_info >= (3, 15):
+        json.loads(text, encoding='utf-8')
+        json.dumps([1], array_hook=tuple)
+    else:
+        json.loads(text, array_hook=tuple)
+    if sys.version_info >= (3, 14):
+        json.loads(text, array_hook=tuple)
+    if sys.version_info > (3, 14):
+        json.loads(text, array_hook=tuple)
+    if sys.platform == 'linux':
+        json.loads(text, array_hook=tuple)
+    if sys.version_info >= (3, 15) or flag:
+        json.loads(text, array_hook=tuple)
+";
+    let res_bad =
+        xpx::check_source_with_config(still_bad, Path::new("example.py"), &rule_set, &cfg_313);
+    let spans: Vec<&str> = res_bad
+        .diagnostics
+        .iter()
+        .map(|d| &still_bad[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "encoding='utf-8'",
+            "array_hook=tuple",
+            "array_hook=tuple",
+            "array_hook=tuple",
+            "array_hook=tuple",
+            "array_hook=tuple",
+            "array_hook=tuple",
+        ]
+    );
+    assert!(res_bad.diagnostics[1].message.contains("JSONEncoder"));
+}
+
+#[test]
+fn json_unknown_keyword_stays_silent_on_valid_and_guarded_calls() {
+    let rule = "json-unknown-keyword";
+    let valid_calls = "\
+import io
+import json
+
+def f(text: str, buf: io.StringIO, opts: dict, CustomDecoder, CustomEncoder) -> None:
+    json.loads(s=text, object_hook=None, parse_float=float, parse_int=int, parse_constant=None, object_pairs_hook=None, strict=False, array_hook=tuple)
+    json.load(fp=buf, object_hook=None, parse_float=float, parse_int=int, parse_constant=None, object_pairs_hook=None, strict=False, array_hook=tuple)
+    json.dumps(obj=text, skipkeys=False, ensure_ascii=True, check_circular=True, allow_nan=True, indent=2, separators=(',', ':'), default=str, sort_keys=True)
+    json.dump(obj=text, fp=buf, skipkeys=False, ensure_ascii=True, check_circular=True, allow_nan=True, indent=2, separators=(',', ':'), default=str, sort_keys=True)
+    json.loads(text, cls=CustomDecoder, encoding='utf-8')
+    json.dumps(text, cls=CustomEncoder, use_decimal=True)
+    json.loads(text, **opts)
+    json.loads(text, encoding='utf-8', **opts)
+    json.dump(text, buf, use_decimal=True, **opts)
+    json.load(open('data.json', encoding='utf-8'))
+";
+    assert!(marked(rule, valid_calls).is_empty(), "{valid_calls}");
+
+    for source in [
+        "import simplejson\nsimplejson.loads(text, use_decimal=True)\n",
+        "import simplejson as json\njson.loads(text, use_decimal=True)\n",
+        "try:\n    import simplejson as json\nexcept ImportError:\n    import json\njson.loads(text, use_decimal=True)\n",
+        "try:\n    import json\nexcept ImportError:\n    import simplejson as json\njson.loads(text, use_decimal=True)\n",
+        "import json\njson = other\njson.loads(text, encoding='utf-8')\n",
+        "import json\ndef f(json):\n    json.loads(text, encoding='utf-8')\n",
+        "from json import loads\ndef f(loads):\n    loads(text, encoding='utf-8')\n",
+        "import json\nfrom compat import *\njson.loads(text, encoding='utf-8')\n",
+        "import json\ndef f[json](x):\n    return json.loads(x, encoding='utf-8')\n",
+        "import simplejson as json\nclass C:\n    if flag:\n        import json\n    x = json.loads(text, encoding='utf-8')\n",
+        "import json as __j\nclass C:\n    def f(self, text):\n        return __j.loads(text, encoding='utf-8')\n",
+        "import json\nimport pytest\nwith pytest.raises(TypeError):\n    json.loads('1', encoding='utf-8')\n",
+        "json.loads(text, encoding='utf-8')\n",
+    ] {
+        assert!(marked(rule, source).is_empty(), "unexpected hit:\n{source}");
+    }
+}
