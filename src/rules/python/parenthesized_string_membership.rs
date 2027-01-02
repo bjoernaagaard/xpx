@@ -13,13 +13,15 @@ pub static RULE: RuleMeta = RuleMeta {
     summary: "Avoid parenthesized string literals in membership tests where parentheses do not make a tuple.",
 };
 
-const IN_MESSAGE: &str = "These parentheses do not make a tuple, so this is a substring test: \
-    an empty string or part of the text also matches. Compare with ==, or add a comma for a \
-    one-item tuple.";
+const IN_MESSAGE: &str = "These parentheses do not make a tuple, so `in` performs a substring \
+    test that is True for empty strings and substrings. If you intended a whole-string \
+    comparison, use `==` or add a comma for a one-item tuple; if a substring test is intended, \
+    remove the parentheses.";
 
-const NOT_IN_MESSAGE: &str = "These parentheses do not make a tuple, so this is a substring test: \
-    an empty string or part of the text also matches. Compare with !=, or add a comma for a \
-    one-item tuple.";
+const NOT_IN_MESSAGE: &str = "These parentheses do not make a tuple, so `not in` performs a \
+    substring test that is False for empty strings and substrings. If you intended a whole-string \
+    comparison, use `!=` or add a comma for a one-item tuple; if a substring test is intended, \
+    remove the parentheses.";
 
 pub fn check(checker: &mut Checker<'_>, cmp: &ExprCompare) {
     let Some((left, op @ (CmpOp::In | CmpOp::NotIn), right @ Expr::StringLiteral(string))) =

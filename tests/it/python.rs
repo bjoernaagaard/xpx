@@ -3528,8 +3528,14 @@ def inspect(kind: str, cons: dict[str, str], mode: str, tag: str) -> tuple[bool,
     let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
     assert_eq!(result.diagnostics.len(), 15);
     assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
-    assert!(result.diagnostics[0].message.contains("Compare with =="));
-    assert!(result.diagnostics[2].message.contains("Compare with !="));
+    let in_msg = &result.diagnostics[0].message;
+    assert!(in_msg.contains("True for empty strings and substrings"));
+    assert!(in_msg.contains("If you intended a whole-string comparison, use `==`"));
+    assert!(in_msg.contains("if a substring test is intended, remove the parentheses"));
+    let not_in_msg = &result.diagnostics[2].message;
+    assert!(not_in_msg.contains("False for empty strings and substrings"));
+    assert!(not_in_msg.contains("If you intended a whole-string comparison, use `!=`"));
+    assert!(not_in_msg.contains("if a substring test is intended, remove the parentheses"));
 }
 
 #[test]
