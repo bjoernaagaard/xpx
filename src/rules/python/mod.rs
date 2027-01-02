@@ -65,8 +65,8 @@ use std::fmt::Write;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{Truthiness, any_over_expr};
 use ruff_python_ast::{
-    Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator, ParameterWithDefault,
-    Parameters, Stmt, StmtFor, UnaryOp,
+    BoolOp, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator,
+    ParameterWithDefault, Parameters, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::{Binding, BindingId, BindingKind, Modules, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
@@ -75,8 +75,8 @@ use crate::checker::{Checker, expr_head_name};
 use crate::edits::{has_class_scope_name_collision, is_unconditional_in_scope};
 use crate::registry::{FixSafety, RuleMeta};
 use crate::rules::{
-    ambiguous_class_binding, current_suite, is_integer_literal, is_unshadowed_builtin,
-    last_identifier, lists_every_argument,
+    ambiguous_class_binding, current_suite, int_value, is_integer_literal, is_unshadowed_builtin,
+    last_identifier, lists_every_argument, previous_siblings, suites_in_scope,
 };
 
 pub const RULES: &[&RuleMeta] = &[
@@ -1267,84 +1267,179 @@ fn strptime_directives(fmt: &str) -> impl Iterator<Item = StrptimeDirective<'_>>
     })
 }
 
-fn in_version_info_guard(checker: &Checker<'_>, range: TextRange) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VersionGuard {
+    // Class/module body reads opt out of any version-dependent branch.
+    Any,
+    Before314,
+    From315,
+}
+
+fn version_guarded(checker: &Checker<'_>, range: TextRange, guard: VersionGuard) -> bool {
     let sem = checker.semantic();
-    if sem.current_expressions().any(|expr| match expr {
-        Expr::If(branch) => {
-            !branch.test.range().contains_range(range)
-                && expr_tests_version_info(checker, &branch.test)
+    let test = |expr: &Expr, truth| guard.matches(checker, expr, truth);
+    let filtered = |generators: &[Comprehension]| {
+        generators
+            .iter()
+            .take_while(|g| !g.iter.range().contains_range(range))
+            .flat_map(|g| &g.ifs)
+            .take_while(|e| !e.range().contains_range(range))
+            .any(|e| test(e, true))
+    };
+    if sem.current_expressions().any(|e| match e {
+        Expr::If(i) if !i.test.range().contains_range(range) => {
+            test(&i.test, i.body.range().contains_range(range))
         }
-        Expr::BoolOp(bool_op) => bool_op
+        Expr::BoolOp(op) => op
             .values
             .iter()
-            .take_while(|val| !val.range().contains_range(range))
-            .any(|val| expr_tests_version_info(checker, val)),
+            .take_while(|v| v.end() <= range.start())
+            .any(|v| test(v, op.op == BoolOp::And)),
+        Expr::ListComp(c) => filtered(&c.generators),
+        Expr::SetComp(c) => filtered(&c.generators),
+        Expr::Generator(c) => filtered(&c.generators),
+        Expr::DictComp(c) => filtered(&c.generators),
         _ => false,
     }) {
         return true;
     }
-    sem.current_statements()
-        .any(|stmt| stmt_guards_with_version_info(checker, stmt, range))
-}
-
-fn stmt_guards_with_version_info(checker: &Checker<'_>, stmt: &Stmt, range: TextRange) -> bool {
-    if !matches!(stmt, Stmt::If(_) | Stmt::While(_) | Stmt::Match(_)) {
-        return false;
-    }
     let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains_range(range));
-    checker.with_eval_scope(checker.guard_scope(stmt), || match stmt {
-        Stmt::If(if_stmt) if !if_stmt.test.range().contains_range(range) => {
-            if expr_tests_version_info(checker, &if_stmt.test) {
-                return true;
+    if sem.current_statements().any(|stmt| {
+        checker.with_eval_scope(checker.guard_scope(stmt), || match stmt {
+            Stmt::If(branch) => {
+                // Reaching a later clause implies every earlier test failed.
+                let tests = std::iter::once((&*branch.test, &branch.body)).chain(
+                    branch
+                        .elif_else_clauses
+                        .iter()
+                        .filter_map(|clause| Some((clause.test.as_ref()?, &clause.body))),
+                );
+                tests
+                    .take_while(|(e, _)| e.end() <= range.start())
+                    .any(|(e, body)| test(e, contains(body)))
             }
-            if contains(&if_stmt.body) {
-                return false;
+            Stmt::While(w) if !w.test.range().contains_range(range) => {
+                test(&w.test, contains(&w.body))
             }
-            for clause in &if_stmt.elif_else_clauses {
-                if let Some(test) = &clause.test {
-                    if test.range().contains_range(range) {
-                        return false;
-                    }
-                    if expr_tests_version_info(checker, test) {
-                        return true;
-                    }
-                }
-                if contains(&clause.body) {
-                    return false;
-                }
+            Stmt::Match(m) => {
+                (guard == VersionGuard::Any
+                    && !m.subject.range().contains_range(range)
+                    && test(&m.subject, true))
+                    || m.cases.iter().any(|case| {
+                        contains(&case.body) && case.guard.as_deref().is_some_and(|e| test(e, true))
+                    })
             }
-            false
-        }
-        Stmt::While(while_stmt) if !while_stmt.test.range().contains_range(range) => {
-            expr_tests_version_info(checker, &while_stmt.test)
-        }
-        Stmt::Match(match_stmt) if !match_stmt.subject.range().contains_range(range) => {
-            expr_tests_version_info(checker, &match_stmt.subject)
-                || match_stmt.cases.iter().any(|case| {
-                    contains(&case.body)
-                        && case
-                            .guard
-                            .as_deref()
-                            .is_some_and(|guard| expr_tests_version_info(checker, guard))
-                })
-        }
-        _ => false,
-    })
+            _ => false,
+        })
+    }) {
+        return true;
+    }
+    let exits = |body: &[Stmt]| {
+        matches!(
+            body.last(),
+            Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_))
+        )
+    };
+    guard != VersionGuard::Any
+        && suites_in_scope(checker)
+            .iter()
+            .flat_map(previous_siblings)
+            .any(|stmt| {
+                let Stmt::If(branch) = stmt else { return false };
+                (exits(&branch.body) && test(&branch.test, false))
+                    || matches!(&*branch.elif_else_clauses, [other]
+                        if other.test.is_none() && exits(&other.body) && test(&branch.test, true))
+            })
 }
 
-fn expr_tests_version_info(checker: &Checker<'_>, expr: &Expr) -> bool {
-    any_over_expr(expr, |sub| {
-        is_version_info_expr(checker, sub)
-            || (sub.is_name_expr()
-                && checker.all_assignments_match(sub, |rhs| {
-                    any_over_expr(rhs, |inner| is_version_info_expr(checker, inner))
-                }))
-    })
+impl VersionGuard {
+    fn matches(self, checker: &Checker<'_>, expr: &Expr, truth: bool) -> bool {
+        if self == Self::Any {
+            let sem = checker.semantic();
+            let version = |e: &Expr| sem.matches_qualified_name(e, &["sys", "version_info"]);
+            return any_over_expr(expr, |e| {
+                version(e) || checker.all_assignments_match(e, |rhs| any_over_expr(rhs, version))
+            });
+        }
+        match expr {
+            Expr::BoolOp(op) if truth == (op.op == BoolOp::And) => {
+                op.values.iter().any(|v| self.matches(checker, v, truth))
+            }
+            Expr::UnaryOp(op) if op.op == UnaryOp::Not => {
+                self.matches(checker, &op.operand, !truth)
+            }
+            Expr::Name(_) => {
+                checker.all_assignments_match(expr, |rhs| self.comparison(checker, rhs, truth))
+            }
+            _ => self.comparison(checker, expr, truth),
+        }
+    }
+
+    fn comparison(self, checker: &Checker<'_>, expr: &Expr, truth: bool) -> bool {
+        let Expr::Compare(cmp) = expr else {
+            return false;
+        };
+        let Some((left, op, right)) = cmp.as_single() else {
+            return false;
+        };
+        let op = if truth { *op } else { op.negate() };
+        // Orient the comparison so the version, not its literal bound, comes first.
+        let (version, bound) =
+            match (self, op) {
+                (Self::From315, CmpOp::Gt | CmpOp::GtE)
+                | (Self::Before314, CmpOp::Lt | CmpOp::LtE) => (left, right),
+                (Self::From315, CmpOp::Lt | CmpOp::LtE)
+                | (Self::Before314, CmpOp::Gt | CmpOp::GtE) => (right, left),
+                (_, CmpOp::Eq) if left.is_tuple_expr() => (right, left),
+                (_, CmpOp::Eq) => (left, right),
+                _ => return false,
+            };
+        let Expr::Tuple(tuple) = bound else {
+            return false;
+        };
+        let [major, minor, rest @ ..] = tuple.elts.as_slice() else {
+            return false;
+        };
+        let (Some(major), Some(minor)) = (int_value(major), int_value(minor)) else {
+            return false;
+        };
+        let Some(width) = version_width(checker, version) else {
+            return false;
+        };
+        let strict = matches!(op, CmpOp::Gt | CmpOp::Lt);
+        // A full version exceeds its (major, minor) prefix, unlike [:2].
+        match self {
+            Self::From315 => {
+                (major, minor) >= (3, 15) || (strict && width == 2 && (major, minor) == (3, 14))
+            }
+            Self::Before314 if (major, minor) == (3, 14) => {
+                let zero_patch =
+                    rest.is_empty() || matches!(rest, [patch] if int_value(patch) == Some(0));
+                zero_patch && (width > tuple.elts.len() || (strict && width == tuple.elts.len()))
+            }
+            Self::Before314 => (major, minor) < (3, 14),
+            Self::Any => false,
+        }
+    }
 }
 
-fn is_version_info_expr(checker: &Checker<'_>, expr: &Expr) -> bool {
-    matches!(expr, Expr::Attribute(_) | Expr::Name(_))
-        && checker
-            .semantic()
-            .matches_qualified_name(expr, &["sys", "version_info"])
+fn version_width(checker: &Checker<'_>, version: &Expr) -> Option<usize> {
+    let (base, width) = match version {
+        Expr::Subscript(sub) => {
+            let slice = sub.slice.as_slice_expr()?;
+            let lower = slice.lower.as_deref();
+            let width = usize::try_from(int_value(slice.upper.as_deref()?)?).ok()?;
+            if slice.step.is_some()
+                || lower.is_some_and(|e| int_value(e) != Some(0))
+                || !matches!(width, 2 | 3)
+            {
+                return None;
+            }
+            (&*sub.value, width)
+        }
+        _ => (version, 5),
+    };
+    let sem = checker.semantic();
+    (sem.matches_qualified_name(base, &["sys", "version_info"]) && imported(checker, base, "sys"))
+        .then_some(width)
 }

@@ -1,5 +1,5 @@
 use ruff_python_ast::{
-    CmpOp, Comprehension, Expr, ExprCall, ExprName, Stmt, StmtClassDef, StmtFunctionDef,
+    Expr, ExprCall, ExprName, Stmt, StmtClassDef, StmtFunctionDef,
     helpers::{any_over_body, any_over_stmt, map_subscript},
 };
 use ruff_python_semantic::{
@@ -14,9 +14,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::{
-    in_raises_context, int_value, last_identifier, previous_siblings, suites_in_scope,
-};
+use crate::rules::{in_raises_context, last_identifier};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/instance-annotations-access",
@@ -56,7 +54,7 @@ pub fn check(checker: &mut Checker<'_>, obj: &ExprName, range: TextRange, probe:
         && !sem.future_annotations_or_stub()
         && let Some(class) = instance_class(sem, obj)
         && !in_raises_context(checker)
-        && !version_guarded(checker, range)
+        && !super::version_guarded(checker, range, super::VersionGuard::Before314)
         && !supplies_annotations(checker, class)
     {
         let (severity, effect) = match probe {
@@ -93,36 +91,10 @@ fn instance_method(sem: &SemanticModel<'_>, scope: &Scope<'_>, method: &StmtFunc
             if matches!(n.id.as_str(), "staticmethod" | "classmethod") && sem.resolve_name(n).is_none()))
 }
 
-fn version_guarded(checker: &Checker<'_>, range: TextRange) -> bool {
-    let filtered = |generators: &[Comprehension]| {
-        generators
-            .iter()
-            .take_while(|g| !g.iter.range().contains_range(range))
-            .flat_map(|g| &g.ifs)
-            .take_while(|test| !test.range().contains_range(range))
-            .any(|test| super::expr_tests_version_info(checker, test))
-    };
-    super::in_version_info_guard(checker, range)
-        || checker.semantic().current_expressions().any(|e| match e {
-            Expr::ListComp(c) => filtered(&c.generators),
-            Expr::SetComp(c) => filtered(&c.generators),
-            Expr::Generator(c) => filtered(&c.generators),
-            Expr::DictComp(c) => filtered(&c.generators),
-            _ => false,
-        })
-        || suites_in_scope(checker).iter().flat_map(previous_siblings).any(|stmt| {
-            let Stmt::If(branch) = stmt else { return false };
-            let Some(test) = branch.test.as_compare_expr() else { return false };
-            let Some((version, CmpOp::GtE, Expr::Tuple(bound))) = test.as_single() else { return false };
-            matches!(&*bound.elts, [major, minor] if int_value(major) == Some(3) && int_value(minor) == Some(14))
-                && super::is_version_info_expr(checker, version)
-                && matches!(branch.body.last(), Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_)))
-        })
-}
-
 fn supplies_annotations(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
     let sem = checker.semantic();
     let mut inherits_init = true;
+    let mut explicit = Vec::new();
     for base in iter_super_class(class, sem) {
         let Some(id) = checker.scope_id_for_range(base.range()) else {
             continue;
@@ -153,23 +125,27 @@ fn supplies_annotations(checker: &Checker<'_>, class: &StmtClassDef) -> bool {
             let Some(Stmt::FunctionDef(method)) = binding.statement(sem) else {
                 continue;
             };
-            if name == "__init__" && !inherits_init {
-                continue;
-            }
             if name == "__init__" {
-                inherits_init = any_over_body(&method.body, |e| {
-                    let Expr::Call(call) = e else { return false };
-                    let Expr::Attribute(attr) = &*call.func else {
-                        return false;
-                    };
-                    attr.attr.as_str() == "__init__"
-                        && (is_super(&attr.value)
-                            || (matches!(call.arguments.args.first(), Some(Expr::Name(n)) if n.id == "self")
-                                && sem.lookup_attribute(&attr.value).is_some_and(|id| {
-                                    base.bases()
-                                        .iter()
-                                        .any(|b| sem.lookup_attribute(map_subscript(b)) == Some(id))
-                                })))
+                if !inherits_init && !explicit.contains(&id) {
+                    continue;
+                }
+                // A direct B.__init__(self) is independent of whether A calls super().
+                inherits_init = false;
+                any_over_body(&method.body, |e| {
+                    if let Expr::Call(call) = e
+                        && let Expr::Attribute(attr) = &*call.func
+                        && attr.attr.as_str() == "__init__"
+                    {
+                        if is_super(&attr.value) {
+                            inherits_init = true;
+                        } else if matches!(call.arguments.args.first(), Some(Expr::Name(n)) if n.id == "self")
+                            && let Some(target) = sem.lookup_attribute(&attr.value)
+                            && let BindingKind::ClassDefinition(parent) = sem.binding(target).kind
+                        {
+                            explicit.push(parent);
+                        }
+                    }
+                    false
                 });
             }
             if (name == "__new__" || instance_method(sem, scope, method))

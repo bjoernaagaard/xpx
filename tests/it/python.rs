@@ -5911,6 +5911,39 @@ def f(text: str, buf: io.StringIO, flag: bool) -> None:
 }
 
 #[test]
+fn json_unknown_keyword_checks_the_reachable_branch_of_version_flags() {
+    let source = "\
+import json, sys
+PY315 = sys.version_info >= (3, 15)
+def early(text):
+    if sys.version_info < (3, 15): return tuple(json.loads(text))
+    return json.loads(text, array_hook=tuple)
+def named(text):
+    if PY315: return json.loads(text, array_hook=tuple)
+    return tuple(json.loads(text))
+def unsafe_fallback(text, skip):
+    if not PY315 and skip: return ()
+    return json.loads(text, array_hook=list)
+def reversed_flag(text):
+    if PY315: return ()
+    return json.loads(text, array_hook=set)
+";
+    let config = Config::default().with_target_version(xpx::python_ast::PythonVersion::PY313);
+    let result = xpx::check_source_with_config(
+        source,
+        Path::new("example.py"),
+        &rules("json-unknown-keyword"),
+        &config,
+    );
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(spans, ["array_hook=list", "array_hook=set"]);
+}
+
+#[test]
 fn json_unknown_keyword_stays_silent_on_valid_and_guarded_calls() {
     let rule = "json-unknown-keyword";
     let valid_calls = "\
@@ -6117,6 +6150,58 @@ class InheritsDescriptor(UsesDescriptor):
         marked("instance-annotations-access", source),
         ["self.__annotations__", "getattr(self, '__annotations__')"]
     );
+}
+
+#[test]
+fn instance_annotations_access_tracks_each_explicit_parent_initializer() {
+    let source = "\
+class A:
+    def __init__(self): self.a = 1
+class B:
+    def __init__(self): self.__annotations__ = {'s': int}
+class Both(A, B):
+    def __init__(self):
+        A.__init__(self)
+        B.__init__(self)
+    def read(self): return self.__annotations__
+class OnlyA(A, B):
+    def __init__(self): A.__init__(self)
+    def read(self): return getattr(self, '__annotations__')
+class OnlyB(A, B):
+    def __init__(self): B.__init__(self)
+    def read(self): return self.__annotations__
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["getattr(self, '__annotations__')"]
+    );
+}
+
+#[test]
+fn instance_annotations_access_recognizes_equivalent_early_exits() {
+    for test in [
+        "PY314",
+        "sys.version_info[:2] >= (3, 14)",
+        "sys.version_info >= (3, 14, 0)",
+        "(3, 14) <= sys.version_info",
+        "not sys.version_info < (3, 14)",
+    ] {
+        let source = format!(
+            "\
+import sys
+PY314 = sys.version_info >= (3, 14)
+class Record:
+    x: int
+    def names(self):
+        if {test}: return type(self).__annotations__
+        return self.__annotations__
+"
+        );
+        assert!(
+            marked("instance-annotations-access", &source).is_empty(),
+            "{test}"
+        );
+    }
 }
 
 #[test]

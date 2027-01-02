@@ -64,7 +64,7 @@ fn check_body_read(checker: &mut Checker<'_>, range: TextRange) {
         _ => return,
     };
     if scope_binds_annotations_before(checker, scope, range.start())
-        || super::in_version_info_guard(checker, range)
+        || super::version_guarded(checker, range, super::VersionGuard::Any)
         || !body_has_annotated_name(body)
     {
         return;
