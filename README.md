@@ -1,6 +1,6 @@
 # xpx
 
-`xpx` analyzes Python files with **645 domain rules across 48 active packs**, plus `xpx/invalid-suppression` and `xpx/unused-suppression` for inline ignores. `xpx` ships as a standalone Rust binary built directly on Astral's Python parser and semantic model. Library packs activate only when a file imports a matching module, so unrelated packs skip the file.
+`xpx` analyzes Python files with **674 domain rules across 54 active packs**, plus `xpx/invalid-suppression` and `xpx/unused-suppression` for inline ignores. `xpx` ships as a standalone Rust binary built directly on Astral's Python parser and semantic model. Library packs activate only when a file imports a matching module, so unrelated packs skip the file.
 
 ## Installation
 
@@ -139,27 +139,29 @@ import typing as typing  # noqa: PLC0414  # xpx: ignore[python/import-alias]
 
 ## Rule packs
 
-`xpx rules --format json` lists 647 entries: 645 domain rules across 48 active packs plus 2 inline suppression checks (`xpx`). The `optimize`, `python`, and `xpx` packs run without imports.
+`xpx rules --format json` lists 676 entries: 674 domain rules across 54 active packs plus 2 inline suppression checks (`xpx`). The `optimize`, `python`, and `xpx` packs run without imports.
 
 | Pack | Rules | Pack | Rules | Pack | Rules |
 |---|---:|---|---:|---|---:|
-| `aiohttp` | 2 | `linearmodels` | 24 | `quantile_forest` | 4 |
-| `arch` | 13 | `mapie` | 14 | `scipy` | 44 |
-| `asyncio` | 2 | `mlforecast` | 4 | `shap` | 10 |
-| `category_encoders` | 16 | `model_diagnostics` | 5 | `skfolio` | 7 |
-| `coreforecast` | 3 | `multiprocessing` | 4 | `sklearn` | 49 |
-| `cvxpy` | 8 | `numba` | 1 | `sklego` | 24 |
-| `dask` | 1 | `numpy` | 67 | `skore` | 5 |
-| `dspy` | 11 | `optbinning` | 6 | `skrub` | 6 |
-| `effector` | 8 | `optimize` | 3 | `statsforecast` | 1 |
-| `feature_engine` | 6 | `optuna` | 5 | `statsmodels` | 6 |
-| `fippy` | 7 | `optuna_integration` | 7 | `tslearn` | 8 |
-| `glum` | 6 | `pandas` | 128 | `utilsforecast` | 2 |
-| `hamilton` | 1 | `plotly` | 11 | `venn_abers` | 5 |
-| `hierarchicalforecast` | 1 | `polars` | 11 | `xgboost` | 6 |
-| `interpret` | 5 | `pymc` | 7 | `xpx` | 2 |
+| `aiohttp` | 2 | `lightgbm` | 5 | `pytest` | 4 |
+| `arch` | 13 | `linearmodels` | 24 | `python` | 60 |
+| `asyncio` | 2 | `mapie` | 14 | `quantile_forest` | 4 |
+| `category_encoders` | 16 | `mlforecast` | 4 | `scipy` | 44 |
+| `coreforecast` | 3 | `model_diagnostics` | 5 | `shap` | 10 |
+| `cvxpy` | 8 | `multiprocessing` | 3 | `skfolio` | 7 |
+| `dagster` | 5 | `numba` | 1 | `sklearn` | 49 |
+| `dask` | 1 | `numpy` | 68 | `sklego` | 24 |
+| `dspy` | 11 | `optbinning` | 6 | `skore` | 5 |
+| `effector` | 8 | `optimize` | 3 | `skrub` | 6 |
+| `fastapi` | 2 | `optuna` | 5 | `statsforecast` | 1 |
+| `feature_engine` | 6 | `optuna_integration` | 7 | `statsmodels` | 6 |
+| `fippy` | 7 | `pandas` | 128 | `tslearn` | 8 |
+| `glum` | 6 | `plotly` | 11 | `utilsforecast` | 2 |
+| `hamilton` | 1 | `polars` | 11 | `venn_abers` | 5 |
+| `hierarchicalforecast` | 1 | `pyarrow` | 3 | `xgboost` | 6 |
+| `httpx` | 5 | `pydantic` | 2 | `xpx` | 2 |
+| `interpret` | 5 | `pymc` | 7 |  |  |
 | `joblib` | 1 | `pymoo` | 23 |  |  |
-| `lightgbm` | 5 | `python` | 52 |  |  |
 
 ## Development
 
