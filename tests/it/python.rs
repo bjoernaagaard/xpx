@@ -187,6 +187,148 @@ fn int_math_sqrt_rejects_nonintegral_and_ambiguous_origins() {
 }
 
 #[test]
+fn gzip_fileobj_without_mode_reports_the_whole_call_without_edits() {
+    use xpx::registry::Severity::{Error, Warning};
+
+    let rule = "gzip-fileobj-without-mode";
+    let source = "\
+import gzip as gz
+import compression.gzip
+from compression.gzip import GzipFile as Archive
+from gzip import GzipFile as GZ
+from tempfile import NamedTemporaryFile as Temp
+from io import open as stream
+from builtins import open as builtin_open
+
+with stream(path, 'rb') as src, Temp(delete=False) as tmp:
+    tmp.write(src.read())
+    tmp.seek(0)
+    with gz.GzipFile(fileobj=tmp) as reader:
+        data = reader.read()
+raw: BinaryIO = builtin_open(path, mode='bw')
+GZ(None, None, 9, raw)
+Archive(fileobj=stream(path, 'ab'), mode=None)
+compression.gzip.GzipFile(fileobj=open(path, 'bx'))
+GZ(fileobj=Temp('w+'))
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "gz.GzipFile(fileobj=tmp)",
+            "GZ(None, None, 9, raw)",
+            "Archive(fileobj=stream(path, 'ab'), mode=None)",
+            "compression.gzip.GzipFile(fileobj=open(path, 'bx'))",
+            "GZ(fileobj=Temp('w+'))",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    let diagnostics = &result.diagnostics;
+    assert!(diagnostics.iter().all(|d| d.fix.is_none()));
+    assert_eq!(diagnostics[0].severity, Error);
+    assert_eq!(
+        diagnostics[0].message,
+        "Python 3.15 opens this GzipFile for writing (3.13 and 3.14 read it), because a w+ file now reports mode 'wb+'. Pass mode=\"rb\" to read or mode=\"wb\" to write."
+    );
+    for (diagnostic, mode) in diagnostics[1..4].iter().zip(["wb", "ab", "xb"]) {
+        assert_eq!(diagnostic.severity, Warning);
+        assert_eq!(
+            diagnostic.message,
+            format!("GzipFile warns when it takes write mode from fileobj. Pass mode=\"{mode}\".")
+        );
+    }
+    assert_eq!(diagnostics[4].severity, Error);
+    assert!(diagnostics[4].message.contains("text stream"));
+    assert!(!diagnostics[4].message.contains("3.15"));
+}
+
+#[test]
+fn gzip_fileobj_without_mode_resolves_update_streams() {
+    let source = "\
+from compression import gzip
+import tempfile as temp
+import io
+with open(path, 'r+b') as reader, io.open(path, 'wb+') as writer, gzip.GzipFile(fileobj=writer) as out:
+    gzip.GzipFile(fileobj=reader)
+    out.write(data)
+archive = temp.NamedTemporaryFile(mode='w+b')
+gzip.GzipFile(fileobj=archive)
+gzip.GzipFile(fileobj=temp.TemporaryFile('+bw'))
+gzip.GzipFile(fileobj=open(file=path, mode='b+w'))
+";
+    assert_eq!(
+        marked("gzip-fileobj-without-mode", source),
+        [
+            "gzip.GzipFile(fileobj=writer)",
+            "gzip.GzipFile(fileobj=archive)",
+            "gzip.GzipFile(fileobj=temp.TemporaryFile('+bw'))",
+            "gzip.GzipFile(fileobj=open(file=path, mode='b+w'))",
+        ]
+    );
+}
+
+#[test]
+fn gzip_fileobj_without_mode_skips_explicit_modes_and_unproven_origins() {
+    let source = "\
+import gzip
+from gzip import GzipFile
+import io
+import tempfile
+raw = tempfile.TemporaryFile()
+GzipFile(fileobj=raw, mode='rb')
+GzipFile(None, 'wb', fileobj=raw)
+GzipFile(None, mode, 9, raw)
+GzipFile(fileobj=raw, mode=mode)
+GzipFile(*args, fileobj=raw)
+GzipFile(fileobj=raw, **kwargs)
+GzipFile(None, 'rb', 9, raw, mode=None)
+GzipFile(raw)
+GzipFile(fileobj=io.BytesIO(data))
+GzipFile(fileobj=tempfile.SpooledTemporaryFile())
+GzipFile(fileobj=tempfile.TemporaryFile(**options))
+GzipFile(fileobj=tempfile.NamedTemporaryFile(*args))
+GzipFile(fileobj=tempfile.TemporaryFile('wb'))
+GzipFile(fileobj=open(path, mode))
+GzipFile(fileobj=open(path, 'rb'))
+GzipFile(fileobj=open(path, 'ab+'))
+GzipFile(fileobj=io.open(path, 'x+b'))
+GzipFile(fileobj=open(path, 'w'))
+GzipFile(fileobj=open(path, 'rb', mode='wb'))
+GzipFile(fileobj=open(path, 'wb', **options))
+GzipFile(fileobj=raw.buffer)
+GzipFile(fileobj=make_stream())
+alias = raw
+GzipFile(fileobj=alias)
+raw1, raw2 = open(path, 'w+b')
+GzipFile(fileobj=raw1)
+gzip.open(raw)
+other.GzipFile(fileobj=raw)
+def load(stream): return GzipFile(fileobj=stream)
+def custom(open): return GzipFile(fileobj=open(path, 'w+b'))
+def shadow(gzip): return gzip.GzipFile(fileobj=raw)
+def local(tempfile): return GzipFile(fileobj=tempfile.TemporaryFile())
+";
+    assert_eq!(marked("gzip-fileobj-without-mode", source), [] as [&str; 0]);
+}
+
+#[test]
+fn gzip_fileobj_without_mode_rejects_competing_bindings() {
+    for source in [
+        "import gzip\nf = open(path, 'wb')\ngzip.GzipFile(fileobj=f)\nf = other\n",
+        "import gzip\nwith open(path, 'wb') as f:\n    f = other\n    gzip.GzipFile(fileobj=f)\n",
+        "import gzip\nfrom elsewhere import *\ngzip.GzipFile(fileobj=open(path, 'wb'))\n",
+        "import gzip\nif custom: import other as gzip\ngzip.GzipFile(fileobj=open(path, 'wb'))\n",
+        "from other import GzipFile\nimport gzip\nGzipFile(fileobj=open(path, 'wb'))\n",
+        "import gzip\nimport io\nio = custom\ngzip.GzipFile(fileobj=io.open(path, 'wb'))\n",
+        "import gzip\nfrom elsewhere import open\ngzip.GzipFile(fileobj=open(path, 'wb'))\n",
+    ] {
+        assert!(
+            marked("gzip-fileobj-without-mode", source).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn temporary_directory_discarded_owner() {
     let rule = "temporary-directory-discarded-owner";
     let source = "import tempfile as tmp\nfrom tempfile import TemporaryDirectory as TempDir\nfrom pathlib import Path\na = tmp.TemporaryDirectory().name\nb = Path(TempDir(prefix='job-', delete=True).name)\nc = TempDir().name, TempDir().name\n";
