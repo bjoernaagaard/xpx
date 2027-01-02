@@ -1,5 +1,6 @@
 use ruff_python_ast::helpers::any_over_expr;
-use ruff_python_ast::{ExceptHandler, Expr, ExprAttribute, ExprCall, ExprContext, ExprName, Stmt};
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprContext, ExprName, Stmt};
 use ruff_python_semantic::{BindingKind, Scope, ScopeKind};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -111,41 +112,22 @@ fn scope_binds_annotations_before(
 }
 
 fn body_has_annotated_name(body: &[Stmt]) -> bool {
-    body.iter().any(stmt_has_annotated_name)
-}
-
-fn stmt_has_annotated_name(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::AnnAssign(ann) => ann.simple && ann.target.is_name_expr(),
-        Stmt::If(if_stmt) => {
-            body_has_annotated_name(&if_stmt.body)
-                || if_stmt
-                    .elif_else_clauses
-                    .iter()
-                    .any(|clause| body_has_annotated_name(&clause.body))
+    struct Finder(bool);
+    impl<'a> StatementVisitor<'a> for Finder {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.0 {
+                return;
+            }
+            match stmt {
+                Stmt::AnnAssign(ann) if ann.simple && ann.target.is_name_expr() => self.0 = true,
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => walk_stmt(self, stmt),
+            }
         }
-        Stmt::For(for_stmt) => {
-            body_has_annotated_name(&for_stmt.body) || body_has_annotated_name(&for_stmt.orelse)
-        }
-        Stmt::While(while_stmt) => {
-            body_has_annotated_name(&while_stmt.body) || body_has_annotated_name(&while_stmt.orelse)
-        }
-        Stmt::With(with_stmt) => body_has_annotated_name(&with_stmt.body),
-        Stmt::Try(try_stmt) => {
-            body_has_annotated_name(&try_stmt.body)
-                || try_stmt.handlers.iter().any(|handler| {
-                    let ExceptHandler::ExceptHandler(h) = handler;
-                    body_has_annotated_name(&h.body)
-                })
-                || body_has_annotated_name(&try_stmt.orelse)
-                || body_has_annotated_name(&try_stmt.finalbody)
-        }
-        Stmt::Match(match_stmt) => match_stmt
-            .cases
-            .iter()
-            .any(|case| body_has_annotated_name(&case.body)),
-        _ => false,
     }
+    let mut finder = Finder(false);
+    finder.visit_body(body);
+    finder.0
 }
 
 fn in_version_info_guard(checker: &Checker<'_>, range: TextRange) -> bool {
@@ -169,59 +151,48 @@ fn in_version_info_guard(checker: &Checker<'_>, range: TextRange) -> bool {
 }
 
 fn stmt_guards_with_version_info(checker: &Checker<'_>, stmt: &Stmt, range: TextRange) -> bool {
-    match stmt {
-        Stmt::If(if_stmt) => {
-            if if_stmt.test.range().contains_range(range) {
+    if !matches!(stmt, Stmt::If(_) | Stmt::While(_) | Stmt::Match(_)) {
+        return false;
+    }
+    let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains_range(range));
+    checker.with_eval_scope(checker.guard_scope(stmt), || match stmt {
+        Stmt::If(if_stmt) if !if_stmt.test.range().contains_range(range) => {
+            if expr_tests_version_info(checker, &if_stmt.test) {
+                return true;
+            }
+            if contains(&if_stmt.body) {
                 return false;
             }
-            checker.with_eval_scope(checker.guard_scope(stmt), || {
-                if expr_tests_version_info(checker, &if_stmt.test) {
-                    return true;
-                }
-                if if_stmt.body.iter().any(|s| s.range().contains_range(range)) {
-                    return false;
-                }
-                for clause in &if_stmt.elif_else_clauses {
-                    if let Some(test) = &clause.test {
-                        if test.range().contains_range(range) {
-                            return false;
-                        }
-                        if expr_tests_version_info(checker, test) {
-                            return true;
-                        }
-                    }
-                    if clause.body.iter().any(|s| s.range().contains_range(range)) {
+            for clause in &if_stmt.elif_else_clauses {
+                if let Some(test) = &clause.test {
+                    if test.range().contains_range(range) {
                         return false;
                     }
+                    if expr_tests_version_info(checker, test) {
+                        return true;
+                    }
                 }
-                false
-            })
-        }
-        Stmt::While(while_stmt) => {
-            !while_stmt.test.range().contains_range(range)
-                && checker.with_eval_scope(checker.guard_scope(stmt), || {
-                    expr_tests_version_info(checker, &while_stmt.test)
-                })
-        }
-        Stmt::Match(match_stmt) => {
-            if match_stmt.subject.range().contains_range(range) {
-                return false;
+                if contains(&clause.body) {
+                    return false;
+                }
             }
-            checker.with_eval_scope(checker.guard_scope(stmt), || {
-                if expr_tests_version_info(checker, &match_stmt.subject) {
-                    return true;
-                }
-                match_stmt.cases.iter().any(|case| {
-                    case.body.iter().any(|s| s.range().contains_range(range))
+            false
+        }
+        Stmt::While(while_stmt) if !while_stmt.test.range().contains_range(range) => {
+            expr_tests_version_info(checker, &while_stmt.test)
+        }
+        Stmt::Match(match_stmt) if !match_stmt.subject.range().contains_range(range) => {
+            expr_tests_version_info(checker, &match_stmt.subject)
+                || match_stmt.cases.iter().any(|case| {
+                    contains(&case.body)
                         && case
                             .guard
                             .as_deref()
                             .is_some_and(|guard| expr_tests_version_info(checker, guard))
                 })
-            })
         }
         _ => false,
-    }
+    })
 }
 
 fn expr_tests_version_info(checker: &Checker<'_>, expr: &Expr) -> bool {
