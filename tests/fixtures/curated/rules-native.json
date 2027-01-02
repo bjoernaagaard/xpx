@@ -490,6 +490,17 @@
       ]
     },
     {
+      "full_id": "python/counter-fromkeys",
+      "id": "counter-fromkeys",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/elementtree-truth-value",
       "id": "elementtree-truth-value",
       "pack": "python",

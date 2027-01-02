@@ -5419,3 +5419,321 @@ class CalleeVariants:
         ["self.__eq__(other)"]
     );
 }
+
+#[test]
+fn counter_fromkeys_reports_direct_and_aliased_class_calls() {
+    let rule = "counter-fromkeys";
+    let source = "\
+import collections
+import collections as col
+from collections import Counter
+from collections import Counter as C
+
+keys = 'abac'
+a = Counter.fromkeys(keys, 0)
+b = Counter.fromkeys(keys)
+c = C.fromkeys(keys, 1)
+d = C.fromkeys(keys)
+e = collections.Counter.fromkeys(keys, 0)
+f = col.Counter.fromkeys(keys)
+
+def build(items):
+    from collections import Counter as LocalCounter
+    return LocalCounter.fromkeys(items, 0)
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "Counter.fromkeys(keys, 0)",
+            "Counter.fromkeys(keys)",
+            "C.fromkeys(keys, 1)",
+            "C.fromkeys(keys)",
+            "collections.Counter.fromkeys(keys, 0)",
+            "col.Counter.fromkeys(keys)",
+            "LocalCounter.fromkeys(items, 0)",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(result.diagnostics.iter().all(|d| {
+        d.fix.is_none()
+            && d.severity == xpx::registry::Severity::Error
+            && d.message
+                == "Counter.fromkeys() raises NotImplementedError. To seed counts, use Counter(dict.fromkeys(keys, 0)); to count occurrences, pass the iterable instead."
+    }));
+}
+
+#[test]
+fn counter_fromkeys_suppresses_explicit_not_implemented_error_handlers() {
+    let rule = "counter-fromkeys";
+    let suppressed = "\
+import builtins
+import contextlib
+import pytest
+import pytest as pt
+from builtins import NotImplementedError as NIE
+from collections import Counter
+from pytest import raises
+
+def tests(self, keys):
+    with pytest.raises(NotImplementedError):
+        Counter.fromkeys(keys, 0)
+    with pt.raises(NotImplementedError, match='fromkeys'):
+        Counter.fromkeys(keys)
+    with raises(expected_exception=NotImplementedError):
+        Counter.fromkeys(keys, 0)
+    with pytest.raises((TypeError, builtins.NotImplementedError)):
+        Counter.fromkeys(keys, 0)
+    with self.assertRaises(NotImplementedError):
+        Counter.fromkeys(keys, 0)
+    with self.assertRaisesRegex(NIE, 'fromkeys'):
+        Counter.fromkeys(keys)
+    with contextlib.suppress(NotImplementedError):
+        Counter.fromkeys(keys, 0)
+    pytest.raises(NotImplementedError, lambda: Counter.fromkeys(keys, 0))
+    self.assertRaises(NotImplementedError, lambda: Counter.fromkeys(keys, 0))
+    self.assertRaisesRegex(NotImplementedError, 'fromkeys', lambda: Counter.fromkeys(keys))
+    try:
+        Counter.fromkeys(keys, 0)
+    except NotImplementedError:
+        pass
+    try:
+        Counter.fromkeys(keys)
+    except (TypeError, NotImplementedError):
+        pass
+    try:
+        Counter.fromkeys(keys, 0)
+    except* NotImplementedError:
+        pass
+    with self.assertRaises(NotImplementedError):
+        (lambda: Counter.fromkeys(keys))()
+    try:
+        (lambda: Counter.fromkeys(keys))()
+    except NotImplementedError:
+        pass
+    with pytest.raises(NotImplementedError):
+        (lambda: (lambda: Counter.fromkeys(keys))())()
+    try:
+        values = (x for x in Counter.fromkeys(keys))
+        eager = list(Counter.fromkeys(s) for s in ['ab'])
+    except NotImplementedError:
+        pass
+";
+    assert!(marked(rule, suppressed).is_empty(), "{suppressed}");
+}
+
+#[test]
+fn counter_fromkeys_reports_unprotected_handler_edge_cases() {
+    let rule = "counter-fromkeys";
+    let still_reported = "\
+import pytest
+from collections import Counter
+
+def raises(exc):
+    return contextlib.nullcontext()
+
+def cases(self, keys):
+    with pytest.raises(ValueError):
+        Counter.fromkeys(keys, 1)
+    with pytest.raises(Exception):
+        Counter.fromkeys(keys, 2)
+    with self.assertRaises(TypeError):
+        Counter.fromkeys(keys, 3)
+    with pytest.warns(UserWarning):
+        Counter.fromkeys(keys, 4)
+    with raises(NotImplementedError):
+        Counter.fromkeys(keys, 5)
+    try:
+        Counter.fromkeys(keys, 6)
+    except ValueError:
+        pass
+    try:
+        Counter.fromkeys(keys, 7)
+    except Exception:
+        pass
+    try:
+        Counter.fromkeys(keys, 8)
+    except:
+        pass
+    try:
+        work()
+    except NotImplementedError:
+        Counter.fromkeys(keys, 9)
+    else:
+        Counter.fromkeys(keys, 10)
+    finally:
+        Counter.fromkeys(keys, 11)
+    try:
+        def inner(k):
+            return Counter.fromkeys(k, 12)
+    except NotImplementedError:
+        pass
+    with pytest.raises(NotImplementedError):
+        fn = lambda k: Counter.fromkeys(k, 13)
+    self.assertRaises(NotImplementedError, Counter.fromkeys(keys, 14))
+    with pytest.raises(NotImplementedError, match=Counter.fromkeys(keys, 15)):
+        pass
+    try:
+        stored = lambda: (lambda: Counter.fromkeys(keys, 17))()
+        deferred_gen = (Counter.fromkeys(s, 18) for s in ['ab'])
+    except NotImplementedError:
+        pass
+    (lambda: Counter.fromkeys(keys, 19))()
+
+def shadowed_error(keys):
+    NotImplementedError = ValueError
+    try:
+        return Counter.fromkeys(keys, 16)
+    except NotImplementedError:
+        return None
+";
+    assert_eq!(
+        marked(rule, still_reported),
+        [
+            "Counter.fromkeys(keys, 1)",
+            "Counter.fromkeys(keys, 2)",
+            "Counter.fromkeys(keys, 3)",
+            "Counter.fromkeys(keys, 4)",
+            "Counter.fromkeys(keys, 5)",
+            "Counter.fromkeys(keys, 6)",
+            "Counter.fromkeys(keys, 7)",
+            "Counter.fromkeys(keys, 8)",
+            "Counter.fromkeys(keys, 9)",
+            "Counter.fromkeys(keys, 10)",
+            "Counter.fromkeys(keys, 11)",
+            "Counter.fromkeys(k, 12)",
+            "Counter.fromkeys(k, 13)",
+            "Counter.fromkeys(keys, 14)",
+            "Counter.fromkeys(keys, 15)",
+            "Counter.fromkeys(keys, 17)",
+            "Counter.fromkeys(s, 18)",
+            "Counter.fromkeys(keys, 19)",
+            "Counter.fromkeys(keys, 16)",
+        ]
+    );
+}
+
+#[test]
+fn counter_fromkeys_respects_writes_after_the_alias_disappears() {
+    for patch in [
+        "from collections import Counter as C\nC.fromkeys = dict.fromkeys\ndel C",
+        "import collections as col\ncol.Counter.fromkeys = dict.fromkeys\ncol = None",
+        "class Patch:\n    from collections import Counter as C\n    C.fromkeys = dict.fromkeys",
+    ] {
+        let source =
+            format!("{patch}\nfrom collections import Counter\nCounter.fromkeys('ab', 0)\n");
+        assert!(marked("counter-fromkeys", &source).is_empty(), "{patch}");
+    }
+}
+
+#[test]
+fn counter_fromkeys_distinguishes_consumed_and_stored_generators() {
+    let source = "\
+from collections import Counter
+from unittest import TestCase
+with TestCase().assertRaises(NotImplementedError):
+    values = [*(Counter.fromkeys(s) for s in ['ab'])]
+with TestCase().assertRaises(NotImplementedError):
+    value, = (Counter.fromkeys(s) for s in ['ab'])
+with TestCase().assertRaises(NotImplementedError):
+    values = [x for x in (Counter.fromkeys(s) for s in ['ab'])]
+with TestCase().assertRaises(NotImplementedError):
+    values = Counter(Counter.fromkeys(s) for s in ['ab'])
+try:
+    stored = (Counter.fromkeys(s, 0) for s in ['ab'])
+except NotImplementedError:
+    pass
+next(stored)
+";
+    assert_eq!(
+        marked("counter-fromkeys", source),
+        ["Counter.fromkeys(s, 0)"]
+    );
+}
+
+#[test]
+fn counter_fromkeys_skips_exclusions_shadowing_and_replacements() {
+    let rule = "counter-fromkeys";
+    for src in [
+        "from collections import Counter\ndict.fromkeys('ab', 0)\n",
+        "from collections import Counter\nclass MyCounter(Counter):\n    pass\nMyCounter.fromkeys('ab')\n",
+        "from collections import Counter\nobj.fromkeys('ab')\n",
+        "from collections import Counter\nCounter().fromkeys('ab', 0)\n",
+        "from collections import Counter\nc = Counter()\nc.fromkeys('ab', 0)\n",
+        "from collections import Counter\nref = Counter.fromkeys\n",
+        "from collections import Counter\nCounter.fromkeys(*args)\nCounter.fromkeys('ab', *rest)\n",
+        "from collections import Counter\nCounter.fromkeys('ab', v=0)\nCounter.fromkeys(**kw)\n",
+        "from collections import Counter\nCounter.fromkeys()\nCounter.fromkeys('a', 0, 1)\n",
+        "from collections import Counter\ndef f(Counter):\n    return Counter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nCounter.fromkeys('ab', 0)\nCounter = Custom\n",
+        "from collections import Counter\ndef patch():\n    global Counter\n    Counter = Custom\nCounter.fromkeys('ab', 0)\n",
+        "if flag:\n    from collections import Counter\nCounter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nfrom other import *\nCounter.fromkeys('ab', 0)\n",
+        "from collections import *\nCounter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nx: Counter.fromkeys('ab', 0)\ntype T = Counter.fromkeys('ab', 0)\n",
+        "from collections import Counter\ndef f[Counter](keys):\n    return Counter.fromkeys(keys, 0)\n",
+        "from collections import Counter as __C\nclass A:\n    def f(self):\n        return __C.fromkeys('ab', 0)\n",
+        "from collections import Counter\nclass A:\n    x = Counter.fromkeys('ab', 0)\n    Counter = Custom\n",
+        "class Counter:\n    @classmethod\n    def fromkeys(cls, keys, v=0):\n        return {}\nCounter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nCounter.fromkeys = custom\nCounter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nCounter.fromkeys = custom\ndef f(keys):\n    return Counter.fromkeys(keys, 0)\n",
+        "import collections\ncollections.Counter.fromkeys = custom\ncollections.Counter.fromkeys('ab', 0)\n",
+        "from collections import Counter\nfrom collections import Counter as C\nCounter.fromkeys = dict.fromkeys\nC.fromkeys('ab', 0)\n",
+        "import collections\nfrom collections import Counter\ncollections.Counter.fromkeys = dict.fromkeys\nCounter.fromkeys('ab', 0)\n",
+        "import collections\ncollections.Counter = dict\ncollections.Counter.fromkeys('ab', 0)\n",
+        "import collections\nsetattr(collections, 'Counter', dict)\ncollections.Counter.fromkeys('ab', 0)\n",
+        "from collections import Counter\ndef f():\n    Counter.fromkeys = dict.fromkeys\n    return [Counter.fromkeys(s, 0) for s in ['ab']]\n",
+        "from collections import Counter\nclass Patch:\n    Counter.fromkeys = dict.fromkeys\nCounter.fromkeys('ab', 0)\n",
+    ] {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+
+    let mut after_64_refs = String::from("from collections import Counter\n");
+    for _ in 0..64 {
+        after_64_refs.push_str("Counter()\n");
+    }
+    let mut over_budget = after_64_refs.clone();
+    for _ in 0..200 {
+        over_budget.push_str("Counter()\n");
+    }
+    over_budget.push_str("Counter.fromkeys('ab', 0)\n");
+    assert_eq!(marked(rule, &over_budget), [] as [&str; 0]);
+
+    let mut after_64_no_write = after_64_refs.clone();
+    after_64_no_write.push_str("Counter.fromkeys('ab', 0)\n");
+    assert_eq!(
+        marked(rule, &after_64_no_write),
+        ["Counter.fromkeys('ab', 0)"]
+    );
+
+    after_64_refs.push_str("Counter.fromkeys = dict.fromkeys\nCounter.fromkeys('ab', 0)\n");
+    assert_eq!(marked(rule, &after_64_refs), [] as [&str; 0]);
+
+    assert_eq!(
+        marked(
+            rule,
+            "from collections import Counter\nCounter.fromkeys('ab', 0)\nCounter.fromkeys = custom\n",
+        ),
+        ["Counter.fromkeys('ab', 0)"]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "from collections import Counter\ndef f():\n    x = [Counter.fromkeys(s, 0) for s in ['ab']]\n    Counter.fromkeys = dict.fromkeys\n    return x\n",
+        ),
+        ["Counter.fromkeys(s, 0)"]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "from collections import Counter\ndef patch():\n    Counter.fromkeys = custom\nCounter.fromkeys('ab', 0)\n",
+        ),
+        ["Counter.fromkeys('ab', 0)"]
+    );
+    assert_eq!(
+        marked(
+            rule,
+            "from collections import Counter\nclass Helper:\n    def patch(self):\n        Counter.fromkeys = custom\nCounter.fromkeys('ab', 0)\n",
+        ),
+        ["Counter.fromkeys('ab', 0)"]
+    );
+}

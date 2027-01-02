@@ -8,6 +8,7 @@ pub mod comprehension_merges_dicts;
 pub mod comprehension_multi_line;
 pub mod comprehension_two_fors;
 pub mod context_decorator_on_deferred_function;
+pub mod counter_fromkeys;
 pub mod counting_loop_without_counter;
 pub mod deprecated_without_decorator;
 pub mod dict_str_any;
@@ -87,6 +88,7 @@ pub const RULES: &[&RuleMeta] = &[
     &comprehension_multi_line::RULE,
     &comprehension_two_fors::RULE,
     &context_decorator_on_deferred_function::RULE,
+    &counter_fromkeys::RULE,
     &counting_loop_without_counter::RULE,
     &deprecated_without_decorator::RULE,
     &dict_str_any::RULE,
@@ -521,6 +523,12 @@ fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 && checker.is_rule_enabled(&userdict_popitem_bypasses_override::RULE) =>
         {
             userdict_popitem_bypasses_override::check_call(checker, call, a);
+        }
+        Expr::Attribute(a)
+            if a.attr.as_str() == "fromkeys"
+                && checker.is_rule_enabled(&counter_fromkeys::RULE) =>
+        {
+            counter_fromkeys::check(checker, call, a);
         }
         Expr::Attribute(a)
             if a.attr.as_str() == "get"
