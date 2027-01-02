@@ -54,7 +54,7 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribu
 
 fn check_body_read(checker: &mut Checker<'_>, range: TextRange) {
     let sem = checker.semantic();
-    if sem.future_annotations_or_stub() {
+    if sem.future_annotations_or_stub() || sem.in_deferred_type_alias_value() {
         return;
     }
     let scope = sem.current_scope();
@@ -197,11 +197,28 @@ fn stmt_guards_with_version_info(checker: &Checker<'_>, stmt: &Stmt, range: Text
                 false
             })
         }
-        Stmt::Match(match_stmt) => {
-            !match_stmt.subject.range().contains_range(range)
+        Stmt::While(while_stmt) => {
+            !while_stmt.test.range().contains_range(range)
                 && checker.with_eval_scope(checker.guard_scope(stmt), || {
-                    expr_tests_version_info(checker, &match_stmt.subject)
+                    expr_tests_version_info(checker, &while_stmt.test)
                 })
+        }
+        Stmt::Match(match_stmt) => {
+            if match_stmt.subject.range().contains_range(range) {
+                return false;
+            }
+            checker.with_eval_scope(checker.guard_scope(stmt), || {
+                if expr_tests_version_info(checker, &match_stmt.subject) {
+                    return true;
+                }
+                match_stmt.cases.iter().any(|case| {
+                    case.body.iter().any(|s| s.range().contains_range(range))
+                        && case
+                            .guard
+                            .as_deref()
+                            .is_some_and(|guard| expr_tests_version_info(checker, guard))
+                })
+            })
         }
         _ => false,
     }

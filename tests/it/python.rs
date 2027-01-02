@@ -3610,7 +3610,14 @@ fn annotations_name_in_body_respects_exemptions_and_guards() {
         "import sys\nPY314 = sys.version_info >= (3, 14)\nclass C:\n    x: int\n    if not PY314:\n        __slots__ = tuple(__annotations__)\n",
         "import sys\nclass C:\n    x: int\n    __slots__ = tuple(__annotations__) if sys.version_info < (3, 14) else ('x',)\n    other = sys.version_info < (3, 14) and locals().get('__annotations__')\n",
         "import sys\nclass C:\n    x: int\n    match sys.version_info[:2]:\n        case (3, 13):\n            __slots__ = tuple(__annotations__)\n",
+        "import sys\nclass C:\n    x: int\n    match sys.platform:\n        case _ if sys.version_info < (3, 14):\n            __slots__ = tuple(__annotations__)\n        case _:\n            __slots__ = ('x',)\n",
+        "import sys\nclass C:\n    x: int\n    while sys.version_info < (3, 14):\n        __slots__ = tuple(__annotations__)\n        break\n    else:\n        __slots__ = ('x',)\n",
+        "import sys\nclass C:\n    x: int\n    while sys.version_info >= (3, 14):\n        __slots__ = ('x',)\n        break\n    else:\n        __slots__ = tuple(__annotations__)\n",
         "import sys\nif sys.version_info < (3, 14):\n    class C:\n        x: int\n        __slots__ = tuple(__annotations__)\n",
+        // Deferred PEP 695 type alias values and type-parameter bounds do not run eagerly in the body.
+        "x: int\ntype T = __annotations__['x']\n__annotations__ = {'x': int}\n",
+        "x: int\ntype T = locals().get('__annotations__', {}).get('x', str)\n",
+        "class C:\n    x: int\n    type T = tuple(__annotations__)\n    type U = vars().get('__annotations__', {})\n    def f[V: __annotations__](self, v: V) -> V: return v\n",
     ];
     for src in quiet_cases {
         assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
@@ -3624,7 +3631,7 @@ fn annotations_name_in_body_respects_exemptions_and_guards() {
     );
     assert!(stub.diagnostics.is_empty(), "stub file should stay quiet");
 
-    // A later elif sys.version_info does not guard an earlier if branch.
+    // Unguarded branches/cases and eager defaults next to deferred aliases still report.
     let unguarded = "\
 import sys
 class C:
@@ -3633,6 +3640,23 @@ class C:
         __slots__ = tuple(__annotations__)
     elif sys.version_info < (3, 14):
         pass
+    match sys.platform:
+        case 'linux' if sys.version_info < (3, 14):
+            guarded = tuple(__annotations__)
+        case _:
+            sibling = locals().get('__annotations__')
+    type Lazy = __annotations__['x']
+    def eager(self, default=__annotations__):
+        return default
+    eager_body = vars().get('__annotations__')
 ";
-    assert_eq!(marked(rule, unguarded), ["__annotations__"]);
+    assert_eq!(
+        marked(rule, unguarded),
+        [
+            "__annotations__",
+            "locals().get('__annotations__')",
+            "__annotations__",
+            "vars().get('__annotations__')",
+        ]
+    );
 }
