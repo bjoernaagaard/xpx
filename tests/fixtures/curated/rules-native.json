@@ -545,6 +545,17 @@
       ]
     },
     {
+      "full_id": "python/regex-flag-as-position",
+      "id": "regex-flag-as-position",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/sqlite-connect-keyword-arguments",
       "id": "sqlite-connect-keyword-arguments",
       "pack": "python",

@@ -25,6 +25,154 @@ fn fixed(rule: &str, source: &str) -> String {
 }
 
 #[test]
+fn regex_flag_as_position_reports_numeric_values_on_the_flag_expressions() {
+    let source = "\
+import re as rx
+from re import compile as build, Pattern as Compiled, IGNORECASE as ignore_case
+
+word = build('hello')
+
+def find(pattern: Compiled[str], text):
+    word.search(text, ignore_case)
+    pattern.match(text, pos=rx.M | rx.S)
+    pattern.fullmatch(text, 0, rx.VERBOSE)
+    pattern.findall(text, endpos=rx.RegexFlag.ASCII)
+    rx.compile('a').finditer(string=text, pos=rx.NOFLAG | ignore_case, endpos=rx.DEBUG)
+    other: rx.Pattern = get_pattern()
+    other.sub('b', text, rx.I)
+    other.subn('b', text, count=rx.MULTILINE)
+    pattern.split(text, rx.DOTALL)
+    pattern.split(string=text, maxsplit=rx.X)
+";
+    let rule = "regex-flag-as-position";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "ignore_case",
+            "rx.M | rx.S",
+            "rx.VERBOSE",
+            "rx.RegexFlag.ASCII",
+            "rx.NOFLAG | ignore_case",
+            "rx.DEBUG",
+            "rx.I",
+            "rx.MULTILINE",
+            "rx.DOTALL",
+            "rx.X",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    for (diagnostic, parameter) in result.diagnostics.iter().zip([
+        "`pos` to 2",
+        "`pos` to 24",
+        "`endpos` to 64",
+        "`endpos` to 256",
+        "`pos` to 2",
+        "`endpos` to 128",
+        "`count` to 2",
+        "`count` to 8",
+        "`maxsplit` to 16",
+        "`maxsplit` to 64",
+    ]) {
+        assert!(diagnostic.message.contains(parameter), "{diagnostic:?}");
+        assert!(diagnostic.message.contains("re.compile"));
+        assert!(diagnostic.fix.is_none());
+    }
+}
+
+#[test]
+fn regex_flag_as_position_recognizes_separately_declared_patterns() {
+    let source = "\
+from re import Pattern, I
+
+def find(text):
+    p: Pattern[str]
+    p = load_pattern()
+    return p.search(text, I)
+";
+    assert_eq!(marked("regex-flag-as-position", source), ["I"]);
+}
+
+#[test]
+fn regex_flag_as_position_distinguishes_keyword_limits_from_ruff_b034() {
+    let source = "\
+import re
+from re import split as separate, IGNORECASE as insensitive
+
+re.sub('a', 'b', text, count=re.IGNORECASE)
+re.subn(pattern=b'a', repl=b'b', string=data, count=re.MULTILINE)
+separate(',', text, maxsplit=insensitive)
+re.sub('a', 'b', text, re.I)
+re.subn('a', 'b', text, 1, re.I)
+re.split(',', text, re.I)
+separate(',', text, re.I)
+re.split(',', text, flags=re.I)
+re.sub('a', 'b', text, count=re.I, flags=re.S)
+re.sub(re.compile('a'), 'b', text, count=re.I)
+re.split(',', maxsplit=re.I)
+";
+    let rule = "regex-flag-as-position";
+    assert_eq!(
+        marked(rule, source),
+        ["re.IGNORECASE", "re.MULTILINE", "insensitive"]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.message.contains("flags=") && d.fix.is_none())
+    );
+}
+
+#[test]
+fn regex_flag_as_position_requires_an_unambiguous_pattern_and_flags() {
+    let source = "\
+import re
+import regex
+from re import I as flag
+from other import Pattern
+p = re.compile('a', re.I)
+p.search(text, re.NOFLAG)
+p.match(text, 2, endpos=10)
+p.findall(text, re.M | offset)
+p.search(text, re.I | 4)
+p.finditer(text, flags=re.I)
+p.match(*args, pos=re.I)
+p.search(text, re.I, **kwargs)
+p.search(text, re.I, pos=3)
+p.sub('a', count=re.I)
+re.search('a', text, re.I)
+re.findall('a', text, flags=re.M)
+regex.compile('a').match(text, re.I)
+other = re.compile('a')
+other = custom()
+other.search(text, re.I)
+not_a_pattern: re.Pattern = 'a,b,c'
+not_a_pattern.split(',', re.I)
+
+def unknown(flag, obj):
+    obj.match(text, re.I)
+    p.search(text, flag)
+
+def local_module(re):
+    re.compile('a').match(text, flag)
+    p.search(text, re.I)
+
+if enabled:
+    from re import S as conditional
+    import re as maybe
+p.match(text, conditional)
+maybe.compile('a').search(text, re.I)
+
+def shadowed(p, other: Pattern):
+    p.search(text, re.I)
+    other.search(text, re.I)
+    re.compile('a').search(text, regex.I)
+";
+    assert_eq!(marked("regex-flag-as-position", source), [] as [&str; 0]);
+}
+
+#[test]
 fn context_decorator_reports_the_call_without_a_fix_on_all_supported_targets() {
     use xpx::python_ast::PythonVersion;
 
