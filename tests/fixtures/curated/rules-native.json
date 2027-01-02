@@ -523,6 +523,17 @@
       ]
     },
     {
+      "full_id": "python/strptime-day-without-year",
+      "id": "strptime-day-without-year",
+      "pack": "python",
+      "severity": "error",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/temporary-directory-discarded-owner",
       "id": "temporary-directory-discarded-owner",
       "pack": "python",

@@ -38,6 +38,7 @@ pub mod repeated_block;
 pub mod setdefault_without_defaultdict;
 pub mod slotted_base_without_slots;
 pub mod sqlite_connect_keyword_arguments;
+pub mod strptime_day_without_year;
 pub mod strptime_without_fromisoformat;
 pub mod symbol_alias;
 pub mod temporary_directory_discarded_owner;
@@ -108,6 +109,7 @@ pub const RULES: &[&RuleMeta] = &[
     &setdefault_without_defaultdict::RULE,
     &slotted_base_without_slots::RULE,
     &sqlite_connect_keyword_arguments::RULE,
+    &strptime_day_without_year::RULE,
     &strptime_without_fromisoformat::RULE,
     &symbol_alias::RULE,
     &temporary_directory_discarded_owner::RULE,
@@ -396,6 +398,14 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
         && checker.is_rule_enabled(&sqlite_connect_keyword_arguments::RULE)
     {
         sqlite_connect_keyword_arguments::check(checker, call);
+    }
+    if matches!(
+        call.arguments.args.as_ref(),
+        [first, Expr::StringLiteral(_), ..] if !first.is_starred_expr()
+    ) && (call.func.is_name_expr() || last_identifier(&call.func) == Some("strptime"))
+        && checker.is_rule_enabled(&strptime_day_without_year::RULE)
+    {
+        strptime_day_without_year::check(checker, call);
     }
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
@@ -970,4 +980,73 @@ fn range_bounds<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<(&'a Expr, 
         && lists_every_argument(&call.arguments)
         && is_builtin(checker, &call.func, "range"))
     .then_some(bounds)
+}
+
+fn strptime_format_literal<'a>(
+    checker: &Checker<'_>,
+    call: &'a ExprCall,
+) -> Option<&'a ruff_python_ast::ExprStringLiteral> {
+    let [first, Expr::StringLiteral(fmt_lit), ..] = call.arguments.args.as_ref() else {
+        return None;
+    };
+    if first.is_starred_expr() || !fmt_lit.value.to_str().contains('%') {
+        return None;
+    }
+    let qualified = checker.semantic().resolve_qualified_name(&call.func)?;
+    let root = match qualified.segments() {
+        ["datetime", "datetime" | "date" | "time", "strptime"] => "datetime",
+        ["time", "strptime"] => "time",
+        _ => return None,
+    };
+    let head = expr_head_name(&call.func)?;
+    let binding_scope = checker
+        .semantic()
+        .resolve_name(head)
+        .map(|id| checker.semantic().binding(id).scope);
+    (checker.resolves_unambiguously_to_module(&call.func, root)
+        && !checker.is_shadowed_by_active_type_param(head.id.as_str(), binding_scope)
+        && !ambiguous_class_binding(checker, &call.func))
+    .then_some(fmt_lit)
+}
+
+/// Yield `CPython` `strptime` directive bodies (the `[OE]?:?.?` suffix after `%[-_0^#]*[0-9]*`),
+/// skipping literal `%%`.
+fn strptime_directives(fmt: &str) -> impl Iterator<Item = &str> {
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if bytes[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            if i + 1 >= bytes.len() {
+                i = bytes.len();
+                return None;
+            }
+            if bytes[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b'-' | b'_' | b'0' | b'^' | b'#') {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let body_start = i;
+            if i < bytes.len() && matches!(bytes[i], b'E' | b'O') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+            }
+            if let Some(ch) = fmt[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            return Some(&fmt[body_start..i]);
+        }
+        None
+    })
 }
