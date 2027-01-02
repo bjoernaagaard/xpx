@@ -60,7 +60,7 @@ macro_rules! define_packs {
             Multiprocessing ["multiprocessing"] multiprocessing(check_stmt, check_call);
             PyArrow ["pyarrow"] pyarrow(check_stmt, check_call);
             Pydantic ["pydantic"] pydantic(check_stmt);
-            Pytest ["pytest"] pytest(check_stmt);
+            Pytest ["pytest", "unittest", "flaky", "hypothesis"] pytest(check_stmt, check_call, check_attribute);
             Dagster ["dagster", "dagster_k8s", "dagster_postgres", "dagster_msteams"] dagster(check_call);
             Fastapi ["fastapi"] fastapi(check_stmt, check_call);
             Httpx ["httpx"] httpx(check_call);

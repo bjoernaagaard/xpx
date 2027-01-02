@@ -2747,3 +2747,28 @@ def f(branch, unknown):
         assert!(hits.is_empty(), "unexpected hit in `{label}`: {hits:?}");
     }
 }
+
+#[test]
+fn optional_numpy_scalar() {
+    let rule = "optional-numpy-scalar";
+    rewrite(
+        rule,
+        "value = res.fun.item() if isinstance(res.fun, np.floating) else res.fun",
+        "value = float(res.fun)",
+    );
+    for fallback in ["-x", "float(-x)"] {
+        rewrite(
+            rule,
+            &format!("(-x).item() if isinstance(x,np.floating) else {fallback}"),
+            "float(-x)",
+        );
+    }
+    for source in [
+        "x.item() if isinstance(x,np.floating) else x",
+        "import numpy\nx.item() if isinstance(x,np.floating) else x",
+        "import numpy as np\ndef f(np,x): return x.item() if isinstance(x,np.floating) else x",
+        "import numpy as np\nx.item() if isinstance(y,np.floating) else x",
+    ] {
+        assert!(check(rule, source).is_empty(), "{source}");
+    }
+}

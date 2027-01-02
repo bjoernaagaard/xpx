@@ -1,16 +1,15 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::name::UnqualifiedName;
 use ruff_python_ast::{Decorator, Expr, ExprAttribute, ExprCall, ExprContext, Stmt};
-use ruff_python_semantic::ScopeId;
 use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::{ambiguous_class_binding, is_test_path};
 
 pub static RULE: RuleMeta = RuleMeta {
-    id: "python/test-skip",
+    id: "pytest/test-skip",
     name: "test-skip",
-    pack: Pack::Python,
+    pack: Pack::Pytest,
     severity: Severity::Warning,
     fix_safety: FixSafety::Unsafe,
     summary: "Do not unconditionally skip tests or use non-strict xfail.",
@@ -21,21 +20,9 @@ const SKIP_MESSAGE: &str =
 const XFAIL_MESSAGE: &str =
     "With strict=False an unexpected pass does not fail the run. Use strict=True to catch it.";
 
-pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
-    if !super::test_path(checker.path()) {
-        return;
-    }
-    let decorators = match stmt {
-        Stmt::FunctionDef(func) => func.decorator_list.as_slice(),
-        Stmt::ClassDef(cls) => cls.decorator_list.as_slice(),
-        _ => return,
-    };
-    check_decorators(checker, decorators);
-}
-
 pub fn check_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     if !matches!(attr.ctx, ExprContext::Load)
-        || !super::test_path(checker.path())
+        || !is_test_path(checker.path())
         || checker
             .path()
             .file_name()
@@ -61,7 +48,7 @@ fn is_conditional_skip_context(checker: &Checker<'_>) -> bool {
 }
 
 pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
-    if !super::test_path(checker.path()) {
+    if !is_test_path(checker.path()) {
         return;
     }
     let Some(kw) = call.arguments.find_keyword("strict") else {
@@ -80,7 +67,10 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall) {
     checker.report_full(&RULE, RULE.severity, call.range(), XFAIL_MESSAGE, Some(fix));
 }
 
-fn check_decorators(checker: &mut Checker<'_>, decorators: &[Decorator]) {
+pub fn check_decorators(checker: &mut Checker<'_>, decorators: &[Decorator]) {
+    if !is_test_path(checker.path()) {
+        return;
+    }
     for dec in decorators {
         let target = match &dec.expression {
             Expr::Call(call) => call.func.as_ref(),
@@ -98,31 +88,11 @@ fn check_decorators(checker: &mut Checker<'_>, decorators: &[Decorator]) {
 
 fn is_marker_receiver(checker: &Checker<'_>, attr: &ExprAttribute) -> bool {
     let receiver = attr.value.as_ref();
-    let semantic = checker.semantic();
-    let skip = attr.attr.as_str() == "skip";
-    if checker.eager_head_binding_scope(receiver).is_some() {
-        if crate::rules::ambiguous_class_binding(checker, receiver) {
-            return false;
-        }
-        return semantic.matches_qualified_name(receiver, &["pytest", "mark"])
-            && checker.resolves_unambiguously_to_module(receiver, "pytest")
-            || skip
-                && semantic.matches_qualified_name(receiver, &["unittest"])
-                && checker.resolves_unambiguously_to_module(receiver, "unittest");
-    }
-
-    // A deleted name or a global supplied by another scope isn't an importless snippet.
-    let Some(name) = UnqualifiedName::from_expr(receiver) else {
-        return false;
+    let resolves_to = |module: &str, path: &[&str]| {
+        checker.semantic().matches_qualified_name(receiver, path)
+            && checker.resolves_unambiguously_to_module(receiver, module)
     };
-    let head = match name.segments() {
-        ["pytest", "mark"] => "pytest",
-        ["mark"] => "mark",
-        ["unittest"] if skip => "unittest",
-        _ => return false,
-    };
-    !checker.externally_rebound(ScopeId::global(), head)
-        && !semantic
-            .current_scopes()
-            .any(|scope| scope.uses_star_imports() || scope.get(head).is_some())
+    !ambiguous_class_binding(checker, receiver)
+        && (resolves_to("pytest", &["pytest", "mark"])
+            || attr.attr.as_str() == "skip" && resolves_to("unittest", &["unittest"]))
 }

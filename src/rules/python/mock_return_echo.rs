@@ -5,9 +5,9 @@ use ruff_python_semantic::ScopeKind;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::is_pure_literal;
+use crate::rules::{is_pure_literal, is_test_path};
 
-use super::{assignment, test_path};
+use super::assignment;
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/mock-return-echo",
@@ -21,7 +21,7 @@ pub static RULE: RuleMeta = RuleMeta {
 const MESSAGE: &str = "This test only asserts the literal return_value configured on its own local unittest.mock object. Replace it with a real operation and an independent expected result.";
 
 pub fn check<'a>(checker: &mut Checker<'a>, func: &'a StmtFunctionDef) {
-    if !test_path(checker.path()) || !is_undecorated_fixture_free_test(checker, func) {
+    if !is_test_path(checker.path()) || !is_undecorated_fixture_free_test(checker, func) {
         return;
     }
     let Some(scope) = checker.scope_id_for_range(func.range) else {

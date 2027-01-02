@@ -4,6 +4,19 @@ Notable changes to `xpx` appear here. Versioning follows [Semantic Versioning](h
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** moved four third-party rules out of the always-active `python` pack. Update full IDs in `select`, `ignore`, `per-file-ignores` and inline suppressions; short names are unchanged. Selecting or ignoring `python` no longer covers these rules.
+  - `python/test-rerun` is now `pytest/test-rerun`.
+  - `python/test-skip` is now `pytest/test-skip`.
+  - `python/test-suppressed-health-check` is now `pytest/test-suppressed-health-check`.
+  - `python/optional-numpy-scalar` is now `numpy/optional-numpy-scalar`.
+- The `pytest` pack now activates on `pytest`, `unittest`, `flaky` or `hypothesis` imports. `test-skip` and `optional-numpy-scalar` no longer match names that the file never imports.
+
+### Removed
+
+- **Breaking:** retired `python/orjson-loads-decoded`, which had no hits in about 329,000 local Python files.
+
 ## [0.8.0] - 2027-01-01
 
 ### Added
