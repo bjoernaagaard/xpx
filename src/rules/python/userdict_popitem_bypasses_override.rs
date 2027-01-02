@@ -1,7 +1,9 @@
 use ruff_python_ast::helpers::{is_docstring_stmt, map_subscript};
+use ruff_python_ast::stmt_if::if_elif_branches;
 use ruff_python_ast::{Expr, ExprAttribute, ExprCall, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_python_semantic::analyze::function_type::{self, FunctionType};
-use ruff_python_semantic::{BindingKind, ScopeId, ScopeKind, SemanticModel};
+use ruff_python_semantic::analyze::visibility;
+use ruff_python_semantic::{BindingKind, NodeId, ScopeId, ScopeKind, SemanticModel};
 use ruff_text_size::Ranged;
 
 use crate::checker::{Checker, expr_head_name};
@@ -18,13 +20,17 @@ pub static RULE: RuleMeta = RuleMeta {
 };
 
 pub fn check(checker: &mut Checker<'_>, class: &StmtClassDef) {
+    let sem = checker.semantic();
+    if sem.in_stub_file() {
+        return;
+    }
     let Some(scope) = checker.scope_id_for_range(class.range()) else {
         return;
     };
-    let sem = checker.semantic();
     let has_hook = sem.scopes[scope].get_all("__delitem__").any(|id| {
-        matches!(sem.binding(id).statement(sem), Some(Stmt::FunctionDef(method))
-            if !only_forwards(sem, method))
+        let binding = sem.binding(id);
+        matches!(binding.statement(sem), Some(Stmt::FunctionDef(method))
+            if !typing_only(sem, binding.source) && !only_forwards(sem, method, scope))
     });
     if has_hook && inherits_popitem(checker, scope) {
         let span = super::definition_range(
@@ -44,7 +50,10 @@ pub fn check(checker: &mut Checker<'_>, class: &StmtClassDef) {
 }
 
 pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
-    if let Some(scope) = instance_class(checker.semantic(), &attr.value)
+    let sem = checker.semantic();
+    if !sem.in_stub_file()
+        && let Some(scope) = instance_class(sem, &attr.value)
+        && !typing_only(sem, sem.current_statement_id())
         && inherits_popitem(checker, scope)
     {
         checker.report(
@@ -55,6 +64,20 @@ pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribu
              `key = next(iter(self))` with `self.pop(key)` (handle StopIteration if empty).",
         );
     }
+}
+
+fn typing_only(sem: &SemanticModel<'_>, source: Option<NodeId>) -> bool {
+    let Some(node) = source else {
+        return false;
+    };
+    let range = sem.node(node).range();
+    sem.statements(node).any(|stmt| match stmt {
+        Stmt::FunctionDef(method) => visibility::is_overload(&method.decorator_list, sem),
+        Stmt::If(branch) => if_elif_branches(branch).any(|arm| {
+            arm.range().contains_range(range) && sem.match_typing_expr(arm.test, "TYPE_CHECKING")
+        }),
+        _ => false,
+    })
 }
 
 fn instance_class(sem: &SemanticModel<'_>, receiver: &Expr) -> Option<ScopeId> {
@@ -88,6 +111,29 @@ fn instance_class(sem: &SemanticModel<'_>, receiver: &Expr) -> Option<ScopeId> {
     matches!(kind, FunctionType::Method).then_some(parent)
 }
 
+// Class bases run outside the class body, but inside its type-parameter scope.
+// A function local binds throughout its scope even when the first write is later.
+fn base_is_shadowed(sem: &SemanticModel<'_>, class: ScopeId, owner: ScopeId, name: &str) -> bool {
+    sem.scopes
+        .ancestor_ids(class)
+        .take_while(|&id| id != owner)
+        .any(|id| {
+            let scope = &sem.scopes[id];
+            let params = match scope.kind {
+                ScopeKind::Function(_) | ScopeKind::Lambda(_) | ScopeKind::Generator { .. }
+                    if scope.has(name) =>
+                {
+                    return true;
+                }
+                ScopeKind::Class(cls) => cls.type_params.as_deref(),
+                ScopeKind::Function(func) => func.type_params.as_deref(),
+                _ => return false,
+            };
+            params
+                .is_some_and(|params| params.type_params.iter().any(|p| p.name().as_str() == name))
+        })
+}
+
 fn inherits_popitem(checker: &Checker<'_>, mut scope: ScopeId) -> bool {
     let sem = checker.semantic();
     // Follow only a single, unambiguous base at each step. Bound work per candidate
@@ -101,10 +147,10 @@ fn inherits_popitem(checker: &Checker<'_>, mut scope: ScopeId) -> bool {
         };
         // Class scope includes overrides in conditional and exception handlers,
         // but not unrelated bindings inside methods or nested classes.
-        if sem.scopes[scope]
-            .get_all("popitem")
-            .any(|id| !matches!(sem.binding(id).kind, BindingKind::Annotation))
-        {
+        if sem.scopes[scope].get_all("popitem").any(|id| {
+            let binding = sem.binding(id);
+            !matches!(binding.kind, BindingKind::Annotation) && !typing_only(sem, binding.source)
+        }) {
             return false;
         }
         let base = map_subscript(base);
@@ -114,12 +160,8 @@ fn inherits_popitem(checker: &Checker<'_>, mut scope: ScopeId) -> bool {
         let Some(id) = sem.resolve_name(head) else {
             return false;
         };
-        if class.type_params.as_ref().is_some_and(|params| {
-            params
-                .type_params
-                .iter()
-                .any(|p| p.name().as_str() == head.id)
-        }) {
+        let binding = sem.binding(id);
+        if base_is_shadowed(sem, scope, binding.scope, &head.id) {
             return false;
         }
         if sem.matches_qualified_name(base, &["collections", "UserDict"]) {
@@ -131,7 +173,6 @@ fn inherits_popitem(checker: &Checker<'_>, mut scope: ScopeId) -> bool {
                 checker.resolves_unambiguously_to_module(base, "collections")
             });
         }
-        let binding = sem.binding(id);
         let BindingKind::ClassDefinition(next) = binding.kind else {
             return false;
         };
@@ -156,15 +197,19 @@ fn first_parameter(method: &StmtFunctionDef) -> Option<&str> {
     Some(first.name().as_str())
 }
 
-fn only_forwards(sem: &SemanticModel<'_>, method: &StmtFunctionDef) -> bool {
-    let Some(key) = forwarded_key(sem, method) else {
+fn only_forwards(sem: &SemanticModel<'_>, method: &StmtFunctionDef, scope: ScopeId) -> bool {
+    let Some(key) = forwarded_key(sem, method, scope) else {
         return false;
     };
     // Popping the original spelling from a side index mutates state, unlike key.lower().
     method_call(key).is_none_or(|(attr, _)| attr.attr.as_str() != "pop")
 }
 
-fn forwarded_key<'a>(sem: &SemanticModel<'_>, method: &'a StmtFunctionDef) -> Option<&'a Expr> {
+fn forwarded_key<'a>(
+    sem: &SemanticModel<'_>,
+    method: &'a StmtFunctionDef,
+    scope: ScopeId,
+) -> Option<&'a Expr> {
     let body = match method.body.as_slice() {
         [doc, rest @ ..] if is_docstring_stmt(doc) => rest,
         body => body,
@@ -188,8 +233,20 @@ fn forwarded_key<'a>(sem: &SemanticModel<'_>, method: &'a StmtFunctionDef) -> Op
     let ([key], []) = (args.args.as_ref(), args.keywords.as_ref()) else {
         return None;
     };
-    (attr.attr.as_str() == "__delitem__"
-        && proxy.arguments.is_empty()
+    let delegates = match (
+        proxy.arguments.args.as_ref(),
+        proxy.arguments.keywords.as_ref(),
+    ) {
+        ([], []) => true,
+        ([Expr::Name(class), receiver], []) => {
+            let id = sem.only_binding(class)?;
+            matches!(sem.binding(id).kind, BindingKind::ClassDefinition(owner) if owner == scope)
+                && is_name(receiver, first_parameter(method)?)
+        }
+        _ => false,
+    };
+    (delegates
+        && attr.attr.as_str() == "__delitem__"
         && sem.match_builtin_expr(&proxy.func, "super"))
     .then_some(key)
 }

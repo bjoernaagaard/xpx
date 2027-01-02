@@ -1848,6 +1848,10 @@ class Lower(Mapping):
         'Normalize the key.'
         super().__delitem__(key.lower())
 
+class Explicit(Mapping):
+    def __delitem__(this, key):
+        super(Explicit, this).__delitem__(key.lower())
+
 class Direct(Mapping):
     def __delitem__(this, key):
         del this.data[normalize(key)]
@@ -1959,6 +1963,110 @@ class Shadow[UserDict](UserDict):
     assert_eq!(
         usize::from(result.diagnostics[0].range.start()),
         source.find("self.popitem()").unwrap()
+    );
+}
+
+#[test]
+fn userdict_popitem_ignores_stubs_but_not_runtime_no_ops() {
+    let source = "\
+from collections import UserDict
+class Cache(UserDict):
+    def __delitem__(self, key: str) -> None: ...
+    def take(self): return self.popitem()
+";
+    let rule = "userdict-popitem-bypasses-override";
+    let stub = xpx::check_source(source, Path::new("cache.pyi"), &rules(rule));
+    assert!(stub.syntax_error.is_none() && stub.diagnostics.is_empty());
+    assert_eq!(marked(rule, source).len(), 2);
+}
+
+#[test]
+fn userdict_popitem_uses_runtime_definitions_in_both_directions() {
+    let source = "\
+from collections import UserDict
+from typing import TYPE_CHECKING as TC, overload
+import typing
+class Lower(UserDict):
+    @overload
+    def __delitem__(self, key: str) -> None: ...
+    @overload
+    def __delitem__(self, key: int) -> None: ...
+    def __delitem__(self, key): super().__delitem__(str(key).lower())
+
+class Narrow(UserDict):
+    if TC:
+        def __delitem__(self, key: str) -> None: ...
+        def take(self): return self.popitem()
+
+class Patched(UserDict):
+    if typing.TYPE_CHECKING:
+        def popitem(self): ...
+    else:
+        popitem = custom_popitem
+    def __delitem__(self, key): raise TypeError
+
+class Parent(UserDict):
+    if TC:
+        popitem = custom_popitem
+
+class Unpatched(Parent):
+    if typing.TYPE_CHECKING:
+        def popitem(self): ...
+    else:
+        def __delitem__(self, key): raise TypeError
+    @overload
+    def popitem(self): ...
+    def take(self): return self.popitem()
+";
+    let hits = marked("userdict-popitem-bypasses-override", source);
+    assert_eq!(hits.len(), 2);
+    assert!(hits[0].starts_with("class Unpatched("));
+    assert_eq!(hits[1], "self.popitem()");
+}
+
+#[test]
+fn userdict_popitem_rejects_loop_carried_and_type_parameter_shadowing() {
+    let source = "\
+from collections import UserDict
+import collections
+class Base(UserDict): pass
+
+def make_sub():
+    for i in range(2):
+        if i:
+            class Sub(Base):
+                def __delitem__(self, key): raise TypeError
+                def take(self): return self.popitem()
+        Base = dict
+    return Sub
+
+def factory[UserDict]():
+    class Cache(UserDict):
+        def __delitem__(self, key): raise TypeError
+        def take(self): return self.popitem()
+
+class Outer[UserDict]:
+    class Cache(UserDict):
+        def __delitem__(self, key): raise TypeError
+        def take(self): return self.popitem()
+
+def qualified[collections]():
+    class Cache(collections.UserDict):
+        def take(self): return self.popitem()
+
+def indirect[Base]():
+    class Nested:
+        class Cache(Base):
+            def take(self): return self.popitem()
+
+def local[Base]():
+    class Base(UserDict): pass
+    class Cache(Base):
+        def take(cache): return cache.popitem()
+";
+    assert_eq!(
+        marked("userdict-popitem-bypasses-override", source),
+        ["cache.popitem()"]
     );
 }
 
