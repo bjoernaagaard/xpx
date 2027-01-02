@@ -52,7 +52,7 @@ pub fn check(checker: &mut Checker<'_>, class: &StmtClassDef) {
 pub fn check_call(checker: &mut Checker<'_>, call: &ExprCall, attr: &ExprAttribute) {
     let sem = checker.semantic();
     if !sem.in_stub_file()
-        && let Some(scope) = instance_class(sem, &attr.value)
+        && let Some(scope) = instance_class(checker, &attr.value)
         && !typing_only(sem, sem.current_statement_id())
         && inherits_popitem(checker, scope)
     {
@@ -80,34 +80,23 @@ fn typing_only(sem: &SemanticModel<'_>, source: Option<NodeId>) -> bool {
     })
 }
 
-fn instance_class(sem: &SemanticModel<'_>, receiver: &Expr) -> Option<ScopeId> {
-    let receiver = receiver.as_name_expr()?;
-    let id = sem.only_binding(receiver)?;
-    let binding = sem.binding(id);
+fn instance_class(checker: &Checker<'_>, receiver: &Expr) -> Option<ScopeId> {
+    let sem = checker.semantic();
+    let binding = sem.binding(super::sole_binding(checker, receiver)?);
     let mut scopes = sem
         .current_scope_ids()
-        .skip_while(|&id| matches!(sem.scopes[id].kind, ScopeKind::Generator { .. }));
+        .skip_while(|&id| sem.scopes[id].kind.is_generator());
     let scope = scopes.next()?;
-    let ScopeKind::Function(method) = sem.scopes[scope].kind else {
-        return None;
-    };
-    let parent = scopes.next()?;
+    let method = sem.scopes[scope].kind.as_function()?;
     if binding.scope != scope
-        || !matches!(binding.kind, BindingKind::Argument)
-        || sem.scopes[scope].get(&receiver.id) != Some(id)
-        || sem.rebinding_scopes(id).is_some()
-        || first_parameter(method)? != receiver.id.as_str()
+        || !binding.kind.is_argument()
+        || !is_name(receiver, first_parameter(method)?)
     {
         return None;
     }
-    let kind = function_type::classify(
-        &method.name,
-        &method.decorator_list,
-        &sem.scopes[parent],
-        sem,
-        &[],
-        &[],
-    );
+    let parent = scopes.next()?;
+    let class = &sem.scopes[parent];
+    let kind = function_type::classify(&method.name, &method.decorator_list, class, sem, &[], &[]);
     matches!(kind, FunctionType::Method).then_some(parent)
 }
 
@@ -120,11 +109,7 @@ fn base_is_shadowed(sem: &SemanticModel<'_>, class: ScopeId, owner: ScopeId, nam
         .any(|id| {
             let scope = &sem.scopes[id];
             let params = match scope.kind {
-                ScopeKind::Function(_) | ScopeKind::Lambda(_) | ScopeKind::Generator { .. }
-                    if scope.has(name) =>
-                {
-                    return true;
-                }
+                kind if !kind.is_class() && scope.has(name) => return true,
                 ScopeKind::Class(cls) => cls.type_params.as_deref(),
                 ScopeKind::Function(func) => func.type_params.as_deref(),
                 _ => return false,
@@ -198,11 +183,9 @@ fn first_parameter(method: &StmtFunctionDef) -> Option<&str> {
 }
 
 fn only_forwards(sem: &SemanticModel<'_>, method: &StmtFunctionDef, scope: ScopeId) -> bool {
-    let Some(key) = forwarded_key(sem, method, scope) else {
-        return false;
-    };
     // Popping the original spelling from a side index mutates state, unlike key.lower().
-    method_call(key).is_none_or(|(attr, _)| attr.attr.as_str() != "pop")
+    forwarded_key(sem, method, scope)
+        .is_some_and(|key| method_call(key).is_none_or(|(attr, _)| attr.attr.as_str() != "pop"))
 }
 
 fn forwarded_key<'a>(
@@ -233,10 +216,8 @@ fn forwarded_key<'a>(
     let ([key], []) = (args.args.as_ref(), args.keywords.as_ref()) else {
         return None;
     };
-    let delegates = match (
-        proxy.arguments.args.as_ref(),
-        proxy.arguments.keywords.as_ref(),
-    ) {
+    let arguments = &proxy.arguments;
+    let delegates = match (arguments.args.as_ref(), arguments.keywords.as_ref()) {
         ([], []) => true,
         ([Expr::Name(class), receiver], []) => {
             let id = sem.only_binding(class)?;
