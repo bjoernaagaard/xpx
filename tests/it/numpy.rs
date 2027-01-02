@@ -1404,6 +1404,65 @@ fn random_draw_loop() {
 }
 
 #[test]
+fn random_draw_loop_ignores_array_draws() {
+    let rule = "random-draw-loop";
+    let in_loop = |body: &str| {
+        check(
+            rule,
+            &format!("import numpy as np\nfor _ in range(n): {body}\n"),
+        )
+    };
+
+    let issue = "import numpy as np\n\n\ndef mean_score(model, years, days):\n    rng = np.random.default_rng(0)\n    total = 0.0\n    for _ in range(years):\n        inputs = rng.standard_normal((days, 4))\n        noise = rng.standard_normal(days)\n        total += model.fit(inputs, noise).score(inputs, noise)\n    return total / years\n";
+    assert!(check(rule, issue).is_empty());
+
+    // Each method with its scalar arguments. A size in the next slot makes it an array draw.
+    for (method, scalar_args) in [
+        ("random", ""),
+        ("standard_normal", ""),
+        ("choice", "xs, "),
+        ("exponential", "2.0, "),
+        ("poisson", "2.0, "),
+        ("uniform", "0, 1, "),
+        ("normal", "0, 1, "),
+        ("integers", "0, 5, "),
+        ("lognormal", "0, 1, "),
+        ("gamma", "2, 1, "),
+        ("beta", "2, 1, "),
+        ("binomial", "5, 0.5, "),
+    ] {
+        for (size, hits) in [
+            ("", 1),
+            ("None", 1),
+            ("size=None", 1),
+            ("k", 0),
+            ("size=k", 0),
+        ] {
+            let call = format!("rng.{method}({scalar_args}{size})");
+            assert_eq!(in_loop(&call).len(), hits, "{call}");
+        }
+    }
+
+    for array_draw in [
+        "rng.random(out=buf)",
+        "rng.standard_normal(None, np.float32, buf)",
+        "rng.permutation(xs)",
+        // Unpacked arguments may carry a size.
+        "rng.normal(*args)",
+        "rng.normal(0, 1, **kwargs)",
+    ] {
+        assert!(in_loop(array_draw).is_empty(), "{array_draw}");
+    }
+    for scalar_draw in [
+        "rng.random(out=None)",
+        "rng.normal(0, 1, None, **kwargs)",
+        "f(rng.normal(size=k), rng.uniform(20, 60))",
+    ] {
+        assert_eq!(in_loop(scalar_draw).len(), 1, "{scalar_draw}");
+    }
+}
+
+#[test]
 fn read_uninitialized() {
     let rule = "read-uninitialized";
     rewrite(

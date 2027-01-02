@@ -30,6 +30,7 @@ pub fn check(checker: &mut Checker<'_>, f: &StmtFor) {
         checker.report_full(&RULE,RULE.severity,f.range(),"Draw independent values in one call with size=. This may change the order of the draws.",fix);
     }
 }
+/// Whether `c` is a generator method that draws a single value.
 fn draw(c: &ExprCall) -> bool {
     let Some(a) = c.func.as_attribute_expr() else {
         return false;
@@ -39,23 +40,33 @@ fn draw(c: &ExprCall) -> bool {
         Expr::Attribute(v) => v.attr.as_str(),
         _ => return false,
     };
-    matches!(receiver, "rng" | "generator" | "random_state" | "rs")
-        && matches!(
-            a.attr.as_str(),
-            "uniform"
-                | "normal"
-                | "standard_normal"
-                | "integers"
-                | "random"
-                | "choice"
-                | "exponential"
-                | "poisson"
-                | "lognormal"
-                | "gamma"
-                | "beta"
-                | "binomial"
-                | "permutation"
-        )
+    if !matches!(receiver, "rng" | "generator" | "random_state" | "rs") {
+        return false;
+    }
+    let method = a.attr.as_str();
+    let size_position = match method {
+        "random" | "standard_normal" => 0,
+        "choice" | "exponential" | "poisson" => 1,
+        "uniform" | "normal" | "integers" | "lognormal" | "gamma" | "beta" | "binomial" => 2,
+        _ => return false,
+    };
+    let args = &c.arguments;
+    // `out=` fills an existing array. Only these two methods accept it.
+    if matches!(method, "random" | "standard_normal")
+        && args
+            .find_argument_value("out", 2)
+            .is_some_and(|out| !out.is_none_literal_expr())
+    {
+        return false;
+    }
+    match args.find_argument_value("size", size_position) {
+        Some(size) => size.is_none_literal_expr(),
+        // `*args` and `**kwargs` can carry a size, so such a call is not known to be scalar.
+        None => {
+            !args.args.iter().any(Expr::is_starred_expr)
+                && args.keywords.iter().all(|keyword| keyword.arg.is_some())
+        }
+    }
 }
 
 fn batch(checker: &Checker<'_>, f: &StmtFor, iter: &ExprCall) -> Option<ruff_diagnostics::Fix> {
