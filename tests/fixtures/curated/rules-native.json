@@ -457,6 +457,17 @@
       ]
     },
     {
+      "full_id": "python/comparison-dunder-truth-test",
+      "id": "comparison-dunder-truth-test",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/exp-minus-one",
       "id": "exp-minus-one",
       "pack": "python",
