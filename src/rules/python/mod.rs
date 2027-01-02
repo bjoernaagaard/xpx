@@ -262,17 +262,7 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
                 symbol_alias::check(checker, stmt);
             }
         }
-        Stmt::Import(_) | Stmt::ImportFrom(_) => {
-            if checker.is_rule_enabled(&import_alias::RULE) {
-                import_alias::check(checker, stmt);
-            }
-            if checker.is_rule_enabled(&test_rerun::RULE) {
-                test_rerun::check_stmt(checker, stmt);
-            }
-            if checker.is_rule_enabled(&toml_without_tomllib::RULE) {
-                toml_without_tomllib::check_stmt(checker, stmt);
-            }
-        }
+        Stmt::Import(_) | Stmt::ImportFrom(_) => check_import(checker, stmt),
         Stmt::FunctionDef(func) => {
             if func.decorator_list.len() == 1
                 && checker.is_rule_enabled(&context_decorator_on_deferred_function::RULE)
@@ -331,6 +321,18 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             symbol_alias::check(checker, stmt);
         }
         _ => {}
+    }
+}
+
+fn check_import<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
+    if checker.is_rule_enabled(&import_alias::RULE) {
+        import_alias::check(checker, stmt);
+    }
+    if checker.is_rule_enabled(&test_rerun::RULE) {
+        test_rerun::check_stmt(checker, stmt);
+    }
+    if checker.is_rule_enabled(&toml_without_tomllib::RULE) {
+        toml_without_tomllib::check_stmt(checker, stmt);
     }
 }
 
@@ -518,6 +520,10 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     {
         strptime_format_flag::check(checker, call);
     }
+    check_call_target(checker, call);
+}
+
+fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
             if a.attr.as_str() == "loads" && checker.is_rule_enabled(&orjson_loads_decoded::RULE) {
