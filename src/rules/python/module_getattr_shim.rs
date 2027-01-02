@@ -3,7 +3,7 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::last_identifier;
+use crate::rules::{is_test_path, last_identifier};
 
 pub static RULE: RuleMeta = RuleMeta {
     id: "python/module-getattr-shim",
@@ -18,7 +18,7 @@ pub fn check(checker: &mut Checker<'_>, func: &StmtFunctionDef) {
     let path = checker.path();
     if !checker.semantic().at_top_level()
         || !func.decorator_list.is_empty()
-        || super::test_path(path)
+        || is_test_path(path)
         || path.components().any(|c| c.as_os_str() == "test")
     {
         return;

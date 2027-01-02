@@ -3,11 +3,12 @@ use ruff_text_size::Ranged;
 
 use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
+use crate::rules::is_test_path;
 
 pub static RULE: RuleMeta = RuleMeta {
-    id: "python/test-rerun",
+    id: "pytest/test-rerun",
     name: "test-rerun",
-    pack: Pack::Python,
+    pack: Pack::Pytest,
     severity: Severity::Warning,
     fix_safety: FixSafety::Unsafe,
     summary: "Do not rerun flaky tests instead of fixing the underlying failure.",
@@ -15,13 +16,11 @@ pub static RULE: RuleMeta = RuleMeta {
 
 const MESSAGE: &str = "This runs the test again until it passes. Find why it fails some of the time, or delete the test and write down why.";
 
-pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
-    if !super::test_path(checker.path()) {
+pub fn check_import(checker: &mut Checker<'_>, stmt: &Stmt) {
+    if !is_test_path(checker.path()) {
         return;
     }
     match stmt {
-        Stmt::FunctionDef(func) => check_decorators(checker, &func.decorator_list),
-        Stmt::ClassDef(cls) => check_decorators(checker, &cls.decorator_list),
         Stmt::Import(import_stmt)
             if import_stmt
                 .names
@@ -44,7 +43,7 @@ pub fn check_stmt(checker: &mut Checker<'_>, stmt: &Stmt) {
 }
 
 pub fn check_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
-    if !super::test_path(checker.path()) || !is_flaky_mark(attr) {
+    if !is_test_path(checker.path()) || !is_flaky_mark(attr) {
         return;
     }
     if super::is_direct_decorator_target(checker, attr.range()) {
@@ -53,7 +52,10 @@ pub fn check_attribute(checker: &mut Checker<'_>, attr: &ExprAttribute) {
     checker.report(&RULE, attr.range(), MESSAGE);
 }
 
-fn check_decorators(checker: &mut Checker<'_>, decorators: &[Decorator]) {
+pub fn check_decorators(checker: &mut Checker<'_>, decorators: &[Decorator]) {
+    if !is_test_path(checker.path()) {
+        return;
+    }
     for dec in decorators {
         let target = match &dec.expression {
             Expr::Call(call) => call.func.as_ref(),

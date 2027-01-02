@@ -39,6 +39,7 @@ pub mod nan_to_int;
 pub mod needless_copy;
 pub mod nonuniform_central_difference;
 pub mod numpy_import_alias;
+pub mod optional_numpy_scalar;
 pub mod per_value_comprehension;
 pub mod percentile_of_fraction;
 pub mod positional_tolerance;
@@ -121,6 +122,7 @@ pub const RULES: &[&RuleMeta] = &[
     &needless_copy::RULE,
     &nonuniform_central_difference::RULE,
     &numpy_import_alias::RULE,
+    &optional_numpy_scalar::RULE,
     &per_value_comprehension::RULE,
     &percentile_of_fraction::RULE,
     &positional_tolerance::RULE,
@@ -351,6 +353,11 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
         && checker.is_rule_enabled(&nonuniform_central_difference::RULE)
     {
         nonuniform_central_difference::check(checker, div);
+    }
+    if let Expr::If(branch) = expr
+        && checker.is_rule_enabled(&optional_numpy_scalar::RULE)
+    {
+        optional_numpy_scalar::check(checker, branch);
     }
     if let Expr::Subscript(sub) = expr
         && checker.is_rule_enabled(&write_to_copy::RULE)

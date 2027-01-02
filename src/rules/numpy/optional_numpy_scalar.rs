@@ -6,9 +6,9 @@ use crate::checker::Checker;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
 
 pub static RULE: RuleMeta = RuleMeta {
-    id: "python/optional-numpy-scalar",
+    id: "numpy/optional-numpy-scalar",
     name: "optional-numpy-scalar",
-    pack: Pack::Python,
+    pack: Pack::Numpy,
     severity: Severity::Warning,
     fix_safety: FixSafety::Unsafe,
     summary: "Convert NumPy and Python scalar floats with a single float call.",
@@ -21,7 +21,7 @@ pub fn check(checker: &mut Checker<'_>, branch: &ExprIf) {
     let Expr::Attribute(attr) = item.func.as_ref() else {
         return;
     };
-    let [x, Expr::Attribute(ty)] = test.arguments.args.as_ref() else {
+    let [x, scalar_type @ Expr::Attribute(ty)] = test.arguments.args.as_ref() else {
         return;
     };
     let Expr::Name(module) = ty.value.as_ref() else {
@@ -32,10 +32,9 @@ pub fn check(checker: &mut Checker<'_>, branch: &ExprIf) {
         || !item.arguments.is_empty()
         || !test.arguments.keywords.is_empty()
         || !sem.match_builtin_expr(&test.func, "isinstance")
-        || ty.attr.as_str() != "floating"
         || !matches!(module.id.as_str(), "np" | "numpy")
-        || sem.resolve_name(module).is_some()
-            && !super::module_member(checker, &test.arguments.args[1], "numpy", "floating")
+        || !sem.matches_qualified_name(scalar_type, &["numpy", "floating"])
+        || !checker.resolves_unambiguously_to_module(scalar_type, "numpy")
     {
         return;
     }
@@ -77,7 +76,7 @@ pub fn check(checker: &mut Checker<'_>, branch: &ExprIf) {
             .intersects(branch.range())
         && !matches!(value, Expr::Yield(_) | Expr::YieldFrom(_)))
     .then(|| {
-        let replacement = format!("float({})", super::render(checker, value));
+        let replacement = format!("float({})", checker.slice(value));
         Fix::unsafe_edit(Edit::range_replacement(replacement, branch.range()))
     });
     checker.report_full(

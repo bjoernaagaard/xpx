@@ -1,14 +1,20 @@
 use std::path::Path;
 
-use xpx::diagnostic::Diagnostic;
+use xpx::diagnostic::{Diagnostic, apply_fixes};
 use xpx::registry::{FixSafety, Pack, RuleSet, Severity};
 
 const EXPECTED_MESSAGE: &str = "pytest deprecates this scope on an instance method. Use function scope for instance state, or a class or static method for shared setup.";
 
+fn rules(rule: &str) -> RuleSet {
+    RuleSet::from_selectors(&[format!("pytest/{rule}")], &[]).unwrap()
+}
+
 fn run(source: &str) -> Vec<Diagnostic> {
-    let rules =
-        RuleSet::from_selectors(&["pytest/wide-scope-instance-fixture".to_string()], &[]).unwrap();
-    let result = xpx::check_source(source, Path::new("example.py"), &rules);
+    let result = xpx::check_source(
+        source,
+        Path::new("example.py"),
+        &rules("wide-scope-instance-fixture"),
+    );
     assert!(
         result.syntax_error.is_none(),
         "{source}\n{:?}",
@@ -43,7 +49,10 @@ fn assert_clean(source: &str) {
 
 #[test]
 fn golden_fixture_spans_metadata_and_pack_registration() {
-    assert_eq!(Pack::Pytest.meta().import_roots, &["pytest"]);
+    assert_eq!(
+        Pack::Pytest.meta().import_roots,
+        &["pytest", "unittest", "flaky", "hypothesis"]
+    );
     assert!(!Pack::Pytest.meta().every_file);
     assert!(RuleSet::from_selectors(&["pytest".to_string()], &[]).is_ok());
 
@@ -164,5 +173,324 @@ def factory():
         "import pytest\ndef outer[pytest]():\n    class C:\n        @pytest.fixture(scope='class')\n        def f(self): return 1\n",
     ] {
         assert_clean(source);
+    }
+}
+
+#[test]
+fn test_suppressed_health_check() {
+    let rule_set = rules("test-suppressed-health-check");
+    let path = Path::new("tests/test_sample.py");
+    let source = "import hypothesis as h
+from hypothesis import HealthCheck as HC, settings as cfg
+@cfg(deadline=None, suppress_health_check=[HC.function_scoped_fixture], max_examples=10)
+def test_a(): pass
+h.settings(suppress_health_check=(h.HealthCheck.differing_executors,))
+cfg(suppress_health_check={HC.differing_executors, HC.function_scoped_fixture})
+cfg(suppress_health_check=[HC.function_scoped_fixture, HC.too_slow])
+";
+    let result = xpx::check_source(source, path, &rule_set);
+    assert_eq!(result.diagnostics.len(), 4);
+    let range = result.diagnostics[0].range;
+    assert_eq!(
+        &source[usize::from(range.start())..usize::from(range.end())],
+        "suppress_health_check=[HC.function_scoped_fixture]"
+    );
+    assert_eq!(
+        apply_fixes(source, &result.diagnostics, false),
+        (source.to_owned(), 0)
+    );
+    let (out, applied) = apply_fixes(source, &result.diagnostics, true);
+    assert_eq!(applied, 3);
+    assert_eq!(
+        out,
+        "import hypothesis as h
+from hypothesis import HealthCheck as HC, settings as cfg
+@cfg(deadline=None, max_examples=10)
+def test_a(): pass
+h.settings()
+cfg()
+cfg(suppress_health_check=[HC.function_scoped_fixture, HC.too_slow])
+"
+    );
+    let remaining = xpx::check_source(&out, path, &rule_set);
+    assert_eq!(remaining.diagnostics.len(), 1);
+    assert_eq!(apply_fixes(&out, &remaining.diagnostics, true).1, 0);
+    assert!(
+        xpx::check_source(source, Path::new("app.py"), &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn suppressed_health_check_warns_without_removing_other_checks() {
+    let rule_set = rules("test-suppressed-health-check");
+    for args in [
+        "suppress_health_check=list(HC)",
+        "suppress_health_check=HC.all()",
+        "suppress_health_check=[HC.differing_executors, *others]",
+        "suppress_health_check=(unknown, HC.function_scoped_fixture)",
+        "suppress_health_check=[HC.function_scoped_fixture, # reason\n]",
+        "*args, suppress_health_check=[HC.function_scoped_fixture]",
+        "suppress_health_check=[HC.function_scoped_fixture], **kwargs",
+    ] {
+        let source =
+            format!("from hypothesis import HealthCheck as HC, settings\nsettings({args})\n");
+        let result = xpx::check_source(&source, Path::new("test_config.py"), &rule_set);
+        assert_eq!(result.diagnostics.len(), 1, "{source}");
+        assert!(result.diagnostics[0].fix.is_none(), "{source}");
+    }
+}
+
+#[test]
+fn suppressed_health_check_ignores_unrelated_and_ambiguous_calls() {
+    let rule_set = rules("test-suppressed-health-check");
+    for body in [
+        "configure(suppress_health_check=[HealthCheck.differing_executors])",
+        "class HealthCheck: function_scoped_fixture = 'custom'\nsettings(suppress_health_check=[HealthCheck.function_scoped_fixture])",
+        "def f(settings): settings(suppress_health_check=[HealthCheck.differing_executors])",
+        "settings = configure\nsettings(suppress_health_check=[HealthCheck.differing_executors])",
+        "from compat import *\nsettings(suppress_health_check=list(HealthCheck))",
+        "def f(list): settings(suppress_health_check=list(HealthCheck))",
+        "def change():\n    global list\n    list = custom\ndef test(): settings(suppress_health_check=list(HealthCheck))",
+        "from compat import *\ndef test():\n    from hypothesis import HealthCheck, settings\n    settings(suppress_health_check=list(HealthCheck))",
+        "settings(suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])",
+        "settings(suppress_health_check=checks)",
+        "settings(suppress_health_check=[HealthCheck.differing_executors] if flag else [])",
+        "settings(suppress_health_check=frozenset({HealthCheck.differing_executors}))",
+        "settings(suppress_health_check={HealthCheck.differing_executors: True})",
+        "settings(suppress_health_check=[HealthCheck.differing_executors | mask])",
+        "settings(suppress_health_check=[HealthCheck.all()])",
+        "settings(suppress_health_check=HealthCheck.all(1))",
+        "settings(suppress_health_check=list(*HealthCheck))",
+    ] {
+        let source = format!("from hypothesis import HealthCheck, settings\n{body}\n");
+        let result = xpx::check_source(&source, Path::new("test_config.py"), &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert!(result.diagnostics.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn test_rerun() {
+    let rule_set = rules("test-rerun");
+    let test_file = Path::new("test_worker.py");
+    let before = "import pytest\n@pytest.mark.flaky(reruns=3)\ndef test_worker():\n    pass\n";
+    let res = xpx::check_source(before, test_file, &rule_set);
+    assert_eq!(res.diagnostics.len(), 1);
+    let (out, applied) = apply_fixes(before, &res.diagnostics, true);
+    assert_eq!(applied, 1);
+    assert_eq!(out, "import pytest\ndef test_worker():\n    pass\n");
+
+    for src in [
+        "from pytest import mark\n@mark.flaky\ndef test_a(): pass\n",
+        "import pytest\npytestmark = pytest.mark.flaky(reruns=2)\n",
+        "import flaky\n",
+        "import flaky.flaky_decorator\n",
+        "from flaky import flaky\n",
+        "from flaky.utils import helper\n",
+    ] {
+        let res = xpx::check_source(src, test_file, &rule_set);
+        assert_eq!(res.diagnostics.len(), 1, "{src}");
+    }
+
+    // Files that import no test library, and non-test files, are ignored.
+    assert!(
+        xpx::check_source(
+            "@pytest.mark.flaky\ndef test_a(): pass\n",
+            test_file,
+            &rule_set
+        )
+        .diagnostics
+        .is_empty()
+    );
+    assert!(
+        xpx::check_source(before, Path::new("worker.py"), &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_skip() {
+    let rule_set = rules("test-skip");
+    let test_file = Path::new("tests/test_orders.py");
+
+    let before =
+        "import pytest\n@pytest.mark.skip(reason=\"fails on CI\")\ndef test_total():\n    pass\n";
+    let res = xpx::check_source(before, test_file, &rule_set);
+    assert_eq!(res.diagnostics.len(), 1);
+    let (out, applied) = apply_fixes(before, &res.diagnostics, true);
+    assert_eq!(applied, 1);
+    assert_eq!(out, "import pytest\ndef test_total():\n    pass\n");
+
+    let xfail = "import pytest\n@pytest.mark.xfail(reason=\"rounding\", strict=False)\ndef test_x():\n    pass\n";
+    let res = xpx::check_source(xfail, test_file, &rule_set);
+    assert_eq!(res.diagnostics.len(), 1);
+    let (out, applied) = apply_fixes(xfail, &res.diagnostics, true);
+    assert_eq!(applied, 1);
+    assert_eq!(
+        out,
+        "import pytest\n@pytest.mark.xfail(reason=\"rounding\", strict=True)\ndef test_x():\n    pass\n"
+    );
+
+    for src in [
+        "import unittest\n@unittest.skip('wip')\ndef test_u(): pass\n",
+        "from pytest import mark\n@mark.skip\nclass TestA: pass\n",
+        "import pytest\npytestmark = pytest.mark.skip(reason='all')\n",
+        "import pytest\npytest.param(1, marks=pytest.mark.skip)\n",
+    ] {
+        let res = xpx::check_source(src, test_file, &rule_set);
+        assert_eq!(res.diagnostics.len(), 1, "{src}");
+    }
+
+    for ok in [
+        "import pytest\n@pytest.mark.skipif(True, reason='win')\ndef test_ok(): pass\n",
+        "import pytest\n@pytest.mark.xfail(reason='strict default')\ndef test_ok2(): pass\n",
+        "import pytest\n@pytest.mark.xfail(strict=True)\ndef test_ok3(): pass\n",
+    ] {
+        assert!(
+            xpx::check_source(ok, test_file, &rule_set)
+                .diagnostics
+                .is_empty(),
+            "{ok}"
+        );
+    }
+    assert!(
+        xpx::check_source(before, Path::new("orders.py"), &rule_set)
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_skip_resolves_marker_aliases_and_limits_unsafe_edits() {
+    let rule_set = rules("test-skip");
+    let path = Path::new("test_aliases.py");
+    for (source, span, expected) in [
+        (
+            "import pytest as pt\n@pt.mark.skip(reason='wip')  # keep\ndef test_a(): pass\n",
+            "@pt.mark.skip(reason='wip')",
+            "import pytest as pt\n  # keep\ndef test_a(): pass\n",
+        ),
+        (
+            "from pytest import mark as m\n@m.skip\nclass TestA: pass\n",
+            "@m.skip",
+            "from pytest import mark as m\nclass TestA: pass\n",
+        ),
+        (
+            "import unittest as ut\n@ut.skip('wip')\ndef test_a(): pass\n",
+            "@ut.skip('wip')",
+            "import unittest as ut\ndef test_a(): pass\n",
+        ),
+        (
+            "import pytest as pt\n@pt.mark.xfail(reason='wip', strict=False)\ndef test_a(): pass\n",
+            "pt.mark.xfail(reason='wip', strict=False)",
+            "import pytest as pt\n@pt.mark.xfail(reason='wip', strict=True)\ndef test_a(): pass\n",
+        ),
+        (
+            "from pytest import mark as m\nm.xfail(strict=(False))\n",
+            "m.xfail(strict=(False))",
+            "from pytest import mark as m\nm.xfail(strict=(True))\n",
+        ),
+    ] {
+        let result = xpx::check_source(source, path, &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert_eq!(result.diagnostics.len(), 1, "{source}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(&source[diagnostic.range], span);
+        if span.contains("xfail") {
+            assert_eq!(
+                diagnostic.message,
+                "With strict=False an unexpected pass does not fail the run. Use strict=True to catch it."
+            );
+        }
+        assert_eq!(
+            apply_fixes(source, &result.diagnostics, false),
+            (source.to_owned(), 0)
+        );
+        assert_eq!(
+            apply_fixes(source, &result.diagnostics, true),
+            (expected.to_owned(), 1)
+        );
+        let after = xpx::check_source(expected, path, &rule_set);
+        assert!(after.syntax_error.is_none(), "{expected}");
+        assert!(after.diagnostics.is_empty(), "{expected}");
+        assert!(
+            xpx::check_source(source, Path::new("example.py"), &rule_set)
+                .diagnostics
+                .is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn test_skip_reports_marker_loads_without_edits() {
+    let source = "import pytest as pt
+from pytest import mark as m
+pytestmark = pt.mark.skip(reason='all')
+pt.param(1, marks=m.skip)
+m.skip = replacement
+del m.skip
+";
+    let result = xpx::check_source(source, Path::new("test_suite.py"), &rules("test-skip"));
+    assert!(result.syntax_error.is_none());
+    let spans: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &source[d.range])
+        .collect();
+    assert_eq!(spans, ["pt.mark.skip", "m.skip"]);
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+
+    // Conditional skip markers and conftest.py stay quiet.
+    let cond = "import pytest\nif cond:\n    pytestmark = pytest.mark.skip(reason='env')\n";
+    assert!(
+        xpx::check_source(cond, Path::new("test_suite.py"), &rules("test-skip"))
+            .diagnostics
+            .is_empty()
+    );
+    assert!(
+        xpx::check_source(source, Path::new("conftest.py"), &rules("test-skip"))
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_skip_ignores_lookalikes_and_ambiguous_origins() {
+    let rule_set = rules("test-skip");
+    let path = Path::new("test_marks.py");
+    for source in [
+        "@pytest.mark.skip\ndef test_a(): mark.xfail(strict=False)",
+        "import unittest\n@pytest.mark.skip\ndef test_a(): mark.xfail(strict=False)",
+        "import pytest\n@unittest.skip('wip')\ndef test_a(): mark.xfail(strict=False)",
+        "import pytest as pt
+class LocalMarks:
+    def skip(self, fn): return fn
+    def xfail(self, *, strict): return strict
+mark = LocalMarks()
+@mark.skip
+def test_local(): assert mark.xfail(strict=False) is False
+",
+        "from pytest import mark\ndef f(mark):\n    @mark.skip\n    def test_a(): pass\n    return mark.xfail(strict=False)",
+        "import pytest\npytest = local\npytest.mark.skip\npytest.mark.xfail(strict=False)",
+        "import unittest\nunittest = local\n@unittest.skip('wip')\ndef test_b(): pass",
+        "import pytest\nfrom other import mark\nmark.skip\nmark.xfail(strict=False)",
+        "import pytest\ndef setup_module():\n    global mark\n    mark = local\ndef test_a(): mark.xfail(strict=False)",
+        "from pytest import mark\ndel mark\nmark.xfail(strict=False)",
+        "mark = local\nclass TestA:\n    if condition: from pytest import mark\n    @mark.skip\n    def test_a(self): pass",
+        "from other import mark\nfrom pytest import mark\nmark.skip\nmark.xfail(strict=False)",
+        "import hypothesis\nfrom compat import *\nmark.skip\npytest.mark.xfail(strict=False)\nunittest.skip",
+        "import pytest\nfrom compat import *\n@pytest.mark.skip\ndef test_a(): pytest.mark.xfail(strict=False)",
+        "import pytest\nfrom pytest import skip, xfail\nskip('wip')\nxfail(strict=False)\npytest.xfail(strict=False)",
+        "import unittest\nunittest.xfail(strict=False)\nother.xfail(strict=False)\nother.mark.xfail(strict=False)",
+        "import pytest\nmarks = pytest.mark\nmarks.skip\nmarks.xfail(strict=False)",
+        "from pytest import mark\nmark.skipif(True)\nmark.xfail(strict=flag)\nmark.xfail(strict=0)",
+    ] {
+        let result = xpx::check_source(source, path, &rule_set);
+        assert!(result.syntax_error.is_none(), "{source}");
+        assert!(result.diagnostics.is_empty(), "{source}");
     }
 }

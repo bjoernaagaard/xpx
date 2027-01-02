@@ -37,8 +37,6 @@ pub mod module_getattr_shim;
 pub mod module_private_name;
 pub mod monotone_product_filter;
 pub mod multi_line_call_argument;
-pub mod optional_numpy_scalar;
-pub mod orjson_loads_decoded;
 pub mod parameter_alias;
 pub mod parenthesized_string_membership;
 pub mod pass_through_function;
@@ -52,9 +50,6 @@ pub mod strptime_format_flag;
 pub mod strptime_without_fromisoformat;
 pub mod symbol_alias;
 pub mod temporary_directory_discarded_owner;
-pub mod test_rerun;
-pub mod test_skip;
-pub mod test_suppressed_health_check;
 pub mod toml_without_tomllib;
 pub mod tuple_concat_in_loop;
 pub mod unpacked_comprehension;
@@ -121,8 +116,6 @@ pub const RULES: &[&RuleMeta] = &[
     &module_private_name::RULE,
     &monotone_product_filter::RULE,
     &multi_line_call_argument::RULE,
-    &optional_numpy_scalar::RULE,
-    &orjson_loads_decoded::RULE,
     &parameter_alias::RULE,
     &parenthesized_string_membership::RULE,
     &pass_through_function::RULE,
@@ -136,9 +129,6 @@ pub const RULES: &[&RuleMeta] = &[
     &strptime_without_fromisoformat::RULE,
     &symbol_alias::RULE,
     &temporary_directory_discarded_owner::RULE,
-    &test_rerun::RULE,
-    &test_skip::RULE,
-    &test_suppressed_health_check::RULE,
     &toml_without_tomllib::RULE,
     &tuple_concat_in_loop::RULE,
     &unpacked_comprehension::RULE,
@@ -149,10 +139,6 @@ pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
     (
         "python/pass-through-function",
         "The samples use wildcard imports or have no local callers eligible for a direct rewrite. Forwarding and deprecated wrappers with callers are tested in tests/it/python.rs.",
-    ),
-    (
-        "python/orjson-loads-decoded",
-        "The wildcard import in style.py prevents proving that orjson is unambiguous. Tests in tests/it/python.rs cover explicit imports.",
     ),
     (
         "python/module-private-name",
@@ -240,12 +226,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     }
     match stmt {
         Stmt::ClassDef(c) => {
-            if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
-                test_rerun::check_stmt(checker, stmt);
-            }
-            if !c.decorator_list.is_empty() && checker.is_rule_enabled(&test_skip::RULE) {
-                test_skip::check_stmt(checker, stmt);
-            }
             if c.arguments.is_some() && checker.is_rule_enabled(&slotted_base_without_slots::RULE) {
                 slotted_base_without_slots::check(checker, c);
             }
@@ -279,12 +259,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if checker.is_rule_enabled(&id_without_newtype::RULE) {
                 id_without_newtype::check(checker, func);
-            }
-            if !func.decorator_list.is_empty() && checker.is_rule_enabled(&test_rerun::RULE) {
-                test_rerun::check_stmt(checker, stmt);
-            }
-            if !func.decorator_list.is_empty() && checker.is_rule_enabled(&test_skip::RULE) {
-                test_skip::check_stmt(checker, stmt);
             }
             if func.decorator_list.len() == 1 && checker.is_rule_enabled(&symbol_alias::RULE) {
                 symbol_alias::check(checker, stmt);
@@ -327,9 +301,6 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
 fn check_import<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
     if checker.is_rule_enabled(&import_alias::RULE) {
         import_alias::check(checker, stmt);
-    }
-    if checker.is_rule_enabled(&test_rerun::RULE) {
-        test_rerun::check_stmt(checker, stmt);
     }
     if checker.is_rule_enabled(&toml_without_tomllib::RULE) {
         toml_without_tomllib::check_stmt(checker, stmt);
@@ -416,11 +387,6 @@ pub fn check_expr<'a>(checker: &mut Checker<'a>, expr: &'a Expr) {
             if checker.is_rule_enabled(&parameter_alias::RULE) {
                 parameter_alias::check(checker, expr);
             }
-            if let Expr::If(branch) = expr
-                && checker.is_rule_enabled(&optional_numpy_scalar::RULE)
-            {
-                optional_numpy_scalar::check(checker, branch);
-            }
             if checker.is_rule_enabled(&dual_key_fallback::RULE) {
                 dual_key_fallback::check(checker, expr);
             }
@@ -461,17 +427,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     }
     if checker.is_rule_enabled(&multi_line_call_argument::RULE) {
         multi_line_call_argument::check(checker, call);
-    }
-    if !call.arguments.keywords.is_empty()
-        && checker.is_rule_enabled(&test_suppressed_health_check::RULE)
-    {
-        test_suppressed_health_check::check(checker, call);
-    }
-    if !call.arguments.keywords.is_empty()
-        && last_identifier(&call.func) == Some("xfail")
-        && checker.is_rule_enabled(&test_skip::RULE)
-    {
-        test_skip::check_call(checker, call);
     }
     if checker.semantic().seen_module(Modules::RE)
         && (matches!(
@@ -526,9 +481,6 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
 fn check_call_target<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
     match call.func.as_ref() {
         Expr::Attribute(a) if matches!(a.attr.as_str(), "load" | "loads") => {
-            if a.attr.as_str() == "loads" && checker.is_rule_enabled(&orjson_loads_decoded::RULE) {
-                orjson_loads_decoded::check(checker, call);
-            }
             if checker.is_rule_enabled(&json_without_type::RULE) {
                 json_without_type::check(checker, call);
             }
@@ -598,12 +550,6 @@ pub fn check_attribute<'a>(checker: &mut Checker<'a>, attr: &'a ExprAttribute) {
         && checker.is_rule_enabled(&temporary_directory_discarded_owner::RULE)
     {
         temporary_directory_discarded_owner::check(checker, attr);
-    }
-    if attr.attr.as_str() == "flaky" && checker.is_rule_enabled(&test_rerun::RULE) {
-        test_rerun::check_attribute(checker, attr);
-    }
-    if attr.attr.as_str() == "skip" && checker.is_rule_enabled(&test_skip::RULE) {
-        test_skip::check_attribute(checker, attr);
     }
 }
 
@@ -857,52 +803,6 @@ fn assignment(stmt: &Stmt) -> Option<(&str, &Expr)> {
 
 fn integer(expr: &Expr, expected: u8) -> bool {
     matches!(expr,Expr::NumberLiteral(n) if matches!(&n.value,ruff_python_ast::Number::Int(i) if i.as_u8()==Some(expected)))
-}
-
-fn test_path(path: &std::path::Path) -> bool {
-    path.components().any(|c| c.as_os_str() == "tests")
-        || path
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|s| {
-                s == "conftest.py"
-                    || s.ends_with("_test.py")
-                    || s.starts_with("test_") && path.extension().is_some_and(|ext| ext == "py")
-            })
-}
-
-fn is_direct_decorator_target(checker: &Checker<'_>, range: TextRange) -> bool {
-    let decorators = match checker.semantic().current_statement() {
-        Stmt::FunctionDef(func) => func.decorator_list.as_slice(),
-        Stmt::ClassDef(cls) => cls.decorator_list.as_slice(),
-        _ => return false,
-    };
-    decorators.iter().any(|dec| {
-        dec.expression.range() == range
-            || matches!(&dec.expression, Expr::Call(c) if c.func.range() == range)
-    })
-}
-
-fn delete_decorator(checker: &Checker<'_>, dec: &ruff_python_ast::Decorator) -> Option<Fix> {
-    use ruff_source_file::LineRanges;
-    let source = checker.source();
-    let line_start = source.line_start(dec.start());
-    let line_end = source.line_end(dec.end());
-    let full_end = source.full_line_end(dec.end());
-    let before = &source[usize::from(line_start)..usize::from(dec.start())];
-    let after = &source[usize::from(dec.end())..usize::from(line_end)];
-    if !before.bytes().all(|b| matches!(b, b' ' | b'\t')) {
-        return None;
-    }
-    if after.bytes().all(|b| matches!(b, b' ' | b'\t')) {
-        Some(Fix::unsafe_edit(Edit::range_deletion(TextRange::new(
-            line_start, full_end,
-        ))))
-    } else if after.trim_start().starts_with('#') {
-        Some(Fix::unsafe_edit(Edit::range_deletion(dec.range())))
-    } else {
-        None
-    }
 }
 
 fn definition_range(

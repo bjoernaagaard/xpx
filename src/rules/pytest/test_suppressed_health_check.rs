@@ -5,12 +5,12 @@ use ruff_text_size::Ranged;
 use crate::checker::Checker;
 use crate::edits::remove_keyword_argument;
 use crate::registry::{FixSafety, Pack, RuleMeta, Severity};
-use crate::rules::{builtin_argument, is_unshadowed_builtin, lists_every_argument};
+use crate::rules::{builtin_argument, is_test_path, is_unshadowed_builtin, lists_every_argument};
 
 pub static RULE: RuleMeta = RuleMeta {
-    id: "python/test-suppressed-health-check",
+    id: "pytest/test-suppressed-health-check",
     name: "test-suppressed-health-check",
-    pack: Pack::Python,
+    pack: Pack::Pytest,
     severity: Severity::Warning,
     fix_safety: FixSafety::Unsafe,
     summary: "Do not suppress Hypothesis correctness health checks in tests.",
@@ -22,7 +22,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
     let Some(kw) = call.arguments.find_keyword("suppress_health_check") else {
         return;
     };
-    if !super::test_path(checker.path())
+    if !is_test_path(checker.path())
         || !matches_hypothesis(checker, &call.func, &["hypothesis", "settings"])
     {
         return;
