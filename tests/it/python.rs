@@ -5921,6 +5921,14 @@ def early(text):
 def named(text):
     if PY315: return json.loads(text, array_hook=tuple)
     return tuple(json.loads(text))
+def probe(text):
+    try: return json.loads(text, array_hook=tuple)
+    except TypeError: return json.loads(text)
+def nested(text, hook):
+    if sys.version_info < (3, 15):
+        if hook: return tuple(json.loads(text))
+        else: return json.loads(text)
+    return json.loads(text, array_hook=tuple)
 def minor(text):
     if sys.version_info.minor >= 15: return json.loads(text, array_hook=tuple)
     return tuple(json.loads(text))
@@ -6285,6 +6293,116 @@ class Record:
             "{test}"
         );
     }
+}
+
+#[test]
+fn compatibility_handlers_only_protect_matching_try_bodies() {
+    let source = "\
+import builtins, json
+class C:
+    x: int
+    def read(self):
+        try: return self.__annotations__
+        except AttributeError: return type(self).__annotations__
+    def probe(self):
+        try: return getattr(self, '__annotations__')
+        except (KeyError, builtins.AttributeError): return {}
+    def unrelated(self):
+        try: return self.__annotations__
+        except TypeError: return {}
+    def deferred(self):
+        try:
+            def later(): return getattr(self, '__annotations__')
+            return later
+        except AttributeError: return None
+try:
+    json.loads(text, encoding='handled')
+    later = lambda: json.loads(text, encoding='lambda')
+    items = (json.loads(t, encoding='deferred') for t in texts)
+except (ValueError, TypeError):
+    json.loads(text, encoding='handler')
+else:
+    json.loads(text, encoding='else')
+finally:
+    json.loads(text, encoding='finally')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["self.__annotations__", "getattr(self, '__annotations__')"]
+    );
+    assert_eq!(
+        marked("json-unknown-keyword", source),
+        [
+            "encoding='lambda'",
+            "encoding='deferred'",
+            "encoding='handler'",
+            "encoding='else'",
+            "encoding='finally'"
+        ]
+    );
+}
+
+#[test]
+fn instance_annotations_access_requires_all_nested_paths_to_exit() {
+    let source = "\
+import sys
+class C:
+    x: int
+    def branch(self, own):
+        if sys.version_info >= (3, 14):
+            if own: return type(self).__annotations__
+            else: return {}
+        return self.__annotations__
+    def guarded(self):
+        if sys.version_info >= (3, 14):
+            try: return type(self).__annotations__
+            except NameError: return {}
+        return self.__annotations__
+    def locked(self, lock):
+        if sys.version_info >= (3, 14):
+            with lock: return type(self).__annotations__
+        return self.__annotations__
+    def partial(self, own):
+        if sys.version_info >= (3, 14):
+            if own: return {}
+        return getattr(self, '__annotations__')
+    def fallthrough(self):
+        if sys.version_info >= (3, 14):
+            try: return type(self).__annotations__
+            except NameError: pass
+        return hasattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        [
+            "getattr(self, '__annotations__')",
+            "hasattr(self, '__annotations__')"
+        ]
+    );
+}
+
+#[test]
+fn instance_annotations_access_considers_all_conditional_initializers_in_a_class() {
+    let source = "\
+import sys
+class Record:
+    x: int
+    if sys.version_info >= (3, 14):
+        def __init__(self): self.__annotations__ = type(self).__annotations__
+    else:
+        def __init__(self): pass
+    def read(self): return self.__annotations__
+class Direct(Record):
+    def __init__(self): Record.__init__(self)
+    def read(self): return self.__annotations__
+class Override(Record):
+    def __init__(self): pass
+    def read(self): return getattr(self, '__annotations__')
+";
+    assert_eq!(
+        marked("instance-annotations-access", source),
+        ["getattr(self, '__annotations__')"]
+    );
 }
 
 #[test]

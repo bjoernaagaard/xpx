@@ -63,11 +63,11 @@ use std::cell::Cell;
 use std::fmt::Write;
 
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::helpers::{Truthiness, any_over_expr};
+use ruff_python_ast::helpers::{Truthiness, any_over_expr, extract_handled_exceptions};
 use ruff_python_ast::stmt_if::if_elif_branches;
 use ruff_python_ast::{
-    BoolOp, CmpOp, Comprehension, Expr, ExprAttribute, ExprCall, ModModule, Operator,
-    ParameterWithDefault, Parameters, Stmt, StmtFor, UnaryOp,
+    BoolOp, CmpOp, Comprehension, ExceptHandler, Expr, ExprAttribute, ExprCall, ModModule,
+    Operator, ParameterWithDefault, Parameters, Stmt, StmtFor, UnaryOp,
 };
 use ruff_python_semantic::{Binding, BindingId, BindingKind, Modules, ScopeKind};
 use ruff_text_size::{Ranged, TextRange};
@@ -1268,6 +1268,31 @@ fn strptime_directives(fmt: &str) -> impl Iterator<Item = StrptimeDirective<'_>>
     })
 }
 
+fn in_try_body(checker: &Checker<'_>, range: TextRange, error: &str) -> bool {
+    let sem = checker.semantic();
+    let contains = |body: &[Stmt]| body.iter().any(|s| s.range().contains_range(range));
+    // A handler surrounding a definition does not protect its deferred body.
+    if sem.current_expressions().any(|e| match e {
+        Expr::Lambda(l) => l.body.range().contains_range(range),
+        Expr::Generator(g) => g
+            .generators
+            .first()
+            .is_some_and(|c| !c.iter.range().contains_range(range)),
+        _ => false,
+    }) {
+        return false;
+    }
+    sem.current_statements()
+        .take_while(|stmt| !matches!(stmt, Stmt::FunctionDef(f) if contains(&f.body)))
+        .any(|stmt| {
+            let Stmt::Try(t) = stmt else { return false };
+            contains(&t.body)
+                && extract_handled_exceptions(&t.handlers)
+                    .into_iter()
+                    .any(|ty| is_builtin(checker, ty, error))
+        })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VersionGuard {
     // Class/module body reads opt out of any version-dependent branch.
@@ -1343,14 +1368,28 @@ fn version_guarded(checker: &Checker<'_>, range: TextRange, guard: VersionGuard)
         })
 }
 
+fn exits(body: &[Stmt]) -> bool {
+    match body.last() {
+        Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_)) => true,
+        Some(Stmt::With(w)) => exits(&w.body),
+        Some(Stmt::If(i)) => {
+            i.elif_else_clauses.last().is_some_and(|c| c.test.is_none())
+                && exits(&i.body)
+                && i.elif_else_clauses.iter().all(|c| exits(&c.body))
+        }
+        Some(Stmt::Try(t)) => {
+            exits(&t.finalbody)
+                || ((exits(&t.body) || exits(&t.orelse))
+                    && t.handlers
+                        .iter()
+                        .all(|ExceptHandler::ExceptHandler(h)| exits(&h.body)))
+        }
+        _ => false,
+    }
+}
+
 impl VersionGuard {
     fn after_branch(self, checker: &Checker<'_>, branch: &ruff_python_ast::StmtIf) -> bool {
-        let exits = |body: &[Stmt]| {
-            matches!(
-                body.last(),
-                Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_))
-            )
-        };
         for arm in if_elif_branches(branch) {
             // Every path that can fall through must be safe, not just the final elif.
             if exits(arm.body) {

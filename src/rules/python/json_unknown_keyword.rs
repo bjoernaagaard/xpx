@@ -25,6 +25,7 @@ pub fn check(checker: &mut Checker<'_>, call: &ExprCall) {
         || has_keyword_unpacking(&call.arguments)
         || call.arguments.find_keyword("cls").is_some()
         || in_raises_context(checker)
+        || super::in_try_body(checker, call.range(), "TypeError")
     {
         return;
     }
