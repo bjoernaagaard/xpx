@@ -468,6 +468,17 @@
       ]
     },
     {
+      "full_id": "python/context-decorator-on-deferred-function",
+      "id": "context-decorator-on-deferred-function",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/exp-minus-one",
       "id": "exp-minus-one",
       "pack": "python",

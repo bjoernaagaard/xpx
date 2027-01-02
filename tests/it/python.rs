@@ -25,6 +25,147 @@ fn fixed(rule: &str, source: &str) -> String {
 }
 
 #[test]
+fn context_decorator_reports_the_call_without_a_fix_on_all_supported_targets() {
+    use xpx::python_ast::PythonVersion;
+
+    let source = "\
+import contextlib as ctx
+from contextlib import contextmanager as manager
+
+@ctx.contextmanager
+def opened(): yield
+
+@manager
+def transaction(): yield
+
+@opened()
+async def stream_header():
+    def chunks():
+        with opened(): yield 'chunk'
+    await send(chunks())
+
+@transaction()
+def stream_chunks(items):
+    if items:
+        yield from items
+";
+    let rule = "context-decorator-on-deferred-function";
+    assert_eq!(marked(rule, source), ["opened()", "transaction()"]);
+    for version in [
+        PythonVersion::PY313,
+        PythonVersion::PY314,
+        PythonVersion::PY315,
+    ] {
+        let config = Config::default().with_target_version(version);
+        let result =
+            xpx::check_source_with_config(source, Path::new("example.py"), &rules(rule), &config);
+        assert_eq!(result.diagnostics.len(), 2, "{version:?}");
+        for diagnostic in result.diagnostics {
+            assert!(diagnostic.fix.is_none());
+            assert!(diagnostic.message.contains("Python 3.13 and 3.14"));
+            assert!(diagnostic.message.contains("explicit `with`"));
+        }
+    }
+}
+
+#[test]
+fn context_decorator_distinguishes_the_functions_own_execution_scope() {
+    let source = "\
+from contextlib import contextmanager
+@contextmanager
+def opened(): yield
+
+@opened()
+def ordinary():
+    def inner(): yield from range(5)
+    class Nested:
+        def chunks(self): yield 1
+    return lambda: (yield inner())
+
+@opened()
+async def async_generator():
+    if ready(): yield 1
+
+@opened()
+def explicit():
+    yield 'start'
+    if ready():
+        with opened(): yield 'end'
+
+@opened()
+async def explicit_async():
+    with opened(): await send()
+
+class Client:
+    @opened()
+    async def method(self): pass
+
+def outer():
+    @opened()
+    def nested(): yield 1
+";
+    let rule = "context-decorator-on-deferred-function";
+    assert!(marked(rule, source).is_empty(), "{source}");
+
+    let default_in_outer_scope = "\
+from contextlib import contextmanager
+@contextmanager
+def opened(): yield
+
+@opened()
+def request():
+    def nested(value=(yield 1)): return value
+";
+    assert_eq!(marked(rule, default_in_outer_scope), ["opened()"]);
+}
+
+#[test]
+fn context_decorator_requires_a_single_local_contextmanager_factory() {
+    let rule = "context-decorator-on-deferred-function";
+    let factory = "from contextlib import contextmanager\n@contextmanager\ndef opened(): yield\n";
+    let target = "@opened()\nasync def read(): pass\n";
+    for prefix in [
+        "",
+        "from elsewhere import opened\n",
+        "from elsewhere import contextmanager\n@contextmanager\ndef opened(): yield\n",
+        "from contextlib import asynccontextmanager\n@asynccontextmanager\nasync def opened(): yield\n",
+        "from contextlib import contextmanager\n@contextmanager\nasync def opened(): yield\n",
+        "from contextlib import contextmanager\n@wrapper\n@contextmanager\ndef opened(): yield\n",
+        "from contextlib import contextmanager\nif flag:\n    @contextmanager\n    def opened(): yield\n",
+        "from contextlib import contextmanager\ncontextmanager = custom\n@contextmanager\ndef opened(): yield\n",
+        "@contextmanager\ndef opened(): yield\nfrom contextlib import contextmanager\n",
+    ] {
+        let source = format!("{prefix}{target}");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for decorator in [
+        "@opened(1)",
+        "@opened(mode='r')",
+        "@other.opened()",
+        "@wrapper\n@opened()",
+    ] {
+        let source = format!("{factory}{decorator}\nasync def read(): pass\n");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for change in [
+        "opened = other",
+        "contextmanager = other",
+        "from elsewhere import *",
+        "def patch():\n    global opened\n    opened = other",
+        "def patch():\n    global contextmanager\n    contextmanager = other",
+    ] {
+        let source = format!("{factory}{change}\n{target}");
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+    for source in [
+        format!("{target}{factory}"),
+        format!("{factory}{target}opened = other\n"),
+    ] {
+        assert!(marked(rule, &source).is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn int_math_sqrt_reports_the_conversion_without_editing_the_root() {
     let rule = "int-math-sqrt";
     let source = "\
