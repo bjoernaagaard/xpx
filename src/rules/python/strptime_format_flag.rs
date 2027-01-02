@@ -146,53 +146,53 @@ fn match_directive_end(bytes: &[u8], i: usize) -> Option<usize> {
     let &first = bytes.get(i)?;
     if first == b'O' && bytes.get(i + 1).is_some_and(|&b| is_valid_o_directive(b)) {
         Some(i + 2)
-    } else if is_valid_directive(first) {
+    } else if first.is_ascii_alphabetic() {
         Some(i + 1)
     } else {
         None
     }
 }
 
-fn is_valid_directive(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'A' | b'B'
-            | b'D'
-            | b'F'
-            | b'G'
-            | b'H'
-            | b'I'
-            | b'M'
-            | b'P'
-            | b'R'
-            | b'S'
-            | b'T'
-            | b'U'
-            | b'V'
-            | b'W'
-            | b'X'
-            | b'Y'
-            | b'Z'
-            | b'a'
-            | b'b'
-            | b'c'
-            | b'd'
-            | b'e'
-            | b'f'
-            | b'j'
-            | b'k'
-            | b'l'
-            | b'm'
-            | b'n'
-            | b'p'
-            | b'r'
-            | b't'
-            | b'u'
-            | b'w'
-            | b'x'
-            | b'y'
-            | b'z'
-    )
+fn is_portable_directive(directive: &str) -> bool {
+    match directive.as_bytes() {
+        [b'O', second] => is_valid_o_directive(*second),
+        [byte] => matches!(
+            byte,
+            b'A' | b'B'
+                | b'G'
+                | b'H'
+                | b'I'
+                | b'M'
+                | b'P'
+                | b'R'
+                | b'S'
+                | b'T'
+                | b'U'
+                | b'V'
+                | b'W'
+                | b'X'
+                | b'Y'
+                | b'Z'
+                | b'a'
+                | b'b'
+                | b'c'
+                | b'd'
+                | b'e'
+                | b'f'
+                | b'j'
+                | b'k'
+                | b'l'
+                | b'm'
+                | b'p'
+                | b'r'
+                | b'u'
+                | b'w'
+                | b'x'
+                | b'y'
+                | b'z'
+        ),
+        _ => false,
+    }
 }
 
 fn is_valid_o_directive(byte: u8) -> bool {
@@ -223,9 +223,25 @@ fn format_message(flagged: FlaggedDirective<'_>) -> String {
         format!(
             "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %f to read 1 to 6 fractional digits (verify width requirements if targeting Python 3.16+)."
         )
-    } else {
+    } else if is_portable_directive(directive) {
         format!(
             "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %{directive} instead."
+        )
+    } else if directive == "F" {
+        format!(
+            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %F on Python 3.15+, or %Y-%m-%d for compatibility with earlier Python versions."
+        )
+    } else if directive == "D" {
+        format!(
+            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %D on Python 3.15+, or %m/%d/%y for compatibility with earlier Python versions."
+        )
+    } else if matches!(directive, "n" | "t") {
+        format!(
+            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %{directive} on Python 3.15+ (unsupported as a strptime directive on Python 3.14 and earlier)."
+        )
+    } else {
+        format!(
+            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Remove the flag or width characters and use a supported strptime directive."
         )
     }
 }

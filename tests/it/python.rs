@@ -3537,23 +3537,65 @@ def parse_all(text: str):
             .iter()
             .all(|d| d.fix.is_none() && d.severity == xpx::registry::Severity::Error)
     );
+}
 
+#[test]
+fn strptime_format_flag_tailors_messages_by_directive() {
+    let rule = "strptime-format-flag";
     let msg_cases = [
         (
             "\"%-m/%-d/%Y\"",
             "such as %-m.",
             "Write %m, which already reads a number without a leading zero.",
+            None,
         ),
-        ("\"%4Y\"", "such as %4Y.", "Write %Y instead."),
-        ("\"%-b %Y\"", "such as %-b.", "Write %b instead."),
-        ("\"%-Od %Y\"", "such as %-Od.", "Write %Od instead."),
+        ("\"%4Y\"", "such as %4Y.", "Write %Y instead.", None),
+        ("\"%-b %Y\"", "such as %-b.", "Write %b instead.", None),
+        ("\"%-Od %Y\"", "such as %-Od.", "Write %Od instead.", None),
         (
             "\"%3f\"",
             "such as %3f.",
             "Write %f to read 1 to 6 fractional digits",
+            None,
+        ),
+        (
+            "\"%3N\"",
+            "such as %3N.",
+            "use a supported strptime directive.",
+            Some("Write %N"),
+        ),
+        (
+            "\"%-h %-d %Y\"",
+            "such as %-h.",
+            "use a supported strptime directive.",
+            Some("Write %h"),
+        ),
+        (
+            "\"%-F\"",
+            "such as %-F.",
+            "Write %F on Python 3.15+, or %Y-%m-%d for compatibility with earlier Python versions.",
+            Some("Write %F instead."),
+        ),
+        (
+            "\"%-D\"",
+            "such as %-D.",
+            "Write %D on Python 3.15+, or %m/%d/%y for compatibility with earlier Python versions.",
+            Some("Write %D instead."),
+        ),
+        (
+            "\"%-n %Y\"",
+            "such as %-n.",
+            "Write %n on Python 3.15+",
+            Some("Write %n instead."),
+        ),
+        (
+            "\"%-t %Y\"",
+            "such as %-t.",
+            "Write %t on Python 3.15+",
+            Some("Write %t instead."),
         ),
     ];
-    for (lit, needle_raw, needle_advice) in msg_cases {
+    for (lit, needle_raw, needle_advice, forbidden) in msg_cases {
         let src = format!("from datetime import datetime\ndatetime.strptime(text, {lit})\n");
         let out = xpx::check_source(&src, Path::new("example.py"), &rules(rule));
         assert_eq!(out.diagnostics.len(), 1, "{src}");
@@ -3566,6 +3608,9 @@ def parse_all(text: str):
             msg.contains(needle_advice),
             "missing `{needle_advice}` in `{msg}`"
         );
+        if let Some(bad) = forbidden {
+            assert!(!msg.contains(bad), "unexpected `{bad}` in `{msg}`");
+        }
         assert!(out.diagnostics[0].fix.is_none());
     }
 }
@@ -3587,10 +3632,6 @@ def clean(text: str, fmt: str, sep: str, obj):
     datetime.strptime(text, \"%^b %Y\")
     datetime.strptime(text, \"%-^d %Y\")
     datetime.strptime(text, \"%^-d %Y\")
-    datetime.strptime(text, \"%-q %Y\")
-    datetime.strptime(text, \"%-s %Y\")
-    datetime.strptime(text, \"%-O %Y\")
-    datetime.strptime(text, \"%-Ed %Y\")
     datetime.strptime(text, \"%2-d %Y\")
     datetime.strptime(text, \"%-\")
     datetime.strptime(text, \"%0\")
