@@ -19,38 +19,31 @@ pub static RULE: RuleMeta = RuleMeta {
 const MAX_REFERENCES: usize = 128;
 
 pub fn check(checker: &mut Checker<'_>, expr: &Expr) {
-    let Some((attr, args)) = method_call(expr) else {
-        return;
-    };
-    if attr.attr.as_str() != "truncate"
-        || !args.keywords.is_empty()
-        || !matches!(args.args.as_ref(), [size] if super::integer(size, 0))
-    {
-        return;
-    }
-    let Expr::Name(name) = attr.value.as_ref() else {
-        return;
-    };
-    let Some(next) = current_suite(checker).and_then(|suite| suite.next_sibling()) else {
-        return;
-    };
-    let Some(id) = unique_eager_binding(checker, &attr.value, None) else {
-        return;
-    };
-    let binding = checker.semantic().binding(id);
-    let Some(ctor) = stream_constructor(checker, binding) else {
-        return;
-    };
-    if reused_without_rewind(checker, binding, ctor, next) {
+    if let Some(name) = reused_stream(checker, expr) {
         checker.report(
             &RULE,
             expr.range(),
             format!(
-                "truncate(0) does not move the stream position. If the next write starts past zero, it fills the gap with NUL characters. Call {}.seek(0) first, or create a new buffer.",
-                name.id
+                "truncate(0) does not move the stream position. If the next write starts past zero, it fills the gap with NUL characters. Call {name}.seek(0) first, or create a new buffer."
             ),
         );
     }
+}
+
+fn reused_stream<'a>(checker: &Checker<'_>, expr: &'a Expr) -> Option<&'a str> {
+    let (attr, args) = method_call(expr)?;
+    if attr.attr.as_str() != "truncate"
+        || !args.keywords.is_empty()
+        || !matches!(args.args.as_ref(), [size] if super::integer(size, 0))
+    {
+        return None;
+    }
+    let name = attr.value.as_name_expr()?;
+    let next = current_suite(checker)?.next_sibling()?;
+    let id = unique_eager_binding(checker, &attr.value, None)?;
+    let binding = checker.semantic().binding(id);
+    let ctor = stream_constructor(checker, binding)?;
+    reused_without_rewind(checker, binding, ctor, next).then_some(name.id.as_str())
 }
 
 fn stream_constructor<'a>(checker: &Checker<'a>, binding: &Binding<'a>) -> Option<&'a ExprCall> {
@@ -151,21 +144,16 @@ fn reused_without_rewind(
 }
 
 fn is_possible_writer(checker: &Checker<'_>, next: &Stmt, call: &ExprCall) -> bool {
-    !matches!(next, Stmt::Assert(_) | Stmt::Raise(_) | Stmt::Return(_))
-        && !matches!(
-            checker.semantic().resolve_builtin_symbol(&call.func),
-            Some(
-                "isinstance"
-                    | "type"
-                    | "id"
-                    | "repr"
-                    | "str"
-                    | "bool"
-                    | "getattr"
-                    | "hasattr"
-                    | "len"
-            )
-        )
+    if matches!(next, Stmt::Assert(_) | Stmt::Raise(_) | Stmt::Return(_)) {
+        return false;
+    }
+    let Some(name) = checker.semantic().resolve_builtin_symbol(&call.func) else {
+        return true;
+    };
+    !matches!(
+        name,
+        "isinstance" | "type" | "id" | "repr" | "str" | "bool" | "getattr" | "hasattr" | "len"
+    )
 }
 
 fn in_sibling_branch(checker: &Checker<'_>, pos: TextSize) -> bool {
