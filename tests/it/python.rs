@@ -4994,3 +4994,90 @@ def both(s: str):
         ]
     );
 }
+
+#[test]
+fn parenthesized_string_membership_flags_parenthesized_single_line_strings_without_fix() {
+    let rule = "parenthesized-string-membership";
+    let source = "\
+def inspect(kind: str, cons: dict[str, str], mode: str, tag: str) -> tuple[bool, ...]:
+    return (
+        kind in (\"string\"),
+        cons['type'] in ('ineq'),
+        mode not in (\"legacy\"),
+        kind in ((\"nested\")),
+        kind in ( \"spaced\" ),
+        kind in (r\"raw_text\"),
+        kind in (u\"unicode\"),
+        kind in (\"\"\"triple\"\"\"),
+        f\"{tag}\" in (\"target\"),
+        bool(kind in (\"inside_call\")),
+        (kind in (\"inside_outer_parens\")),
+        (kind) in (\"left_parens\"),
+        not (kind in (\"negated\")),
+        kind in (\"==\"),
+        (
+            kind
+            in (\"multiline_cmp\")
+        ),
+    )
+";
+    assert_eq!(
+        marked(rule, source),
+        [
+            "(\"string\")",
+            "('ineq')",
+            "(\"legacy\")",
+            "((\"nested\"))",
+            "( \"spaced\" )",
+            "(r\"raw_text\")",
+            "(u\"unicode\")",
+            "(\"\"\"triple\"\"\")",
+            "(\"target\")",
+            "(\"inside_call\")",
+            "(\"inside_outer_parens\")",
+            "(\"left_parens\")",
+            "(\"negated\")",
+            "(\"==\")",
+            "(\"multiline_cmp\")",
+        ]
+    );
+    let result = xpx::check_source(source, Path::new("example.py"), &rules(rule));
+    assert_eq!(result.diagnostics.len(), 15);
+    assert!(result.diagnostics.iter().all(|d| d.fix.is_none()));
+    let in_msg = &result.diagnostics[0].message;
+    assert!(in_msg.contains("True for empty strings and substrings"));
+    assert!(in_msg.contains("If you intended a whole-string comparison, use `==`"));
+    assert!(in_msg.contains("if a substring test is intended, remove the parentheses"));
+    let not_in_msg = &result.diagnostics[2].message;
+    assert!(not_in_msg.contains("False for empty strings and substrings"));
+    assert!(not_in_msg.contains("If you intended a whole-string comparison, use `!=`"));
+    assert!(not_in_msg.contains("if a substring test is intended, remove the parentheses"));
+}
+
+#[test]
+fn parenthesized_string_membership_stays_quiet_on_controls() {
+    let rule = "parenthesized-string-membership";
+    let cases = [
+        "def f(c): return c in \"abc\"\n",
+        "def f(c): return c not in \"abc\"\n",
+        "def f(c): return c in (\"abc\",)\n",
+        "def f(c): return c in (\"abc\", \"def\")\n",
+        "def f(c): return c in [\"abc\"] or c in {\"abc\"}\n",
+        "def f(b): return b in (b\"abc\") or b in (rb\"abc\") or b in (br\"abc\")\n",
+        "def f(x, y): return x in (f\"abc\") or x in (f\"{y}z\") or x in (t\"abc\")\n",
+        "def f(x): return x in (\"\") or x in (\"a\") or x in (\"\\n\") or x in (\"é\")\n",
+        "def f(): return \"a\" in (\"abc\") or (\"a\") in (\"abc\") or \"\" in (\"abc\")\n",
+        "def f(x): return x in (\"foo\" \"bar\")\n",
+        "def f(x):\n    return x in (\n        \"foo\"\n        \"bar\"\n    )\n",
+        "def f(x):\n    return x in (\"\"\"line1\nline2\"\"\")\n",
+        "def f(x):\n    return x in (\"line1\\\nline2\")\n",
+        "def f(x):\n    return x in (\n        \"wrapped\"\n    )\n",
+        "def f(x): return bool(x in \"abc\") or (x in \"abc\") or (x) in \"abc\"\n",
+        "def f(a, c): return a in (\"abc\") in c or a == \"x\" in (\"abc\")\n",
+        "def f(x): return x in (\"abc\") + \"def\" or x in (\"abc\").lower()\n",
+        "def f(): return [ch for ch in (\"abc\")]\n",
+    ];
+    for src in cases {
+        assert!(marked(rule, src).is_empty(), "unexpected hit:\n{src}");
+    }
+}

@@ -556,6 +556,17 @@
       ]
     },
     {
+      "full_id": "python/parenthesized-string-membership",
+      "id": "parenthesized-string-membership",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/regex-flag-as-position",
       "id": "regex-flag-as-position",
       "pack": "python",
