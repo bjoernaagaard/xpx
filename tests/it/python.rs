@@ -3802,3 +3802,191 @@ class C:
         ]
     );
 }
+
+#[test]
+fn strptime_format_flag_detects_flagged_directives() {
+    let rule = "strptime-format-flag";
+    let positives = "\
+import datetime
+import datetime as dt
+import time
+import time as t
+from datetime import date, datetime as DT, time as dtime
+from time import strptime, strptime as parse_time
+
+def parse_all(text: str):
+    datetime.datetime.strptime(text, \"%-m/%-d/%Y\")
+    dt.date.strptime(text, \"%#d %B %Y\")
+    dt.time.strptime(text, \"%-H:%M\")
+    DT.strptime(text, \"%_m-%02d-%4Y\")
+    date.strptime(text, \"%%%-d %Y\")
+    dtime.strptime(text, \"%0H:%-2M\")
+    time.strptime(text, \"%--d %Y\")
+    t.strptime(text, \"%0-d %Y\")
+    strptime(text, \"%#-d %Y\")
+    parse_time(text, r\"%-d \" \"%Y\")
+    DT.strptime(text, \"%^b %-d %Y\")
+    DT.strptime(text, \"%-Od %Y\")
+    DT.strptime(text, \"日付 %-d %Y\")
+    DT.strptime(text, \"%é%-d %Y\")
+";
+    let res = xpx::check_source(positives, Path::new("example.py"), &rules(rule));
+    assert!(res.syntax_error.is_none());
+    let spans: Vec<&str> = res
+        .diagnostics
+        .iter()
+        .map(|d| &positives[usize::from(d.range.start())..usize::from(d.range.end())])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "\"%-m/%-d/%Y\"",
+            "\"%#d %B %Y\"",
+            "\"%-H:%M\"",
+            "\"%_m-%02d-%4Y\"",
+            "\"%%%-d %Y\"",
+            "\"%0H:%-2M\"",
+            "\"%--d %Y\"",
+            "\"%0-d %Y\"",
+            "\"%#-d %Y\"",
+            "r\"%-d \" \"%Y\"",
+            "\"%^b %-d %Y\"",
+            "\"%-Od %Y\"",
+            "\"日付 %-d %Y\"",
+            "\"%é%-d %Y\"",
+        ]
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .all(|d| d.fix.is_none() && d.severity == xpx::registry::Severity::Error)
+    );
+}
+
+#[test]
+fn strptime_format_flag_tailors_messages_by_directive() {
+    let rule = "strptime-format-flag";
+    let msg_cases = [
+        (
+            "\"%-m/%-d/%Y\"",
+            "such as %-m.",
+            "Write %m, which already reads a number without a leading zero.",
+            None,
+        ),
+        ("\"%4Y\"", "such as %4Y.", "Write %Y instead.", None),
+        ("\"%-b %Y\"", "such as %-b.", "Write %b instead.", None),
+        ("\"%-Od %Y\"", "such as %-Od.", "Write %Od instead.", None),
+        (
+            "\"%3f\"",
+            "such as %3f.",
+            "Write %f to read 1 to 6 fractional digits",
+            None,
+        ),
+        (
+            "\"%3N\"",
+            "such as %3N.",
+            "use a supported strptime directive.",
+            Some("Write %N"),
+        ),
+        (
+            "\"%-h %-d %Y\"",
+            "such as %-h.",
+            "use a supported strptime directive.",
+            Some("Write %h"),
+        ),
+        (
+            "\"%-F\"",
+            "such as %-F.",
+            "Write %F on Python 3.15+, or %Y-%m-%d for compatibility with earlier Python versions.",
+            Some("Write %F instead."),
+        ),
+        (
+            "\"%-D\"",
+            "such as %-D.",
+            "Write %D on Python 3.15+, or %m/%d/%y for compatibility with earlier Python versions.",
+            Some("Write %D instead."),
+        ),
+        (
+            "\"%-n %Y\"",
+            "such as %-n.",
+            "Write %n on Python 3.15+",
+            Some("Write %n instead."),
+        ),
+        (
+            "\"%-t %Y\"",
+            "such as %-t.",
+            "Write %t on Python 3.15+",
+            Some("Write %t instead."),
+        ),
+    ];
+    for (lit, needle_raw, needle_advice, forbidden) in msg_cases {
+        let src = format!("from datetime import datetime\ndatetime.strptime(text, {lit})\n");
+        let out = xpx::check_source(&src, Path::new("example.py"), &rules(rule));
+        assert_eq!(out.diagnostics.len(), 1, "{src}");
+        let msg = &out.diagnostics[0].message;
+        assert!(
+            msg.contains(needle_raw),
+            "missing `{needle_raw}` in `{msg}`"
+        );
+        assert!(
+            msg.contains(needle_advice),
+            "missing `{needle_advice}` in `{msg}`"
+        );
+        if let Some(bad) = forbidden {
+            assert!(!msg.contains(bad), "unexpected `{bad}` in `{msg}`");
+        }
+        assert!(out.diagnostics[0].fix.is_none());
+    }
+}
+
+#[test]
+fn strptime_format_flag_ignores_valid_and_guarded_calls() {
+    let rule = "strptime-format-flag";
+    let valid_and_ignored = "\
+import time
+from datetime import datetime
+
+def clean(text: str, fmt: str, sep: str, obj):
+    datetime.strptime(text, \"%m/%d/%Y\")
+    datetime.strptime(text, \"%Y-%m-%d %H:%M:%S\")
+    datetime.strptime(text, \"%Od %Y\")
+    datetime.strptime(text, \"%%-d %Y\")
+    datetime.strptime(text, \"%%%%-d %Y\")
+    datetime.strptime(text, \"%Y-%m-%dT%H:%M:%S%:z\")
+    datetime.strptime(text, \"%^b %Y\")
+    datetime.strptime(text, \"%-^d %Y\")
+    datetime.strptime(text, \"%^-d %Y\")
+    datetime.strptime(text, \"%2-d %Y\")
+    datetime.strptime(text, \"%-\")
+    datetime.strptime(text, \"%0\")
+    datetime.strptime(text, \"%- %Y\")
+    datetime.strptime(text, fmt)
+    datetime.strptime(text, f\"%-d {sep}%Y\")
+    datetime.strptime(text, b\"%-d %Y\")
+    datetime.strptime(*pair)
+    datetime.strptime(*args, \"%-d %Y\")
+    datetime.strptime(text, format=\"%-d %Y\")
+    time.strptime(text)
+    datetime.now().strftime(\"%-d %B\")
+    obj.strptime(text, \"%-d %Y\")
+";
+    assert_eq!(marked(rule, valid_and_ignored), [""; 0]);
+
+    for src in [
+        "datetime.strptime(text, \"%-d %Y\")\n",
+        "from custom import datetime\ndatetime.strptime(text, \"%-d %Y\")\n",
+        "from custom import *\nfrom datetime import datetime\ndatetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\ndef f(datetime, text):\n    return datetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\ndatetime = Custom\ndatetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\ndef f(text):\n    x = datetime.strptime(text, \"%-d %Y\")\n    datetime = Custom\n    return x\n",
+        "from datetime import datetime\ndef patch():\n    global datetime\n    datetime = Custom\ndef f(text):\n    return datetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\nclass C:\n    x = datetime.strptime(text, \"%-d %Y\")\n    datetime = Custom\n",
+        "from datetime import datetime as __dt\nclass C:\n    def f(self, text):\n        return __dt.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\ndef f[datetime](text):\n    return datetime.strptime(text, \"%-d %Y\")\n",
+        "if flag:\n    from time import strptime as format\nformat(text, \"%-d %Y\")\n",
+        "import pytest\nfrom datetime import datetime\nwith pytest.raises(ValueError):\n    datetime.strptime(text, \"%-d %Y\")\n",
+        "from datetime import datetime\nx: datetime.strptime(text, \"%-d %Y\") = None\n",
+    ] {
+        assert_eq!(marked(rule, src), [""; 0], "unexpected hit:\n{src}");
+    }
+}
