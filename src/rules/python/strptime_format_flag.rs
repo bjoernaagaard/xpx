@@ -156,57 +156,17 @@ fn match_directive_end(bytes: &[u8], i: usize) -> Option<usize> {
 fn is_portable_directive(directive: &str) -> bool {
     match directive.as_bytes() {
         [b'O', second] => is_valid_o_directive(*second),
-        [byte] => matches!(
-            byte,
-            b'A' | b'B'
-                | b'G'
-                | b'H'
-                | b'I'
-                | b'M'
-                | b'P'
-                | b'R'
-                | b'S'
-                | b'T'
-                | b'U'
-                | b'V'
-                | b'W'
-                | b'X'
-                | b'Y'
-                | b'Z'
-                | b'a'
-                | b'b'
-                | b'c'
-                | b'd'
-                | b'e'
-                | b'f'
-                | b'j'
-                | b'k'
-                | b'l'
-                | b'm'
-                | b'p'
-                | b'r'
-                | b'u'
-                | b'w'
-                | b'x'
-                | b'y'
-                | b'z'
-        ),
+        [byte] => b"ABGHIMPRSTUVWXYZabcdefjklmpruwxyz".contains(byte),
         _ => false,
     }
 }
 
 fn is_valid_o_directive(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'C' | b'H' | b'I' | b'M' | b'S' | b'd' | b'e' | b'm' | b'p' | b'w' | b'y'
-    )
+    b"CHIMSdempwy".contains(&byte)
 }
 
 fn accepts_unpadded_number(directive: &str) -> bool {
-    matches!(
-        directive,
-        "d" | "e" | "m" | "H" | "I" | "k" | "l" | "M" | "S" | "j" | "U" | "V" | "W"
-    )
+    matches!(directive.as_bytes(), [byte] if b"demHIklMSjUVW".contains(byte))
 }
 
 fn format_message(flagged: FlaggedDirective<'_>) -> String {
@@ -215,33 +175,32 @@ fn format_message(flagged: FlaggedDirective<'_>) -> String {
         directive,
         has_digit_flag,
     } = flagged;
+    let prefix = format!(
+        "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them."
+    );
     if accepts_unpadded_number(directive) {
-        format!(
-            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %{directive}, which already reads a number without a leading zero."
-        )
+        format!("{prefix} Write %{directive}, which already reads a number without a leading zero.")
     } else if directive == "f" && has_digit_flag {
         format!(
-            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %f to read 1 to 6 fractional digits (verify width requirements if targeting Python 3.16+)."
+            "{prefix} Write %f to read 1 to 6 fractional digits (verify width requirements if targeting Python 3.16+)."
         )
     } else if is_portable_directive(directive) {
-        format!(
-            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %{directive} instead."
-        )
+        format!("{prefix} Write %{directive} instead.")
     } else if directive == "F" {
         format!(
-            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %F on Python 3.15+, or %Y-%m-%d for compatibility with earlier Python versions."
+            "{prefix} Write %F on Python 3.15+, or %Y-%m-%d for compatibility with earlier Python versions."
         )
     } else if directive == "D" {
         format!(
-            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %D on Python 3.15+, or %m/%d/%y for compatibility with earlier Python versions."
+            "{prefix} Write %D on Python 3.15+, or %m/%d/%y for compatibility with earlier Python versions."
         )
     } else if matches!(directive, "n" | "t") {
         format!(
-            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Write %{directive} on Python 3.15+ (unsupported as a strptime directive on Python 3.14 and earlier)."
+            "{prefix} Write %{directive} on Python 3.15+ (unsupported as a strptime directive on Python 3.14 and earlier)."
         )
     } else {
         format!(
-            "strptime does not support flag or width characters such as {raw}. Python 3.15 raises ValueError for them. Remove the flag or width characters and use a supported strptime directive."
+            "{prefix} Remove the flag or width characters and use a supported strptime directive."
         )
     }
 }
