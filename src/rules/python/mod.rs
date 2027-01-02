@@ -47,6 +47,7 @@ pub mod test_suppressed_health_check;
 pub mod toml_without_tomllib;
 pub mod tuple_concat_in_loop;
 pub mod unpacked_comprehension;
+pub mod userdict_popitem_bypasses_override;
 pub mod vague_module_name;
 
 use std::fmt::Write;
@@ -117,6 +118,7 @@ pub const RULES: &[&RuleMeta] = &[
     &toml_without_tomllib::RULE,
     &tuple_concat_in_loop::RULE,
     &unpacked_comprehension::RULE,
+    &userdict_popitem_bypasses_override::RULE,
     &vague_module_name::RULE,
 ];
 pub const UNEXERCISED_FIX_REASONS: &[(&str, &str)] = &[
@@ -217,6 +219,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             }
             if c.arguments.is_some() && checker.is_rule_enabled(&slotted_base_without_slots::RULE) {
                 slotted_base_without_slots::check(checker, c);
+            }
+            if c.arguments.is_some()
+                && checker.semantic().seen_module(Modules::COLLECTIONS)
+                && checker.is_rule_enabled(&userdict_popitem_bypasses_override::RULE)
+            {
+                userdict_popitem_bypasses_override::check(checker, c);
             }
             if c.decorator_list.is_empty()
                 && c.arguments.is_some()
@@ -434,6 +442,14 @@ pub fn check_call<'a>(checker: &mut Checker<'a>, call: &'a ExprCall) {
                 && checker.is_rule_enabled(&strptime_without_fromisoformat::RULE) =>
         {
             strptime_without_fromisoformat::check(checker, call, a);
+        }
+        Expr::Attribute(a)
+            if a.attr.as_str() == "popitem"
+                && call.arguments.is_empty()
+                && checker.semantic().seen_module(Modules::COLLECTIONS)
+                && checker.is_rule_enabled(&userdict_popitem_bypasses_override::RULE) =>
+        {
+            userdict_popitem_bypasses_override::check_call(checker, call, a);
         }
         Expr::Attribute(a)
             if a.attr.as_str() == "setdefault"

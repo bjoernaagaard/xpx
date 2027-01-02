@@ -1809,6 +1809,198 @@ fn setdefault_without_defaultdict() {
 }
 
 #[test]
+fn userdict_popitem_reports_both_sites_through_a_local_base() {
+    let source = "\
+import collections as c
+class Base(c.UserDict[str, int]): pass
+class Intermediate(Base): pass
+
+@register
+class Tracked(Intermediate):
+    def __delitem__(self, key):
+        self.deleted.append(key)
+        super().__delitem__(key)
+
+    def evict(this, /):
+        return this.popitem()
+";
+    let rule = "userdict-popitem-bypasses-override";
+    let result = xpx::check_source(source, Path::new("cache.py"), &rules(rule));
+    let [hook, order] = result.diagnostics.as_slice() else {
+        panic!("expected hook and order warnings: {result:?}");
+    };
+    assert_eq!(
+        &source[hook.range],
+        source.split_once("@register\n").unwrap().1.trim_end()
+    );
+    assert_eq!(&source[order.range], "this.popitem()");
+    assert!(hook.message.contains("MutableMapping.popitem"));
+    assert!(order.message.contains("newest"));
+    assert!(hook.fix.is_none() && order.fix.is_none());
+}
+
+#[test]
+fn userdict_popitem_distinguishes_index_updates_from_key_normalization() {
+    let source = "\
+from collections import UserDict as Mapping
+class Lower(Mapping):
+    def __delitem__(self, key):
+        'Normalize the key.'
+        super().__delitem__(key.lower())
+
+class Direct(Mapping):
+    def __delitem__(this, key):
+        del this.data[normalize(key)]
+
+class Indexed(Mapping):
+    def __delitem__(self, key):
+        super().__delitem__(self._keys.pop(key.lower()))
+";
+    let hits = marked("userdict-popitem-bypasses-override", source);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].starts_with("class Indexed("));
+}
+
+#[test]
+fn userdict_popitem_respects_conditional_and_inherited_overrides() {
+    let source = "\
+import sys
+from collections import UserDict
+from collections.abc import MutableMapping
+
+class Gated(UserDict):
+    def __delitem__(self, key): raise TypeError
+    def evict(self): return self.popitem()
+    if sys.version_info >= (3, 15):
+        def popitem(self): return super(UserDict, self).popitem()
+
+class Patched(UserDict):
+    try:
+        popitem: object = MutableMapping.popitem
+    except AttributeError:
+        pass
+
+class Child(Patched):
+    def __delitem__(self, key): raise TypeError
+    def evict(self): return self.popitem()
+
+class Unpatched(UserDict):
+    def evict(self):
+        popitem = None
+        return self.popitem()
+    class Inner:
+        def popitem(self): pass
+";
+    assert_eq!(
+        marked("userdict-popitem-bypasses-override", source),
+        ["self.popitem()"]
+    );
+}
+
+#[test]
+fn userdict_popitem_requires_an_instance_method_and_its_receiver() {
+    let source = "\
+from collections import UserDict
+class Cache(UserDict):
+    @staticmethod
+    def external(self): return self.popitem()
+    @classmethod
+    def create(cls): return cls.popitem()
+    def evict(self, other):
+        def inner(self): return self.popitem()
+        other.popitem()
+        self.data.popitem()
+        self.popitem(last=False)
+        return [self.popitem() for self in other]
+    def rebound(self):
+        self = {}
+        return self.popitem()
+    def nonlocal_rebound(self):
+        def swap():
+            nonlocal self
+            self = {}
+        swap()
+        return self.popitem()
+    def drain(self): return [self.popitem() for _ in range(len(self))]
+
+Cache().popitem()
+";
+    let result = xpx::check_source(
+        source,
+        Path::new("cache.py"),
+        &rules("userdict-popitem-bypasses-override"),
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(
+        usize::from(result.diagnostics[0].range.start()),
+        source.rfind("self.popitem()").unwrap()
+    );
+}
+
+#[test]
+fn userdict_popitem_resolves_bases_where_the_class_is_defined() {
+    let source = "\
+from collections import UserDict
+class Outer:
+    class Local(UserDict): pass
+    class Sub(Local):
+        def take(self, UserDict): return self.popitem()
+
+class Shadow[UserDict](UserDict):
+    def __delitem__(self, key): raise TypeError
+    def take(self): return self.popitem()
+";
+    let result = xpx::check_source(
+        source,
+        Path::new("cache.py"),
+        &rules("userdict-popitem-bypasses-override"),
+    );
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(
+        usize::from(result.diagnostics[0].range.start()),
+        source.find("self.popitem()").unwrap()
+    );
+}
+
+#[test]
+fn userdict_popitem_requires_an_unambiguous_single_base_chain() {
+    for (imports, base) in [
+        ("import collections", "dict"),
+        ("import collections", "collections.OrderedDict"),
+        (
+            "from collections.abc import MutableMapping",
+            "MutableMapping",
+        ),
+        ("from collections import UserDict", "UserDict, Mixin"),
+        (
+            "from collections import UserDict\nclass Parent(Mixin, UserDict): pass",
+            "Parent",
+        ),
+        ("import collections\nfrom other import UserDict", "UserDict"),
+        (
+            "from collections import UserDict\nUserDict = dict",
+            "UserDict",
+        ),
+        (
+            "from other import UserDict\nif flag: from collections import UserDict",
+            "UserDict",
+        ),
+        (
+            "from collections import UserDict\nclass Base(UserDict): pass\nif flag: Base = dict",
+            "Base",
+        ),
+    ] {
+        let source = format!(
+            "{imports}\nclass Cache({base}):\n    def __delitem__(self, key): raise TypeError\n    def evict(self): return self.popitem()\n"
+        );
+        assert!(
+            marked("userdict-popitem-bypasses-override", &source).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn slotted_base_without_slots() {
     let rule = "slotted-base-without-slots";
     let before = "class Quote:\n    __slots__ = (\"symbol\", \"price\")\n\n    def __init__(self, symbol: str, price: float) -> None:\n        self.symbol = symbol\n        self.price = price\n\n\nclass SizedQuote(Quote):\n    def __init__(self, symbol: str, price: float, size: int) -> None:\n        super().__init__(symbol, price)\n        self.size = size\n";

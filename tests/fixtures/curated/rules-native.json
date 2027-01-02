@@ -545,6 +545,17 @@
       ]
     },
     {
+      "full_id": "python/userdict-popitem-bypasses-override",
+      "id": "userdict-popitem-bypasses-override",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "scipy/redundant-sparse-array-wrapper",
       "id": "redundant-sparse-array-wrapper",
       "pack": "scipy",
