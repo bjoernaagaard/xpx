@@ -578,6 +578,17 @@
       ]
     },
     {
+      "full_id": "python/memory-stream-truncate-without-seek",
+      "id": "memory-stream-truncate-without-seek",
+      "pack": "python",
+      "severity": "warning",
+      "variants": [
+        {
+          "fix_safety": null
+        }
+      ]
+    },
+    {
       "full_id": "python/parenthesized-string-membership",
       "id": "parenthesized-string-membership",
       "pack": "python",

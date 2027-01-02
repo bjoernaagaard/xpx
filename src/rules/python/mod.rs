@@ -31,6 +31,7 @@ pub mod interpolated_key;
 pub mod json_without_type;
 pub mod list_slice_on_iterator;
 pub mod list_wrapped_dict_view;
+pub mod memory_stream_truncate_without_seek;
 pub mod mock_return_echo;
 pub mod module_getattr_shim;
 pub mod module_private_name;
@@ -114,6 +115,7 @@ pub const RULES: &[&RuleMeta] = &[
     &json_without_type::RULE,
     &list_slice_on_iterator::RULE,
     &list_wrapped_dict_view::RULE,
+    &memory_stream_truncate_without_seek::RULE,
     &mock_return_echo::RULE,
     &module_getattr_shim::RULE,
     &module_private_name::RULE,
@@ -303,6 +305,12 @@ pub fn check_stmt<'a>(checker: &mut Checker<'a>, stmt: &'a Stmt) {
             if checker.is_rule_enabled(&mock_return_echo::RULE) {
                 mock_return_echo::check(checker, func);
             }
+        }
+        Stmt::Expr(expr)
+            if expr.value.is_call_expr()
+                && checker.is_rule_enabled(&memory_stream_truncate_without_seek::RULE) =>
+        {
+            memory_stream_truncate_without_seek::check(checker, &expr.value);
         }
         Stmt::For(loop_stmt) => check_for(checker, loop_stmt),
         Stmt::While(loop_stmt) if checker.is_rule_enabled(&front_pop_in_loop::RULE) => {
